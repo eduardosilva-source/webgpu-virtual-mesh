@@ -958,5 +958,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "cycle38-generic-engine-decouple",
+    "timestamp": "2026-12-03T15:20:26.327Z",
+    "steadyAvgGpuMs": 2.648,
+    "steadyAvgFps": 377.6,
+    "steadyPassAvg": {
+      "cullMs": 0.391,
+      "shadowMs": 0,
+      "prezMs": 1.474,
+      "gtaoMs": 0.221,
+      "mainMs": 0.397,
+      "volMs": 0.078,
+      "postMs": 0.089
+    },
+    "flightAvgGpuP50Ms": 2.28,
+    "flightAvgGpuP95Ms": 3.74,
+    "flightAvgGpuFps": 419.8,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 34,
+    "flightMaxRafMs": 38.7,
+    "flightAvgCpuP50Ms": 1.1,
+    "flightAvgCpuP95Ms": 1.93,
+    "flightMaxCpuMs": 2.8,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 108.33,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

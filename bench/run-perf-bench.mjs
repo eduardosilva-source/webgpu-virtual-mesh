@@ -135,7 +135,7 @@ async function run() {
       let stable = 0;
       while (performance.now() - t0 < 3500) {
         await new Promise((res) => requestAnimationFrame(() => res()));
-        if (performance.now() - t0 > 400 && r.canyon?.isAllConverged?.()) {
+        if (performance.now() - t0 > 400 && r.sceneRenderer?.isAllConverged?.()) {
           if (++stable >= 10) break;
         } else {
           stable = 0;
@@ -220,7 +220,7 @@ async function run() {
         netSim: { delayMs: 0, kbps: 0 },
       });
       await window.__vgmBench.loadAsset(world);
-      window.__vgmBench.renderer.canyon?.resetPoolsToRoot();
+      window.__vgmBench.renderer.sceneRenderer?.resetPoolsToRoot();
     }, fw);
 
     const res = await page.evaluate(async ({ waypoints }) => {

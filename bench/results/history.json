@@ -1922,5 +1922,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle38-generic-engine-decouple",
+    "timestamp": "2026-12-03T15:20:56.081Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 15.58,
+      "avgResidentMB": 15.85,
+      "avgWireStreamedMB": 10.14,
+      "avgGpuTotalMs": 0.539,
+      "avgRefGpuTotalMs": 2.019,
+      "gpuSpeedupVsRef": 3.75,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 216.7,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 107,
+      "midFlightFallbackClusters": 1275,
+      "midFlightInteriorCrackPx": 11,
+      "midFlightPsnr": 20.29,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

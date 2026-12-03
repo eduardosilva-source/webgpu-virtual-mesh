@@ -1,11 +1,19 @@
-import type { Vec3 } from '../engine/math.ts';
 import type {
-  CanyonAssetSpec,
-  CanyonCameraBookmark,
-  CanyonInstanceSpec,
-  CanyonSceneDefinition,
-  TourKeyframe,
-} from './canyon-scene.ts';
+  SceneCameraBookmark,
+  SceneTourKeyframe,
+  Vec3,
+  VirtualMeshAssetSpec,
+  VirtualMeshInstanceSpec,
+  VirtualMeshSceneDefinition,
+} from '../engine/index.ts';
+import cloisterHooksWgsl from './shaders/cloister_hooks.wgsl?raw';
+
+const CLOISTER_VOL_DENSITY_WGSL = `
+fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
+  let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
+  return hDens * (0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z));
+}
+`;
 
 // Warm golden tropical sun-break piercing diagonally down through the misty emerald rainforest canopy!
 export const CLOISTER_SUN_DIR: Vec3 = (() => {
@@ -26,7 +34,7 @@ function makeRng(seed: number): () => number {
   };
 }
 
-const CLOISTER_TOUR_KEYFRAMES: TourKeyframe[] = [
+const CLOISTER_TOUR_KEYFRAMES: SceneTourKeyframe[] = [
   // 1. Hero Mirror Cloister entry over dark flooded jade temple pool
   { t: 0.0,  eye: [  1.6,  3.2,   13.8], target: [  0.0,  5.6,  -23.5], fov: 48 },
   // 2. Intimate glide past the 2.0M-tri prowling Panther crouched on wet mossy boulders
@@ -62,8 +70,8 @@ const CLOISTER_TOUR_KEYFRAMES: TourKeyframe[] = [
  *    Prowling Panther 2.00M tris)!
  *   Framed by misty emerald-gold canopy god-rays and a dark flooded jade mirror-pool.
  */
-export function buildEmeraldCloisterScene(): CanyonSceneDefinition {
-  const assets: CanyonAssetSpec[] = [
+export function buildEmeraldCloisterScene(): VirtualMeshSceneDefinition {
+  const assets: VirtualMeshAssetSpec[] = [
     // --- Real Poly Haven CC0 Mossy Rainforest Boulders, Gnarled Trunks, Cliffs & Temple Vessels ---
     {
       id: 'ec_moss_rock_01',
@@ -239,7 +247,7 @@ export function buildEmeraldCloisterScene(): CanyonSceneDefinition {
     },
   ];
 
-  const instances: CanyonInstanceSpec[] = [];
+  const instances: VirtualMeshInstanceSpec[] = [];
   const add = (
     assetId: string,
     pos: [number, number, number],
@@ -393,7 +401,7 @@ export function buildEmeraldCloisterScene(): CanyonSceneDefinition {
     );
   }
 
-  const bookmarks: CanyonCameraBookmark[] = [
+  const bookmarks: SceneCameraBookmark[] = [
     {
       id: 'cloister_pool',
       label: '1 · Mirror Cloister',
@@ -445,13 +453,28 @@ export function buildEmeraldCloisterScene(): CanyonSceneDefinition {
     vis0Label: '1 · Jade Cloister',
     subtitle:
       '100% real CC0 moss-draped jungle cliffs & giant trunks + real Khmer Angkor laser scans (Ta Prohm, Lolei, Prasat Krahom, Panther) · Flooded Jade Pool · Canopy God-Rays',
-    themeId: 2,
     floorY: 0.0,
     floorDiffUrl: '/assets/ec_moss_floor_diff.jpg',
     floorNorUrl: '/assets/ec_moss_floor_nor.jpg',
-    volBeamColor: [1.12, 1.38, 0.62],
-    volStrength: 0.015,
     sunDir: CLOISTER_SUN_DIR,
+    volumetric: {
+      beamColor: [1.12, 1.38, 0.62],
+      strength: 0.015,
+      maxRayDist: 88.0,
+    },
+    computeShadowBounds: (eye, target) => ({
+      halfExtent: 68.0,
+      depthRange: 320.0,
+      focus: [
+        target[0] * 0.55 + eye[0] * 0.45,
+        6.0,
+        target[2] * 0.55 + eye[2] * 0.45,
+      ],
+    }),
+    shaderHooks: {
+      materialAndEnvWgsl: cloisterHooksWgsl,
+      volumetricDensityWgsl: CLOISTER_VOL_DENSITY_WGSL,
+    },
     assets,
     instances,
     bookmarks,

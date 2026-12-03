@@ -24,7 +24,7 @@ interface VictimCand {
 /**
  * Unified 4 KB-Granular Cross-Asset Virtual Memory GPU Page Arena:
  * Allocates ONE single bounded GPUBuffer (`memoryBudgetMB`) shared dynamically across ALL assets
- * in a multi-asset world (Sanctum of the Sun Canyon, Rimefrost Fjord, Emerald Cloister).
+ * in a multi-asset virtualized scene.
  *
  * Benefits over static per-asset split pools:
  *  - ZERO wasted VRAM sitting idle in off-screen assets: 100% of budget flows to what's in view!
@@ -895,7 +895,7 @@ export class SharedGpuPageArena {
 
 /**
  * Per-asset virtual page table & watertight group DAG backed by a SharedGpuPageArena!
- * Implements `IPagePool` so `StreamingManager` and `CanyonSanctumRenderer` work identically.
+ * Implements `IPagePool` so `StreamingManager` and `VirtualMeshSceneRenderer` work identically.
  */
 export class SharedGpuPagePoolSlice implements IPagePool {
   readonly arena: SharedGpuPageArena;

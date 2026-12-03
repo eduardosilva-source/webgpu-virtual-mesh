@@ -117,7 +117,7 @@ fn fs_tonemap_composite(in: VsOut) -> @location(0) vec4<f32> {
   mapped = clamp(satBoost, vec3<f32>(0.0), vec3<f32>(1.0));
   mapped = mix(mapped, mapped * mapped * (3.0 - 2.0 * mapped), 0.12);
 
-  // Very subtle photographic lens vignette (draws eye straight down the highway / Bixby Bridge!)
+  // Very subtle photographic lens vignette
   let d = in.uv - vec2<f32>(0.5, 0.5);
   let vig = 1.0 - dot(d, d) * 0.24;
   mapped *= clamp(vig, 0.78, 1.0);

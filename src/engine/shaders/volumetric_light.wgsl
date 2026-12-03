@@ -1,7 +1,7 @@
-// Shadow-Mapped 3D Volumetric Desert Sunbeams / God-Rays
-// Ray-marches 36 interleaved-gradient-jittered 3D samples through the live 2048x2048 virtualized
-// Sun Shadow Map so authentic shafts of golden desert sunlight pour right through the jagged
-// cavern skylight fissure and ruined canyon portal!
+// Generic Shadow-Mapped 3D Volumetric Light Scattering Pass
+// Ray-marches interleaved-gradient-jittered samples through the live directional shadow map
+// with analytical shadow-frustum ray clipping and a compile-time density hook.
+// Composed with a scene-provided `evalVolumetricZoneDensity(wp: vec3<f32>) -> f32` hook!
 
 struct VolParams {
   invViewProj: mat4x4<f32>,
@@ -9,7 +9,7 @@ struct VolParams {
   camPosAndTime: vec4<f32>,     // xyz = camPos, w = timeSec
   sunDirAndStrength: vec4<f32>, // xyz = sunDir, w = intensity
   resInfo: vec4<f32>,           // x = fullW, y = fullH, z = maxRayDist, w = visMode
-  beamColorAndTheme: vec4<f32>, // xyz = RGB beam color, w = themeId
+  beamColorAndParam: vec4<f32>, // xyz = RGB beam color, w = user scene param
 };
 
 @group(0) @binding(0) var<uniform> vp: VolParams;
@@ -60,13 +60,11 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
 
   let sunDir = vp.sunDirAndStrength.xyz;
   let cosTheta = dot(rayDir, sunDir);
-  // Crisp anisotropic desert dust forward scattering (zero uniform milky veil over shadowed cavern rock!)
   let phase = henyeyGreenstein(cosTheta, 0.68) * 1.55 + 0.07;
 
   let jitter = ign(in.pos.xy);
   let numSteps: i32 = 28;
   let dt = marchDist / f32(numSteps);
-  let themeId = i32(round(vp.beamColorAndTheme.w));
 
   // Pre-bake orthographic shadow UV + depth step ONCE outside the 28-step march loop!
   let sCam = (vp.shadowViewProj * vec4<f32>(vp.camPosAndTime.xyz, 1.0)).xyz;
@@ -115,37 +113,13 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
       suvPos.z
     );
     if (lit > 0.001) {
-      let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
-      var zoneBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
-      if (themeId == 1) {
-        zoneBoost = 0.58 + 0.65 * exp(-max(wp.y, 0.0) * 0.08);
-      } else if (themeId == 2) {
-        zoneBoost = 0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z);
-      }
-      accum += lit * hDens * zoneBoost;
+      accum += lit * evalVolumetricZoneDensity(wp);
     }
     suvPos += uvDir;
     wp += wStep;
   }
 
   let beamStrength = accum * dt * phase * vp.sunDirAndStrength.w * select(1.0, 0.0, vp.resInfo.w > 0.5);
-  let beamCol = vp.beamColorAndTheme.xyz * min(beamStrength, 1.15);
+  let beamCol = vp.beamColorAndParam.xyz * min(beamStrength, 1.15);
   return vec4<f32>(beamCol, 1.0);
-}
-
-// 4-tap hardware-bilinear rotated tent upsample (16-texel Gaussian footprint in 4 fetches vs 9!)
-@group(0) @binding(0) var volHalfTex: texture_2d<f32>;
-@group(0) @binding(1) var volLinSampler: sampler;
-@group(0) @binding(2) var<uniform> volCompParams: vec4<f32>; // xy = invHalfSize, z = strength, w = pad
-
-@fragment
-fn fs_vol_composite(in: VsOut) -> @location(0) vec4<f32> {
-  let dx = volCompParams.x * 0.72;
-  let dy = volCompParams.y * 0.72;
-  let uv = in.uv;
-  let s0 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>( dx,  dy)).rgb;
-  let s1 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(-dx,  dy)).rgb;
-  let s2 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>( dx, -dy)).rgb;
-  let s3 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(-dx, -dy)).rgb;
-  return vec4<f32>((s0 + s1 + s2 + s3) * (0.25 * volCompParams.z), 1.0);
 }

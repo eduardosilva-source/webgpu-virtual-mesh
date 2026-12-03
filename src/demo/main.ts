@@ -1,6 +1,12 @@
-import type { CameraPose } from '../engine/math.ts';
-import { VirtualMeshRenderer, type VisMode } from '../engine/renderer.ts';
-import type { VgmCatalogEntry } from '../engine/vgm-format.ts';
+import {
+  VirtualMeshRenderer,
+  type CameraPose,
+  type VgmCatalogEntry,
+  type VisMode,
+} from '../engine/index.ts';
+import { buildSanctumOfTheSunCanyonScene } from '../world/canyon-scene.ts';
+import { buildEmeraldCloisterScene } from '../world/cloister-scene.ts';
+import { buildRimefrostFjordScene } from '../world/fjord-scene.ts';
 
 interface CameraPreset {
   name: string;
@@ -142,6 +148,11 @@ async function bootstrap() {
     return;
   }
 
+  // Register demo showcase multi-asset scenes with the generic virtualized mesh engine
+  renderer.registerSceneFactory('sanctum_canyon', buildSanctumOfTheSunCanyonScene);
+  renderer.registerSceneFactory('rimefrost_fjord', buildRimefrostFjordScene);
+  renderer.registerSceneFactory('emerald_cloister', buildEmeraldCloisterScene);
+
   const gpuBadge = document.getElementById('gpu-badge') as HTMLSpanElement;
   gpuBadge.textContent =
     renderer.adapterVendor !== 'unknown'
@@ -235,7 +246,7 @@ async function bootstrap() {
 
   const populateCanyonBookmarks = () => {
     canyonBookmarks.innerHTML = '';
-    const scene = renderer.canyon?.scene;
+    const scene = renderer.sceneRenderer?.scene;
     if (!scene) return;
     canyonBadge.textContent = scene.badgeTitle;
     for (const bm of scene.bookmarks) {
@@ -247,8 +258,8 @@ async function bootstrap() {
   };
 
   const syncCanyonBookmarkButtons = () => {
-    const activeBm = renderer.canyon?.activeBookmarkId ?? '';
-    const tourOn = Boolean(renderer.canyon?.tourActive);
+    const activeBm = renderer.sceneRenderer?.activeBookmarkId ?? '';
+    const tourOn = Boolean(renderer.sceneRenderer?.tourActive);
     for (const btn of canyonBookmarks.querySelectorAll('button[data-bm]')) {
       btn.classList.toggle('active', !tourOn && (btn as HTMLButtonElement).dataset.bm === activeBm);
     }
@@ -262,16 +273,16 @@ async function bootstrap() {
     btnCanyonFreeze.textContent = frozen
       ? '▶ Return to World View (F)'
       : '⚡ Freeze Camera & Inspect Cut (F)';
-    const worldTitle = renderer.canyon?.scene.badgeTitle ?? 'VIRTUALIZED WORLD';
+    const worldTitle = renderer.sceneRenderer?.scene.badgeTitle ?? 'VIRTUALIZED WORLD';
     freezeCopy.innerHTML = `<strong>FROZEN ${worldTitle} CUT</strong> — Everything outside the cyan cone was <b>culled live on the GPU</b> from 100M+ virtualized triangles. Drag to orbit!`;
     btnResumeDrive.textContent = 'Resume View (F)';
-    freezeBanner.classList.toggle('hidden', !(frozen && renderer.isCanyonSanctum));
+    freezeBanner.classList.toggle('hidden', !(frozen && renderer.isSceneMode));
     syncCanyonBookmarkButtons();
   };
 
   const toggleFreezeAndFlyUp = (forceState?: boolean) => {
     const next = forceState !== undefined ? forceState : !renderer.settings.freezeLodCamera;
-    if (renderer.isCanyonSanctum) {
+    if (renderer.isSceneMode) {
       if (next) {
         preFreezeVisMode = renderer.settings.visMode;
         renderer.triggerFreezeAndFlyUp(true);
@@ -314,8 +325,8 @@ async function bootstrap() {
         if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
         autoOrbit = false;
         btnOrbit.classList.remove('active');
-        if (p.canyonBookmarkId && renderer.canyon) {
-          renderer.canyon.applyBookmark(p.canyonBookmarkId, renderer.camera, false);
+        if (p.canyonBookmarkId && renderer.sceneRenderer) {
+          renderer.sceneRenderer.applyBookmark(p.canyonBookmarkId, renderer.camera, false);
           syncCanyonBookmarkButtons();
         } else if (p.pose) {
           renderer.camera.animateToPose(p.pose);
@@ -349,24 +360,24 @@ async function bootstrap() {
         : ASSET_PRESETS[entry.id]?.[0]?.pose ?? entry.defaultCamera);
     await renderer.loadAsset(entry.id, defaultPose);
 
-    const isCanyon = renderer.isCanyonSanctum;
-    if (isCanyon) {
+    const isScene = renderer.isSceneMode;
+    if (isScene) {
       populateCanyonBookmarks();
     }
-    canyonHud.classList.toggle('hidden', !isCanyon);
-    orbitBtnWrap.classList.toggle('hidden', isCanyon);
-    btnCompare.classList.toggle('hidden', isCanyon);
-    controlPanel.classList.toggle('full-height', !isCanyon);
-    btnVis0.textContent = isCanyon
-      ? (renderer.canyon?.scene.vis0Label ?? '1 · Virtual World')
+    canyonHud.classList.toggle('hidden', !isScene);
+    orbitBtnWrap.classList.toggle('hidden', isScene);
+    btnCompare.classList.toggle('hidden', isScene);
+    controlPanel.classList.toggle('full-height', !isScene);
+    btnVis0.textContent = isScene
+      ? (renderer.sceneRenderer?.scene.vis0Label ?? '1 · Virtual World')
       : '1 · Studio PBR';
-    hintLine.innerHTML = isCanyon
+    hintLine.innerHTML = isScene
       ? 'Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray'
       : 'Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · <code>F</code> Freeze LOD · <code>Space</code> Auto-Orbit';
 
     // Keep hero showcases clean and full-bleed on load; open Inspector automatically on studio sculpts
     if (!benchMode) {
-      setPanelCollapsed(isCanyon);
+      setPanelCollapsed(isScene);
     }
     syncFreezeUi(false);
     syncCanyonBookmarkButtons();
@@ -388,17 +399,17 @@ async function bootstrap() {
 
   canyonBookmarks.addEventListener('click', (ev) => {
     const btn = (ev.target as HTMLElement).closest('button[data-bm]') as HTMLButtonElement | null;
-    if (!btn || !renderer.canyon) return;
+    if (!btn || !renderer.sceneRenderer) return;
     if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
-    renderer.canyon.applyBookmark(btn.dataset.bm!, renderer.camera, false);
+    renderer.sceneRenderer.applyBookmark(btn.dataset.bm!, renderer.camera, false);
     syncCanyonBookmarkButtons();
   });
 
   btnCanyonTour.addEventListener('click', () => {
-    if (!renderer.canyon) return;
+    if (!renderer.sceneRenderer) return;
     if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
-    renderer.canyon.tourActive = !renderer.canyon.tourActive;
-    if (!renderer.canyon.tourActive) {
+    renderer.sceneRenderer.tourActive = !renderer.sceneRenderer.tourActive;
+    if (!renderer.sceneRenderer.tourActive) {
       renderer.camera.clearDirectLookAt();
     }
     syncCanyonBookmarkButtons();
@@ -460,8 +471,8 @@ async function bootstrap() {
   });
 
   btnFlush.addEventListener('click', () => {
-    if (renderer.isCanyonSanctum && renderer.canyon) {
-      renderer.canyon.resetPoolsToRoot();
+    if (renderer.isSceneMode && renderer.sceneRenderer) {
+      renderer.sceneRenderer.resetPoolsToRoot();
     } else {
       renderer.streaming?.resetCountersAndAbort();
       renderer.pool?.resetToRootOnly();
@@ -542,8 +553,8 @@ async function bootstrap() {
     if (compareActive) closeCompare();
     autoOrbit = false;
     btnOrbit.classList.remove('active');
-    if (renderer.isCanyonSanctum && renderer.canyon && renderer.canyon.tourActive) {
-      renderer.canyon.tourActive = false;
+    if (renderer.isSceneMode && renderer.sceneRenderer && renderer.sceneRenderer.tourActive) {
+      renderer.sceneRenderer.tourActive = false;
       renderer.camera.clearDirectLookAt();
       syncCanyonBookmarkButtons();
     }
@@ -572,8 +583,8 @@ async function bootstrap() {
     (ev) => {
       ev.preventDefault();
       if (compareActive) closeCompare();
-      if (renderer.isCanyonSanctum && renderer.canyon && renderer.canyon.tourActive) {
-        renderer.canyon.tourActive = false;
+      if (renderer.isSceneMode && renderer.sceneRenderer && renderer.sceneRenderer.tourActive) {
+        renderer.sceneRenderer.tourActive = false;
         renderer.camera.clearDirectLookAt();
         syncCanyonBookmarkButtons();
       }
@@ -620,10 +631,10 @@ async function bootstrap() {
   window.addEventListener('keydown', (ev) => {
     if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
 
-    if (renderer.isCanyonSanctum && updateFreeFlyInput(ev.code, true)) {
+    if (renderer.isSceneMode && updateFreeFlyInput(ev.code, true)) {
       ev.preventDefault();
-      if (renderer.canyon?.tourActive) {
-        renderer.canyon.tourActive = false;
+      if (renderer.sceneRenderer?.tourActive) {
+        renderer.sceneRenderer.tourActive = false;
         renderer.camera.clearDirectLookAt();
         syncCanyonBookmarkButtons();
       }
@@ -639,10 +650,10 @@ async function bootstrap() {
       autoOrbit = !autoOrbit;
       btnOrbit.classList.toggle('active', autoOrbit);
     } else if (ev.key === 'r' || ev.key === 'R') {
-      if (renderer.isCanyonSanctum && renderer.canyon) {
-        const firstBm = renderer.canyon.scene.bookmarks[0]?.id;
+      if (renderer.isSceneMode && renderer.sceneRenderer) {
+        const firstBm = renderer.sceneRenderer.scene.bookmarks[0]?.id;
         if (firstBm) {
-          renderer.canyon.applyBookmark(firstBm, renderer.camera, false);
+          renderer.sceneRenderer.applyBookmark(firstBm, renderer.camera, false);
           syncCanyonBookmarkButtons();
         }
       } else {
@@ -653,7 +664,7 @@ async function bootstrap() {
   });
 
   window.addEventListener('keyup', (ev) => {
-    if (renderer.isCanyonSanctum) {
+    if (renderer.isSceneMode) {
       updateFreeFlyInput(ev.code, false);
     }
   });
@@ -704,15 +715,15 @@ async function bootstrap() {
         const triPct = (t.gpuStats.visibleTriangles / Math.max(1, t.sourceTriangles)) * 100;
         const skippedPct = Math.max(0, 100 - triPct);
         elTris.textContent = `${fmtCount(t.gpuStats.visibleTriangles)} / ${fmtCount(t.sourceTriangles)}`;
-        elTrisSub.textContent = renderer.isCanyonSanctum
+        elTrisSub.textContent = renderer.isSceneMode
           ? `${skippedPct.toFixed(2)}% culled live · ${fmtCount(t.gpuStats.visibleClusters)} meshlets`
           : `${triPct.toFixed(1)}% · ${fmtCount(t.gpuStats.visibleClusters)} cl · ${fmtCount(t.gpuStats.occludedCulled)} Hi-Z`;
-        barTris.style.width = `${Math.min(100, triPct * (renderer.isCanyonSanctum ? 40 : 3))}%`;
+        barTris.style.width = `${Math.min(100, triPct * (renderer.isSceneMode ? 40 : 3))}%`;
 
         const poolPct = (t.pool.residentPages / Math.max(1, t.pool.maxSlots)) * 100;
         const fullUncompMB = (t.sourceTriangles * 36) / (1024 * 1024);
         elVram.textContent = `${fmtBytes(t.pool.residentGeometryBytes)} / ${fmtBytes(t.pool.poolAllocatedBytes)}`;
-        elVramSub.textContent = renderer.isCanyonSanctum
+        elVramSub.textContent = renderer.isSceneMode
           ? `vs ~${(fullUncompMB / 1024).toFixed(1)} GB uncompressed · ${t.pool.totalEvictions} evicted`
           : `${t.pool.residentPages}/${t.pool.totalPages} pages · ${t.pool.totalEvictions} evicted`;
         barVram.style.width = `${Math.min(100, poolPct)}%`;
@@ -722,7 +733,7 @@ async function bootstrap() {
           : `${t.frameTimeMs.toFixed(1)} ms`;
         elGpu.textContent = `${gpuStr} · ${Math.round(t.fps)} FPS`;
         elGpuSub.textContent = t.gpuTiming.supported
-          ? renderer.isCanyonSanctum
+          ? renderer.isSceneMode
             ? `cull ${t.gpuTiming.cullMs.toFixed(2)}ms · GTAO ${t.gpuTiming.hizMs.toFixed(2)}ms · draw ${t.gpuTiming.renderMs.toFixed(2)}ms`
             : `cull ${t.gpuTiming.cullMs.toFixed(2)}ms · draw ${t.gpuTiming.renderMs.toFixed(2)}ms · CPU ${t.cpuEncodeMs.toFixed(2)}ms`
           : `CPU encode ${t.cpuEncodeMs.toFixed(2)}ms · ${t.validationErrorCount} errs`;
@@ -735,7 +746,7 @@ async function bootstrap() {
             ? Math.max(1.0, t.streaming.totalNetworkBytes / t.streaming.totalWireBytes)
             : 1.0;
         elStream.textContent = `${fmtBytes(t.streaming.totalWireBytes)} · ${status}`;
-        elStreamSub.textContent = renderer.isCanyonSanctum
+        elStreamSub.textContent = renderer.isSceneMode
           ? `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} · ${wireRatio.toFixed(1)}× wire · ${t.streaming.droppedPages} drop · ${t.validationErrorCount} errs`
           : `CPU→GPU ${fmtBytes(t.steadyStateBytesPerFrame)}/f · ${wireRatio.toFixed(1)}× wire · ${t.validationErrorCount} errs`;
       }
@@ -759,15 +770,28 @@ async function bootstrap() {
       renderer.invalidateHiZ();
     },
     setCanyonBookmark(bookmarkId: string) {
-      if (renderer.canyon) {
+      if (renderer.sceneRenderer) {
         if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
-        renderer.canyon.applyBookmark(bookmarkId, renderer.camera, true);
+        renderer.sceneRenderer.applyBookmark(bookmarkId, renderer.camera, true);
+        syncCanyonBookmarkButtons();
+      }
+    },
+    setSceneBookmark(bookmarkId: string) {
+      if (renderer.sceneRenderer) {
+        if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
+        renderer.sceneRenderer.applyBookmark(bookmarkId, renderer.camera, true);
         syncCanyonBookmarkButtons();
       }
     },
     setCanyonLookAt(eye: [number, number, number], target: [number, number, number], fovYDeg = 48) {
-      if (renderer.canyon) {
-        renderer.canyon.setDirectCamera(renderer.camera, eye, target, fovYDeg);
+      if (renderer.sceneRenderer) {
+        renderer.sceneRenderer.setDirectCamera(renderer.camera, eye, target, fovYDeg);
+        syncCanyonBookmarkButtons();
+      }
+    },
+    setSceneLookAt(eye: [number, number, number], target: [number, number, number], fovYDeg = 48) {
+      if (renderer.sceneRenderer) {
+        renderer.sceneRenderer.setDirectCamera(renderer.camera, eye, target, fovYDeg);
         syncCanyonBookmarkButtons();
       }
     },
@@ -801,8 +825,8 @@ async function bootstrap() {
         renderer.renderFrame(true);
         frames++;
         await new Promise((r) => setTimeout(r, 8));
-        if (renderer.isCanyonSanctum && renderer.canyon) {
-          if (frames > 14 && renderer.canyon.isAllConverged()) {
+        if (renderer.isSceneMode && renderer.sceneRenderer) {
+          if (frames > 14 && renderer.sceneRenderer.isAllConverged()) {
             steadyZeroReqStreak++;
             if (steadyZeroReqStreak >= 4) break;
           } else {

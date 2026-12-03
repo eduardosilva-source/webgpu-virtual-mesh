@@ -1,4 +1,5 @@
-import canyonVgmWgsl from './shaders/canyon_vgm.wgsl?raw';
+import virtualMeshSceneWgsl from './shaders/virtual_mesh_scene.wgsl?raw';
+import defaultSceneHooksWgsl from './shaders/default_scene_hooks.wgsl?raw';
 import gtaoWgsl from './shaders/gtao.wgsl?raw';
 import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
 import visClassifyWgsl from './shaders/vis_classify.wgsl?raw';
@@ -27,11 +28,16 @@ import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
 import {
   buildInstanceMat4,
   buildNormalMat4,
-  buildSanctumOfTheSunCanyonScene,
   evaluateKeyframedTour,
-  type CanyonAssetSpec,
-  type CanyonSceneDefinition,
-} from '../world/canyon-scene.ts';
+  type VirtualMeshAssetSpec,
+  type VirtualMeshSceneDefinition,
+} from './scene-types.ts';
+
+const DEFAULT_VOLUMETRIC_DENSITY_WGSL = `
+fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
+  return exp(-max(wp.y - 0.5, 0.0) * 0.048);
+}
+`;
 
 const INST_UNIFORM_BYTES = 448; // 112 floats exact (includes prevView, prevProj, hizInfo, 128-bit instVisMask!)
 const INST_UNIFORM_STRIDE = 512; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
@@ -40,9 +46,9 @@ const GTAO_PARAM_BYTES = 96; // 24 floats exact
 const GTAO_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced gtaoAllUBuf!
 const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
 
-interface CanyonAssetGroup {
+interface SceneAssetGroup {
   groupIndex: number;
-  spec: CanyonAssetSpec;
+  spec: VirtualMeshAssetSpec;
   meta: VgmMetadata;
   pool: SharedGpuPagePoolSlice;
   streaming: StreamingManager;
@@ -151,7 +157,7 @@ async function loadMipmappedTexture2D(
   const mipCount = Math.floor(Math.log2(pot)) + 1;
 
   const tex = device.createTexture({
-    label: `canyon-tex-${url}`,
+    label: `vgm-scene-tex-${url}`,
     size: { width: pot, height: pot },
     mipLevelCount: mipCount,
     format: 'rgba8unorm',
@@ -203,35 +209,30 @@ const FRUSTUM_EDGE_INDICES = [
 ];
 
 /**
- * "Sanctum of the Sun Canyon" — Multi-Asset Film-Grade Virtualized Geometry Renderer:
- *   - 100% real Poly Haven CC0 red-rock canyon photogrammetry + ThreeDScans multi-million-triangle museum laser scans
- *   - ~105M+ effective virtualized triangles in a bounded ~48–56 MB GPU page pool
- *   - 6-pass GPU-driven WebGPU pipeline:
- *       1. GPU Compute Micro-LOD Selection & Culling (Main Camera + 2048x2048 Sun Shadow Camera)
- *       2. Virtualized 2048x2048 Directional Sun Shadow Map Pass
- *       3. Full-Res Pre-Z Depth Pass (zero shading overdraw!)
- *       4. Half-Res Screen-Space Horizon-Based GTAO + Separable Bilateral Depth Denoiser
- *       5. Main HDR 2K UV PBR + Multi-Bounce Warm Canyon GI + Sandstone Floor + Desert Sky Pass
- *       6. Shadow-Mapped 3D Volumetric Sunbeams (half-res ray-march -> 9-tap smooth additive composite)
- *       7. Cinematic HDR Bloom + Filmic ACES Post-Processing
+ * Generic Multi-Asset GPU-Driven Virtualized Geometry Scene Renderer (WebGPU 1.0 Core):
+ *   - Supports arbitrary multi-asset instanced scenes (100M+ effective triangles in bounded VRAM)
+ *   - Shared cross-asset 4 KB block arena (`SharedGpuPageArena`) + globally prioritized streaming
+ *   - 7-pass GPU-driven pipeline:
+ *       1. GPU Compute Micro-LOD Culling (Main Camera + Directional Sun Shadow Camera)
+ *       2. Virtualized 2048x2048 Directional Shadow Map Pass (smart motion/install cadence)
+ *       3. Single-Pass Hardware Visibility Buffer (r32uint ID + depth32float, 3-bucket drawIndirect)
+ *       4. Half-Res GTAO + 8x8 VisBuffer Tile Classify + 4-Mip LDS Hi-Z Pyramid Build
+ *       5. Deferred 8x8 Screen-Tile HDR Material Resolve + Ground Plane + Sky Dome
+ *       6. Half-Res Shadow-Mapped 3D Volumetric Light Scattering
+ *       7. Folded Volumetric Upsample + HDR Bloom + Filmic ACES Post-Processing
+ *   - Pluggable compile-time WGSL hooks (`scene.shaderHooks`) for custom PBR/sky/floor/volumetrics
  */
-/**
- * Water-filling proportional VRAM budget allocator across multi-asset scenes:
- * Caps every asset at its exact full-file ceiling (`totalPages * maxPageBytes`) so zero MB
- * is wasted on small rocks/ruins, redistributing 100% of surplus budget to multi-million-tri
- * centerpiece sculptures and large cliffs!
- */
-export class CanyonSanctumRenderer {
+export class VirtualMeshSceneRenderer {
   readonly device: GPUDevice;
-  readonly scene: CanyonSceneDefinition;
+  readonly scene: VirtualMeshSceneDefinition;
 
   tourActive = false;
   tourTimeSec = 0;
-  activeBookmarkId = 'sanctum';
+  activeBookmarkId = '';
 
   private sharedArena: SharedGpuPageArena | null = null;
-  private groups: CanyonAssetGroup[] = [];
-  private visSortEntries: Array<{ g: CanyonAssetGroup; minD: number; inFrustum: boolean }> = [];
+  private groups: SceneAssetGroup[] = [];
+  private visSortEntries: Array<{ g: SceneAssetGroup; minD: number; inFrustum: boolean }> = [];
   private allInstUniformBuf: GPUBuffer | null = null;
   private allInstUniformArr: ArrayBuffer | null = null;
   private feedbackRing: CoalescedFeedbackRing | null = null;
@@ -340,39 +341,42 @@ export class CanyonSanctumRenderer {
   private lastCpuToGpuBytes = 0;
   private steadyStateBytesWindow: number[] = [];
 
-  constructor(device: GPUDevice, scene?: CanyonSceneDefinition) {
+  constructor(device: GPUDevice, scene: VirtualMeshSceneDefinition) {
     this.device = device;
-    this.scene = scene ?? buildSanctumOfTheSunCanyonScene();
-    this.activeBookmarkId = this.scene.bookmarks[0]?.id ?? 'sanctum';
+    this.scene = scene;
+    this.activeBookmarkId = this.scene.bookmarks[0]?.id ?? '';
     this.initPipelinesAndSharedResources();
   }
 
   private initPipelinesAndSharedResources(): void {
     const device = this.device;
 
-    const canyonMod = device.createShaderModule({
-      label: 'canyon-vgm-shader',
-      code: canyonVgmWgsl,
+    const materialHooksWgsl = this.scene.shaderHooks?.materialAndEnvWgsl ?? defaultSceneHooksWgsl;
+    const volDensityWgsl = this.scene.shaderHooks?.volumetricDensityWgsl ?? DEFAULT_VOLUMETRIC_DENSITY_WGSL;
+
+    const sceneMod = device.createShaderModule({
+      label: 'vgm-scene-shader',
+      code: `${virtualMeshSceneWgsl}\n${materialHooksWgsl}`,
     });
     const gtaoMod = device.createShaderModule({
-      label: 'canyon-gtao-shader',
+      label: 'vgm-scene-gtao-shader',
       code: gtaoWgsl,
     });
     const hizMod = device.createShaderModule({
-      label: 'canyon-hiz-shader',
+      label: 'vgm-scene-hiz-shader',
       code: hizBuildWgsl,
     });
     const volMod = device.createShaderModule({
-      label: 'canyon-volumetric-shader',
-      code: volumetricLightWgsl,
+      label: 'vgm-scene-volumetric-shader',
+      code: `${volumetricLightWgsl}\n${volDensityWgsl}`,
     });
     const visClassifyMod = device.createShaderModule({
-      label: 'canyon-vis-classify-shader',
+      label: 'vgm-scene-vis-classify-shader',
       code: visClassifyWgsl,
     });
 
     this.matSampler = device.createSampler({
-      label: 'canyon-mat-sampler',
+      label: 'vgm-scene-mat-sampler',
       magFilter: 'linear',
       minFilter: 'linear',
       mipmapFilter: 'linear',
@@ -381,7 +385,7 @@ export class CanyonSanctumRenderer {
       addressModeV: 'repeat',
     });
     this.tileSampler = device.createSampler({
-      label: 'canyon-tile-sampler',
+      label: 'vgm-scene-tile-sampler',
       magFilter: 'linear',
       minFilter: 'linear',
       mipmapFilter: 'linear',
@@ -390,14 +394,14 @@ export class CanyonSanctumRenderer {
       addressModeV: 'repeat',
     });
     this.clampSampler = device.createSampler({
-      label: 'canyon-clamp-sampler',
+      label: 'vgm-scene-clamp-sampler',
       magFilter: 'linear',
       minFilter: 'linear',
       addressModeU: 'clamp-to-edge',
       addressModeV: 'clamp-to-edge',
     });
     this.shadowCmpSampler = device.createSampler({
-      label: 'canyon-shadow-cmp-sampler',
+      label: 'vgm-scene-shadow-cmp-sampler',
       compare: 'less-equal',
       magFilter: 'linear',
       minFilter: 'linear',
@@ -406,7 +410,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.shadowMapTex = device.createTexture({
-      label: 'canyon-shadow-2k',
+      label: 'vgm-scene-shadow-2k',
       size: { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE },
       format: 'depth32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
@@ -414,7 +418,7 @@ export class CanyonSanctumRenderer {
     this.shadowMapView = this.shadowMapTex.createView();
 
     this.dummyAoTex = device.createTexture({
-      label: 'canyon-dummy-ao',
+      label: 'vgm-scene-dummy-ao',
       size: { width: 1, height: 1 },
       format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -430,19 +434,19 @@ export class CanyonSanctumRenderer {
     // Uniforms & frustum wireframe vertices (24 vertices = 12 line segments * 3 floats)
     const mkU = (label: string, size: number) =>
       device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.lightUniformBuf = mkU('canyon-light-u', LIGHT_UNIFORM_BYTES);
-    this.gtaoAllUBuf = mkU('canyon-gtao-all-u', GTAO_PARAM_STRIDE * 3);
-    this.volParamBuf = mkU('canyon-vol-u', VOL_PARAM_BYTES);
+    this.lightUniformBuf = mkU('vgm-scene-light-u', LIGHT_UNIFORM_BYTES);
+    this.gtaoAllUBuf = mkU('vgm-scene-gtao-all-u', GTAO_PARAM_STRIDE * 3);
+    this.volParamBuf = mkU('vgm-scene-vol-u', VOL_PARAM_BYTES);
 
     this.frustumVertBuf = device.createBuffer({
-      label: 'canyon-frustum-lines',
+      label: 'vgm-scene-frustum-lines',
       size: FRUSTUM_EDGE_INDICES.length * 12,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     });
 
     // --- Bind Group Layouts ---
     this.computeBGL = device.createBindGroupLayout({
-      label: 'canyon-compute-bgl',
+      label: 'vgm-scene-compute-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
@@ -456,7 +460,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.computeHizBGL = device.createBindGroupLayout({
-      label: 'canyon-compute-hiz-bgl',
+      label: 'vgm-scene-compute-hiz-bgl',
       entries: [
         {
           binding: 0,
@@ -466,7 +470,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     this.hizMip0BGL = device.createBindGroupLayout({
-      label: 'canyon-hiz-mip0-bgl',
+      label: 'vgm-scene-hiz-mip0-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', viewDimension: '2d' } },
@@ -478,7 +482,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     this.hizReduceBGL = device.createBindGroupLayout({
-      label: 'canyon-hiz-reduce-bgl',
+      label: 'vgm-scene-hiz-reduce-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         {
@@ -494,7 +498,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     this.hizReduce4BGL = device.createBindGroupLayout({
-      label: 'canyon-hiz-reduce4-bgl',
+      label: 'vgm-scene-hiz-reduce4-bgl',
       entries: [
         {
           binding: 2,
@@ -525,7 +529,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.resetBGL = device.createBindGroupLayout({
-      label: 'canyon-reset-bgl',
+      label: 'vgm-scene-reset-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
@@ -535,7 +539,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.depthAssetBGL = device.createBindGroupLayout({
-      label: 'canyon-depth-asset-bgl',
+      label: 'vgm-scene-depth-asset-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
@@ -545,7 +549,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.assetRenderBGL = device.createBindGroupLayout({
-      label: 'canyon-asset-render-bgl',
+      label: 'vgm-scene-asset-render-bgl',
       entries: [
         {
           binding: 0,
@@ -581,15 +585,15 @@ export class CanyonSanctumRenderer {
       ],
     });
 
-    this.emptyBGL = device.createBindGroupLayout({ label: 'canyon-empty-bgl', entries: [] });
+    this.emptyBGL = device.createBindGroupLayout({ label: 'vgm-scene-empty-bgl', entries: [] });
     this.emptyBG = device.createBindGroup({
-      label: 'canyon-empty-bg',
+      label: 'vgm-scene-empty-bg',
       layout: this.emptyBGL,
       entries: [],
     });
 
     this.lightBGL = device.createBindGroupLayout({
-      label: 'canyon-light-bgl',
+      label: 'vgm-scene-light-bgl',
       entries: [
         {
           binding: 0,
@@ -609,7 +613,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.floorDepthBGL = device.createBindGroupLayout({
-      label: 'canyon-floor-depth-bgl',
+      label: 'vgm-scene-floor-depth-bgl',
       entries: [
         {
           binding: 0,
@@ -619,13 +623,13 @@ export class CanyonSanctumRenderer {
       ],
     });
     this.floorDepthBG = device.createBindGroup({
-      label: 'canyon-floor-depth-bg',
+      label: 'vgm-scene-floor-depth-bg',
       layout: this.floorDepthBGL,
       entries: [{ binding: 0, resource: { buffer: this.lightUniformBuf } }],
     });
 
     this.visClassifyBGL = device.createBindGroupLayout({
-      label: 'canyon-vis-classify-bgl',
+      label: 'vgm-scene-vis-classify-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'uint', viewDimension: '2d' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
@@ -634,7 +638,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.gtaoBGL = device.createBindGroupLayout({
-      label: 'canyon-gtao-bgl',
+      label: 'vgm-scene-gtao-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth' } },
@@ -648,7 +652,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.volMarchBGL = device.createBindGroupLayout({
-      label: 'canyon-vol-march-bgl',
+      label: 'vgm-scene-vol-march-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
@@ -665,52 +669,52 @@ export class CanyonSanctumRenderer {
       bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
     });
     this.resetPipeline = device.createComputePipeline({
-      label: 'canyon-reset-indirect',
+      label: 'vgm-scene-reset-indirect',
       layout: resetLayout,
-      compute: { module: canyonMod, entryPoint: 'reset_canyon_indirect' },
+      compute: { module: sceneMod, entryPoint: 'reset_scene_indirect' },
     });
     this.cullPipeline = device.createComputePipeline({
-      label: 'canyon-cull',
+      label: 'vgm-scene-cull',
       layout: computeLayout,
-      compute: { module: canyonMod, entryPoint: 'cull_canyon' },
+      compute: { module: sceneMod, entryPoint: 'cull_scene' },
     });
 
     this.hizMip0Pipeline = device.createComputePipeline({
-      label: 'canyon-hiz-mip0',
+      label: 'vgm-scene-hiz-mip0',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
       compute: { module: hizMod, entryPoint: 'build_mip0' },
     });
     this.hizReducePipeline = device.createComputePipeline({
-      label: 'canyon-hiz-reduce',
+      label: 'vgm-scene-hiz-reduce',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
       compute: { module: hizMod, entryPoint: 'reduce_mip' },
     });
     this.hizReduce4Pipeline = device.createComputePipeline({
-      label: 'canyon-hiz-reduce4',
+      label: 'vgm-scene-hiz-reduce4',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduce4BGL] }),
       compute: { module: hizMod, entryPoint: 'reduce_mip4' },
     });
 
     const gtaoLayout = device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBGL] });
     this.gtaoComputePipeline = device.createComputePipeline({
-      label: 'canyon-gtao-compute',
+      label: 'vgm-scene-gtao-compute',
       layout: gtaoLayout,
       compute: { module: gtaoMod, entryPoint: 'compute_gtao' },
     });
     this.gtaoBlurPipeline = device.createComputePipeline({
-      label: 'canyon-gtao-blur',
+      label: 'vgm-scene-gtao-blur',
       layout: gtaoLayout,
       compute: { module: gtaoMod, entryPoint: 'blur_gtao' },
     });
 
     const visClassifyLayout = device.createPipelineLayout({ bindGroupLayouts: [this.visClassifyBGL] });
     this.visResetTilesPipeline = device.createComputePipeline({
-      label: 'canyon-vis-reset-tiles',
+      label: 'vgm-scene-vis-reset-tiles',
       layout: visClassifyLayout,
       compute: { module: visClassifyMod, entryPoint: 'reset_vis_tiles' },
     });
     this.visClassifyTilesPipeline = device.createComputePipeline({
-      label: 'canyon-vis-classify-tiles',
+      label: 'vgm-scene-vis-classify-tiles',
       layout: visClassifyLayout,
       compute: { module: visClassifyMod, entryPoint: 'classify_vis_tiles' },
     });
@@ -728,7 +732,7 @@ export class CanyonSanctumRenderer {
       device.createRenderPipeline({
         label,
         layout: depthAssetLayout,
-        vertex: { module: canyonMod, entryPoint },
+        vertex: { module: sceneMod, entryPoint },
         primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
         depthStencil: {
           format: 'depth32float',
@@ -738,18 +742,18 @@ export class CanyonSanctumRenderer {
           depthBiasSlopeScale: 2.2,
         },
       });
-    this.shadowDepthPipeline = mkShadowPipe('canyon-shadow-depth-b0', 'vs_canyon_depth');
-    this.shadowDepthPipelineB1 = mkShadowPipe('canyon-shadow-depth-b1', 'vs_canyon_depth_b1');
-    this.shadowDepthPipelineB2 = mkShadowPipe('canyon-shadow-depth-b2', 'vs_canyon_depth_b2');
+    this.shadowDepthPipeline = mkShadowPipe('vgm-scene-shadow-depth-b0', 'vs_scene_depth');
+    this.shadowDepthPipelineB1 = mkShadowPipe('vgm-scene-shadow-depth-b1', 'vs_scene_depth_b1');
+    this.shadowDepthPipelineB2 = mkShadowPipe('vgm-scene-shadow-depth-b2', 'vs_scene_depth_b2');
 
     const mkVisPipe = (label: string, entryPoint: string) =>
       device.createRenderPipeline({
         label,
         layout: depthAssetLayout,
-        vertex: { module: canyonMod, entryPoint },
+        vertex: { module: sceneMod, entryPoint },
         fragment: {
-          module: canyonMod,
-          entryPoint: 'fs_canyon_vis',
+          module: sceneMod,
+          entryPoint: 'fs_scene_vis',
           targets: [{ format: 'r32uint' }],
         },
         primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
@@ -759,16 +763,16 @@ export class CanyonSanctumRenderer {
           depthCompare: 'less',
         },
       });
-    this.visMeshPipeline = mkVisPipe('canyon-visbuffer-mesh-b0', 'vs_canyon_vis');
-    this.visMeshPipelineB1 = mkVisPipe('canyon-visbuffer-mesh-b1', 'vs_canyon_vis_b1');
-    this.visMeshPipelineB2 = mkVisPipe('canyon-visbuffer-mesh-b2', 'vs_canyon_vis_b2');
+    this.visMeshPipeline = mkVisPipe('vgm-scene-visbuffer-mesh-b0', 'vs_scene_vis');
+    this.visMeshPipelineB1 = mkVisPipe('vgm-scene-visbuffer-mesh-b1', 'vs_scene_vis_b1');
+    this.visMeshPipelineB2 = mkVisPipe('vgm-scene-visbuffer-mesh-b2', 'vs_scene_vis_b2');
 
     this.prezFloorPipeline = device.createRenderPipeline({
-      label: 'canyon-prez-floor',
+      label: 'vgm-scene-prez-floor',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.emptyBGL, this.floorDepthBGL] }),
-      vertex: { module: canyonMod, entryPoint: 'vs_canyon_floor' },
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
       fragment: {
-        module: canyonMod,
+        module: sceneMod,
         entryPoint: 'fs_vis_zero',
         targets: [{ format: 'r32uint' }],
       },
@@ -781,11 +785,11 @@ export class CanyonSanctumRenderer {
     });
 
     this.visResolvePipeline = device.createRenderPipeline({
-      label: 'canyon-vis-tile-resolve-hdr',
+      label: 'vgm-scene-vis-tile-resolve-hdr',
       layout: mainAssetLayout,
-      vertex: { module: canyonMod, entryPoint: 'vs_vis_tile' },
+      vertex: { module: sceneMod, entryPoint: 'vs_vis_tile' },
       fragment: {
-        module: canyonMod,
+        module: sceneMod,
         entryPoint: 'fs_vis_tile',
         targets: [{ format: 'rgba16float' }],
       },
@@ -798,12 +802,12 @@ export class CanyonSanctumRenderer {
     });
 
     this.mainFloorPipeline = device.createRenderPipeline({
-      label: 'canyon-main-floor-hdr',
+      label: 'vgm-scene-main-floor-hdr',
       layout: lightOnlyLayout,
-      vertex: { module: canyonMod, entryPoint: 'vs_canyon_floor' },
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
       fragment: {
-        module: canyonMod,
-        entryPoint: 'fs_canyon_floor',
+        module: sceneMod,
+        entryPoint: 'fs_scene_floor',
         targets: [{ format: 'rgba16float' }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -815,12 +819,12 @@ export class CanyonSanctumRenderer {
     });
 
     this.skyPipeline = device.createRenderPipeline({
-      label: 'canyon-sky-hdr',
+      label: 'vgm-scene-sky-hdr',
       layout: lightOnlyLayout,
-      vertex: { module: canyonMod, entryPoint: 'vs_canyon_sky' },
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_sky' },
       fragment: {
-        module: canyonMod,
-        entryPoint: 'fs_canyon_sky',
+        module: sceneMod,
+        entryPoint: 'fs_scene_sky',
         targets: [{ format: 'rgba16float' }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -832,11 +836,11 @@ export class CanyonSanctumRenderer {
     });
 
     this.frustumPipeline = device.createRenderPipeline({
-      label: 'canyon-frustum-lines',
+      label: 'vgm-scene-frustum-lines',
       layout: lightOnlyLayout,
       vertex: {
-        module: canyonMod,
-        entryPoint: 'vs_canyon_frustum',
+        module: sceneMod,
+        entryPoint: 'vs_scene_frustum',
         buffers: [
           {
             arrayStride: 12,
@@ -845,8 +849,8 @@ export class CanyonSanctumRenderer {
         ],
       },
       fragment: {
-        module: canyonMod,
-        entryPoint: 'fs_canyon_frustum',
+        module: sceneMod,
+        entryPoint: 'fs_scene_frustum',
         targets: [
           {
             format: 'rgba16float',
@@ -866,7 +870,7 @@ export class CanyonSanctumRenderer {
     });
 
     this.volMarchPipeline = device.createRenderPipeline({
-      label: 'canyon-vol-march',
+      label: 'vgm-scene-vol-march',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.volMarchBGL] }),
       vertex: { module: volMod, entryPoint: 'vs_vol' },
       fragment: {
@@ -927,7 +931,7 @@ export class CanyonSanctumRenderer {
     );
     if (this.destroyed) return;
     const validMetas = fetchedMetas.filter(
-      (x): x is { spec: CanyonAssetSpec; meta: VgmMetadata } => x !== null
+      (x): x is { spec: VirtualMeshAssetSpec; meta: VgmMetadata } => x !== null
     );
     // Unified 4 KB-granular cross-asset GPU page arena: 100% of VRAM dynamically shared across all assets!
     const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
@@ -937,7 +941,7 @@ export class CanyonSanctumRenderer {
     const allUniformBytes = Math.max(INST_UNIFORM_STRIDE * 2, numGroups * 2 * INST_UNIFORM_STRIDE);
     const allInstUniformArr = new ArrayBuffer(allUniformBytes);
     const allInstUniformBuf = this.device.createBuffer({
-      label: 'canyon-all-inst-uniforms',
+      label: 'vgm-scene-all-inst-uniforms',
       size: allUniformBytes,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
@@ -951,7 +955,7 @@ export class CanyonSanctumRenderer {
         this.streamCoord.register(spec.id, streaming);
 
         const clusterMetaBuf = this.device.createBuffer({
-          label: `canyon-cm-${spec.id}`,
+          label: `vgm-scene-cm-${spec.id}`,
           size: meta.clusterMetaBytes.byteLength,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
@@ -994,7 +998,7 @@ export class CanyonSanctumRenderer {
           instF32[off + 39] = lRad * maxScale * 1.04;
         }
         const instancesBuf = this.device.createBuffer({
-          label: `canyon-inst-${spec.id}`,
+          label: `vgm-scene-inst-${spec.id}`,
           size: instF32.byteLength,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
@@ -1034,43 +1038,43 @@ export class CanyonSanctumRenderer {
         const shadowUniformU32 = new Uint32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
 
         const mainVisibleBuf = this.device.createBuffer({
-          label: `canyon-vis-main-${spec.id}`,
+          label: `vgm-scene-vis-main-${spec.id}`,
           size: maxVisible * 16,
           usage: GPUBufferUsage.STORAGE,
         });
         const shadowVisibleBuf = this.device.createBuffer({
-          label: `canyon-vis-shad-${spec.id}`,
+          label: `vgm-scene-vis-shad-${spec.id}`,
           size: maxVisible * 16,
           usage: GPUBufferUsage.STORAGE,
         });
         const mainCtrlBuf = this.device.createBuffer({
-          label: `canyon-ctrl-main-${spec.id}`,
+          label: `vgm-scene-ctrl-main-${spec.id}`,
           size: 80,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
         });
         const shadowCtrlBuf = this.device.createBuffer({
-          label: `canyon-ctrl-shad-${spec.id}`,
+          label: `vgm-scene-ctrl-shad-${spec.id}`,
           size: 80,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
         });
         const mainInstMvpBuf = this.device.createBuffer({
-          label: `canyon-mvp-main-${spec.id}`,
+          label: `vgm-scene-mvp-main-${spec.id}`,
           size: Math.max(64, list.length * 64),
           usage: GPUBufferUsage.STORAGE,
         });
         const shadowInstMvpBuf = this.device.createBuffer({
-          label: `canyon-mvp-shad-${spec.id}`,
+          label: `vgm-scene-mvp-shad-${spec.id}`,
           size: Math.max(64, list.length * 64),
           usage: GPUBufferUsage.STORAGE,
         });
 
         const groupReqBuf = this.device.createBuffer({
-          label: `canyon-req-${spec.id}`,
+          label: `vgm-scene-req-${spec.id}`,
           size: Math.max(4, meta.header.totalGroups * 4),
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         const pageUseBuf = this.device.createBuffer({
-          label: `canyon-use-${spec.id}`,
+          label: `vgm-scene-use-${spec.id}`,
           size: Math.max(4, meta.header.totalPages * 4),
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
@@ -1079,7 +1083,7 @@ export class CanyonSanctumRenderer {
         const norTex = this.texCache.get(spec.norUrl)!;
         const armTex = this.texCache.get(spec.armUrl)!;
 
-        const g: CanyonAssetGroup = {
+        const g: SceneAssetGroup = {
           groupIndex,
           spec,
           meta,
@@ -1155,12 +1159,12 @@ export class CanyonSanctumRenderer {
     this.steadyStateBytesWindow = [];
   }
 
-  private bindAssetGroup(g: CanyonAssetGroup): void {
+  private bindAssetGroup(g: SceneAssetGroup): void {
     const uBuf = this.allInstUniformBuf!;
     const mainURes = { buffer: uBuf, offset: g.mainUniformOffset, size: INST_UNIFORM_BYTES };
     const shadURes = { buffer: uBuf, offset: g.shadowUniformOffset, size: INST_UNIFORM_BYTES };
     g.mainResetBG = this.device.createBindGroup({
-      label: `canyon-rst-main-${g.spec.id}`,
+      label: `vgm-scene-rst-main-${g.spec.id}`,
       layout: this.resetBGL,
       entries: [
         { binding: 0, resource: mainURes },
@@ -1170,7 +1174,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     g.shadowResetBG = this.device.createBindGroup({
-      label: `canyon-rst-shad-${g.spec.id}`,
+      label: `vgm-scene-rst-shad-${g.spec.id}`,
       layout: this.resetBGL,
       entries: [
         { binding: 0, resource: shadURes },
@@ -1180,7 +1184,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     g.mainComputeBG = this.device.createBindGroup({
-      label: `canyon-cbg-main-${g.spec.id}`,
+      label: `vgm-scene-cbg-main-${g.spec.id}`,
       layout: this.computeBGL,
       entries: [
         { binding: 0, resource: mainURes },
@@ -1194,7 +1198,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     g.shadowComputeBG = this.device.createBindGroup({
-      label: `canyon-cbg-shad-${g.spec.id}`,
+      label: `vgm-scene-cbg-shad-${g.spec.id}`,
       layout: this.computeBGL,
       entries: [
         { binding: 0, resource: shadURes },
@@ -1209,7 +1213,7 @@ export class CanyonSanctumRenderer {
     });
 
     g.mainDepthBG = this.device.createBindGroup({
-      label: `canyon-dbg-main-${g.spec.id}`,
+      label: `vgm-scene-dbg-main-${g.spec.id}`,
       layout: this.depthAssetBGL,
       entries: [
         { binding: 0, resource: mainURes },
@@ -1219,7 +1223,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     g.shadowDepthBG = this.device.createBindGroup({
-      label: `canyon-dbg-shad-${g.spec.id}`,
+      label: `vgm-scene-dbg-shad-${g.spec.id}`,
       layout: this.depthAssetBGL,
       entries: [
         { binding: 0, resource: shadURes },
@@ -1234,7 +1238,7 @@ export class CanyonSanctumRenderer {
     const armView = g.armTex.createView();
 
     g.mainRenderBG = this.device.createBindGroup({
-      label: `canyon-rbg-main-${g.spec.id}`,
+      label: `vgm-scene-rbg-main-${g.spec.id}`,
       layout: this.assetRenderBGL,
       entries: [
         { binding: 0, resource: mainURes },
@@ -1251,7 +1255,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     g.shadowRenderBG = this.device.createBindGroup({
-      label: `canyon-rbg-shad-${g.spec.id}`,
+      label: `vgm-scene-rbg-shad-${g.spec.id}`,
       layout: this.assetRenderBGL,
       entries: [
         { binding: 0, resource: shadURes },
@@ -1288,7 +1292,7 @@ export class CanyonSanctumRenderer {
     const hizMipCount = Math.floor(Math.log2(Math.max(hizW0, hizH0))) + 1;
 
     const depthTex = this.device.createTexture({
-      label: 'canyon-depth',
+      label: 'vgm-scene-depth',
       size: { width, height },
       format: 'depth32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
@@ -1296,7 +1300,7 @@ export class CanyonSanctumRenderer {
     const depthView = depthTex.createView();
 
     const visTex = this.device.createTexture({
-      label: 'canyon-visbuffer-r32u',
+      label: 'vgm-scene-visbuffer-r32u',
       size: { width, height },
       format: 'r32uint',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
@@ -1305,17 +1309,17 @@ export class CanyonSanctumRenderer {
     const tilesX = Math.max(1, (width + 7) >>> 3);
     const tilesY = Math.max(1, (height + 7) >>> 3);
     const tileIndirectBuf = this.device.createBuffer({
-      label: 'canyon-vis-tile-indirect',
+      label: 'vgm-scene-vis-tile-indirect',
       size: 32 * 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
     });
     const tileListBuf = this.device.createBuffer({
-      label: 'canyon-vis-tile-list',
+      label: 'vgm-scene-vis-tile-list',
       size: 32 * tilesX * tilesY * 4,
       usage: GPUBufferUsage.STORAGE,
     });
     const visClassifyBG = this.device.createBindGroup({
-      label: 'canyon-vis-classify-bg',
+      label: 'vgm-scene-vis-classify-bg',
       layout: this.visClassifyBGL,
       entries: [
         { binding: 0, resource: visView },
@@ -1325,7 +1329,7 @@ export class CanyonSanctumRenderer {
     });
 
     const hizTex = this.device.createTexture({
-      label: 'canyon-hiz-pyramid',
+      label: 'vgm-scene-hiz-pyramid',
       size: { width: hizW0, height: hizH0 },
       mipLevelCount: hizMipCount,
       format: 'r32float',
@@ -1399,7 +1403,7 @@ export class CanyonSanctumRenderer {
       }
     }
     const computeHizBG1 = this.device.createBindGroup({
-      label: 'canyon-compute-hiz-bg1',
+      label: 'vgm-scene-compute-hiz-bg1',
       layout: this.computeHizBGL,
       entries: [{ binding: 0, resource: hizFullView }],
     });
@@ -1412,13 +1416,13 @@ export class CanyonSanctumRenderer {
         format: 'rgba8unorm',
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
       });
-    const aoTexA = mkAo('canyon-gtao-a');
-    const aoTexB = mkAo('canyon-gtao-b');
+    const aoTexA = mkAo('vgm-scene-gtao-a');
+    const aoTexB = mkAo('vgm-scene-gtao-b');
     const aoViewA = aoTexA.createView();
     const aoViewB = aoTexB.createView();
 
     const volHalfTex = this.device.createTexture({
-      label: 'canyon-vol-half',
+      label: 'vgm-scene-vol-half',
       size: { width: halfW, height: halfH },
       format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
@@ -1426,7 +1430,7 @@ export class CanyonSanctumRenderer {
     const volHalfView = volHalfTex.createView();
 
     const gtaoRawBG = this.device.createBindGroup({
-      label: 'canyon-gtao-raw-bg',
+      label: 'vgm-scene-gtao-raw-bg',
       layout: this.gtaoBGL,
       entries: [
         { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: 0, size: GTAO_PARAM_BYTES } },
@@ -1436,7 +1440,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     const gtaoBlurHBG = this.device.createBindGroup({
-      label: 'canyon-gtao-bh-bg',
+      label: 'vgm-scene-gtao-bh-bg',
       layout: this.gtaoBGL,
       entries: [
         { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: GTAO_PARAM_STRIDE, size: GTAO_PARAM_BYTES } },
@@ -1446,7 +1450,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     const gtaoBlurVBG = this.device.createBindGroup({
-      label: 'canyon-gtao-bv-bg',
+      label: 'vgm-scene-gtao-bv-bg',
       layout: this.gtaoBGL,
       entries: [
         { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: GTAO_PARAM_STRIDE * 2, size: GTAO_PARAM_BYTES } },
@@ -1457,7 +1461,7 @@ export class CanyonSanctumRenderer {
     });
 
     const volMarchBG = this.device.createBindGroup({
-      label: 'canyon-vol-march-bg',
+      label: 'vgm-scene-vol-march-bg',
       layout: this.volMarchBGL,
       entries: [
         { binding: 0, resource: { buffer: this.volParamBuf } },
@@ -1467,7 +1471,7 @@ export class CanyonSanctumRenderer {
       ],
     });
     const lightBG = this.device.createBindGroup({
-      label: 'canyon-light-bg',
+      label: 'vgm-scene-light-bg',
       layout: this.lightBGL,
       entries: [
         { binding: 0, resource: { buffer: this.lightUniformBuf } },
@@ -1636,7 +1640,7 @@ export class CanyonSanctumRenderer {
     if (hasInput) {
       this.tourActive = false;
       camera.clearDirectLookAt();
-      // High-speed responsive free-fly: 55 m/s cruise, 165 m/s with Shift turbo (crosses 260m canyon in 1.5s!)
+      // High-speed responsive free-fly: 55 m/s cruise, 165 m/s with Shift turbo
       const maxSpeed = keys.fast ? 165.0 : 55.0;
 
       const fx = camera.target[0] - camera.eyePos[0];
@@ -1721,7 +1725,7 @@ export class CanyonSanctumRenderer {
   flyUpForFreezeInspect(camera: OrbitCamera): void {
     this.tourActive = false;
     // Pull out diagonally above & behind the frozen camera so the glowing cyan frustum wedge
-    // slicing out ~1% of the 100M+ tri canyon & cavern is dramatically visible!
+    // slicing out ~1% of the 100M+ tri virtualized scene is clearly visible!
     const fx = this.preFreezeTarget[0] - this.preFreezeEye[0];
     const fy = this.preFreezeTarget[1] - this.preFreezeEye[1];
     const fz = this.preFreezeTarget[2] - this.preFreezeEye[2];
@@ -1748,7 +1752,7 @@ export class CanyonSanctumRenderer {
   }
 
   private fillInstUniforms(
-    g: CanyonAssetGroup,
+    g: SceneAssetGroup,
     isShadow: boolean,
     viewProj: Mat4,
     frustumPlanes: Float32Array,
@@ -1809,7 +1813,7 @@ export class CanyonSanctumRenderer {
     u32[106] = Math.max(0, targets.hizMipCount - 1);
     u32[107] = !isShadow && useHiZ ? 1 : 0;
 
-    // 128-bit CPU frustum bitmask for constant-cache cycle-1 instance early-out in cull_canyon & reset_canyon_indirect!
+    // 128-bit CPU frustum bitmask for constant-cache cycle-1 instance early-out in cull_scene & reset_scene_indirect!
     const doFrust = (flags & 1) !== 0;
     let m0 = 0, m1 = 0, m2 = 0, m3 = 0;
     const sp = g.instanceWorldSpheres;
@@ -1945,27 +1949,21 @@ export class CanyonSanctumRenderer {
       uploadedBytes += this.sharedArena.endInstallBatch(encoder);
     }
 
-    // Adaptive shadow frustum tailored per showcase world (snapped to world-texel grid -> zero shadow shimmer!)
-    const inValley = Math.max(0, Math.min(1, (-camera.eyePos[2] - 18.0) / 36.0));
-    let shadowHalfExt = 52.0 + inValley * 76.0;
-    let shadowDepthRange = 280.0 + inValley * 180.0;
-    let shadowFocus: Vec3 =
-      inValley < 0.35
-        ? [0.0, 5.5, -8.0]
-        : [
-            camera.target[0] * 0.45 + camera.eyePos[0] * 0.55,
-            8.0,
-            Math.max(-165.0, Math.min(-16.0, camera.target[2] * 0.55 + camera.eyePos[2] * 0.45)),
-          ];
-    if (this.scene.themeId !== 0) {
-      shadowHalfExt = this.scene.themeId === 1 ? 92.0 : 68.0;
-      shadowDepthRange = 320.0;
-      shadowFocus = [
-        camera.target[0] * 0.55 + camera.eyePos[0] * 0.45,
-        6.0,
-        camera.target[2] * 0.55 + camera.eyePos[2] * 0.45,
-      ];
-    }
+    // Directional shadow frustum bounds (delegated to optional scene callback, snapped to world-texel grid!)
+    const shadowBounds = this.scene.computeShadowBounds
+      ? this.scene.computeShadowBounds(camera.eyePos, camera.target)
+      : {
+          focus: [
+            camera.target[0] * 0.55 + camera.eyePos[0] * 0.45,
+            6.0,
+            camera.target[2] * 0.55 + camera.eyePos[2] * 0.45,
+          ] as Vec3,
+          halfExtent: 80.0,
+          depthRange: 320.0,
+        };
+    let shadowHalfExt = shadowBounds.halfExtent;
+    const shadowDepthRange = shadowBounds.depthRange;
+    let shadowFocus: Vec3 = [shadowBounds.focus[0], shadowBounds.focus[1], shadowBounds.focus[2]];
     // Snap shadow focus & half-extent to coarse world-space increments so shadow edges stay razor-locked!
     const snapStep = Math.max(0.5, (2.0 * shadowHalfExt) / 256.0);
     shadowFocus = [
@@ -2048,7 +2046,11 @@ export class CanyonSanctumRenderer {
     lf[48] = camera.eyePos[0]; lf[49] = camera.eyePos[1]; lf[50] = camera.eyePos[2]; lf[51] = timeSec;
     lf[52] = sunDir[0]; lf[53] = sunDir[1]; lf[54] = sunDir[2]; lf[55] = 1.0 / SHADOW_MAP_SIZE;
     lf[56] = width; lf[57] = height; lf[58] = settings.visMode; lf[59] = 1.0;
-    lf[60] = this.scene.themeId; lf[61] = this.scene.floorY; lf[62] = 1.0; lf[63] = 1.0;
+    const sp = this.scene.sceneParams;
+    lf[60] = this.scene.shaderHooks?.proceduralFloor ? 1.0 : 0.0;
+    lf[61] = this.scene.floorY;
+    lf[62] = sp ? sp[2] : 1.0;
+    lf[63] = sp ? sp[3] : 1.0;
     this.device.queue.writeBuffer(this.lightUniformBuf, 0, lf);
 
     // Coalesced single-IPC writeBuffer for all 3 GTAO passes (raw, blurH, blurV)!
@@ -2057,8 +2059,8 @@ export class CanyonSanctumRenderer {
     const fillGtaoSlice = (f32Off: number, dirX: number, dirY: number) => {
       gf.set(this.invProjMat, f32Off);
       gf[f32Off + 16] = width; gf[f32Off + 17] = height; gf[f32Off + 18] = targets.halfW; gf[f32Off + 19] = targets.halfH;
-      gf[f32Off + 20] = 1.85; // 1.85m world-space contact & crevice occlusion radius!
-      gf[f32Off + 21] = 1.38; // Rich cinematic cavern crevice grounding
+      gf[f32Off + 20] = 1.85; // 1.85m world-space contact & crevice occlusion radius
+      gf[f32Off + 21] = 1.38; // Crevice ambient occlusion intensity
       gf[f32Off + 22] = dirX; gf[f32Off + 23] = dirY;
     };
     const gStrideF32 = GTAO_PARAM_STRIDE >>> 2;
@@ -2067,19 +2069,20 @@ export class CanyonSanctumRenderer {
     fillGtaoSlice(gStrideF32 * 2, 0, 1);
     this.device.queue.writeBuffer(this.gtaoAllUBuf, 0, gf);
 
-    // Update Volumetric Sunbeam uniform buffers
+    // Update Volumetric Light Scattering uniform buffers
     const vf = this.volParamF32;
     vf.set(camera.invViewProjMatrix, 0);
     vf.set(activeShadowVP, 16);
     vf[32] = camera.eyePos[0]; vf[33] = camera.eyePos[1]; vf[34] = camera.eyePos[2]; vf[35] = timeSec;
     vf[36] = sunDir[0]; vf[37] = sunDir[1]; vf[38] = sunDir[2];
-    const volAtten = this.scene.themeId === 0 ? 1.0 - inValley * 0.65 : 1.0;
-    vf[39] = this.scene.volStrength * volAtten;
-    vf[40] = width; vf[41] = height; vf[42] = this.scene.themeId === 0 ? 62.0 : 88.0; vf[43] = settings.visMode;
-    vf[44] = this.scene.volBeamColor[0];
-    vf[45] = this.scene.volBeamColor[1];
-    vf[46] = this.scene.volBeamColor[2];
-    vf[47] = this.scene.themeId;
+    const volCfg = this.scene.volumetric;
+    const volAtten = volCfg.computeAttenuation ? volCfg.computeAttenuation(camera.eyePos, camera.target) : 1.0;
+    vf[39] = volCfg.strength * volAtten;
+    vf[40] = width; vf[41] = height; vf[42] = volCfg.maxRayDist; vf[43] = settings.visMode;
+    vf[44] = volCfg.beamColor[0];
+    vf[45] = volCfg.beamColor[1];
+    vf[46] = volCfg.beamColor[2];
+    vf[47] = sp ? sp[0] : 0.0;
     this.device.queue.writeBuffer(this.volParamBuf, 0, vf);
 
     // Clear per-frame group request buffers BEFORE culling so ctrl.requestedGroups is 100% exact every frame
@@ -2092,7 +2095,7 @@ export class CanyonSanctumRenderer {
     // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
     // =========================================================================
     const cullPass = encoder.beginComputePass({
-      label: 'canyon-cull-all',
+      label: 'vgm-scene-cull-all',
       ...(recordTs && querySet
         ? {
             timestampWrites: {
@@ -2148,7 +2151,7 @@ export class CanyonSanctumRenderer {
     this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
 
     // CPU front-to-back Early-Z sort + reuse exact 128-bit frustum bitmask from fillInstUniforms (< 0.003ms):
-    // skips cull_canyon dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
+    // skips cull_scene dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
     const eyeX = camera.eyePos[0];
     const eyeY = camera.eyePos[1];
     const eyeZ = camera.eyePos[2];
@@ -2216,7 +2219,7 @@ export class CanyonSanctumRenderer {
     if (recordTs && querySet) tsMask |= 1; // bit 0: cull [0..1]
     if (shouldUpdateShadow) {
       const shadowPass = encoder.beginRenderPass({
-        label: 'canyon-shadow-pass',
+        label: 'vgm-scene-shadow-pass',
         colorAttachments: [],
         depthStencilAttachment: {
           view: this.shadowMapView,
@@ -2259,7 +2262,7 @@ export class CanyonSanctumRenderer {
     // indirect buckets (192 / 288 / 384 verts) eliminate wasted degenerate VS lanes!
     // =========================================================================
     const visPass = encoder.beginRenderPass({
-      label: 'canyon-visbuffer-pass',
+      label: 'vgm-scene-visbuffer-pass',
       colorAttachments: [
         {
           view: targets.visView,
@@ -2309,7 +2312,7 @@ export class CanyonSanctumRenderer {
     // PASS 4: HALF-RES GTAO + HI-Z PYRAMID + 16x16 VISIBILITY TILE CLASSIFY!
     // =========================================================================
     const gtaoPass = encoder.beginComputePass({
-      label: 'canyon-gtao-hiz-classify-pass',
+      label: 'vgm-scene-gtao-hiz-classify-pass',
       ...(recordTs && querySet
         ? {
             timestampWrites: {
@@ -2367,7 +2370,7 @@ export class CanyonSanctumRenderer {
     // PASS 5: DEFERRED VISIBILITY-BUFFER 16x16 TILE HDR PBR + FLOOR + SKY!
     // =========================================================================
     const mainPass = encoder.beginRenderPass({
-      label: 'canyon-main-hdr-pass',
+      label: 'vgm-scene-main-hdr-pass',
       colorAttachments: [
         {
           view: hdrView,
@@ -2420,7 +2423,7 @@ export class CanyonSanctumRenderer {
     if (recordTs && querySet) tsMask |= 4 | 2; // bit 2: gtao/hiz [4..5], bit 1: main [2..3]
     if (settings.visMode === 0) {
       const volMarchPass = encoder.beginRenderPass({
-        label: 'canyon-vol-march-pass',
+        label: 'vgm-scene-vol-march-pass',
         colorAttachments: [
           {
             view: targets.volHalfView,

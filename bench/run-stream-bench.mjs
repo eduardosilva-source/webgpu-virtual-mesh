@@ -112,11 +112,11 @@ async function getCanyonDetailedStats(page, baseline = null) {
     let totalNetworkBytes = 0;
     let totalAssetFileBytes = 0;
     const perAsset = [];
-    if (r.isCanyonSanctum && r.canyon) {
-      const worldId = r.canyon.scene?.id ?? 'sanctum_canyon';
+    if (r.isSceneMode && r.sceneRenderer) {
+      const worldId = r.sceneRenderer.scene?.id ?? 'sanctum_canyon';
       const cat = window.__vgmBench.catalog.find((c) => c.id === worldId);
       totalAssetFileBytes = cat?.fileSizeBytes ?? 126171528;
-      for (const g of r.canyon.groups) {
+      for (const g of r.sceneRenderer.groups) {
         const ps = g.pool.getStats();
         const ss = g.streaming.getStats();
         totalInstalls += ps.totalInstalls;
@@ -235,7 +235,7 @@ async function run() {
       netSim: { delayMs: 0, kbps: 0 },
     });
     await window.__vgmBench.loadAsset('sanctum_canyon');
-    window.__vgmBench.renderer.canyon.resetPoolsToRoot();
+    window.__vgmBench.renderer.sceneRenderer.resetPoolsToRoot();
   });
 
   const s1Base = await getCanyonDetailedStats(page);
@@ -266,7 +266,7 @@ async function run() {
         shot300 = await page.screenshot({ type: 'png' });
       }
       const convNow = await page.evaluate((minFbFrame) => {
-        const c = window.__vgmBench.renderer.canyon;
+        const c = window.__vgmBench.renderer.sceneRenderer;
         // Require EVERY asset group to have received fresh feedback AFTER camera change!
         for (const g of c.groups) {
           const fb = g.feedback.getLatest();
@@ -341,7 +341,7 @@ async function run() {
       memoryBudgetMB: 56,
       netSim: { delayMs: 35, kbps: 25000 },
     });
-    window.__vgmBench.renderer.canyon.resetPoolsToRoot();
+    window.__vgmBench.renderer.sceneRenderer.resetPoolsToRoot();
   });
   const s2Base = await getCanyonDetailedStats(page);
 
@@ -381,7 +381,7 @@ async function run() {
       memoryBudgetMB: 32,
       netSim: { delayMs: 35, kbps: 25000 },
     });
-    window.__vgmBench.renderer.canyon.resetPoolsToRoot();
+    window.__vgmBench.renderer.sceneRenderer.resetPoolsToRoot();
   });
   const s3Base = await getCanyonDetailedStats(page);
 

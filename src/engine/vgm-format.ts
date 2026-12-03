@@ -4,8 +4,6 @@ import { decodeVmz5SinglePage } from './meshlet-decoder.ts';
 export const VGM_MAGIC = 0x334d4756; // "VGM3"
 export const VMT2_MAGIC = 0x32544d56; // "VMT2" group-deduplicated compact /meta wire format
 export const VMT3_MAGIC = 0x33544d56; // "VMT3" watertight uf16 GroupBounds + group-rel 8-bit cullSpheres + varint + transpose
-export const VGM_FLAG_SOLARIS_WORLD = 1;
-export const VGM_FLAG_BIG_SUR_WORLD = 2;
 export const VGM_FLAG_PHOTOGRAMMETRY = 3;
 export const VGM_FLAG_HAS_UVS = 8;
 export const VGM_FLAG_BITPACKED = 16;

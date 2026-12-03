@@ -26,7 +26,7 @@ interface ActiveGlobalBatch {
 
 /**
  * Global Cross-Asset Priority Streaming Coordinator:
- * Solves HTTP/1.1 6-connection head-of-line starvation across multi-asset scenes (e.g., 12-asset Canyon!).
+ * Solves HTTP/1.1 6-connection head-of-line starvation across multi-asset virtualized scenes.
  * Instead of 12 assets independently firing 72 uncoordinated fetches in array order (blocking hero statues
  * behind distant boulders for 700+ ms), this coordinator merges ALL missing demanded pages across ALL assets
  * into ONE global screen-space pixel-error priority queue and packs multi-asset waves into <= 6 concurrent
@@ -129,7 +129,7 @@ export class MultiAssetStreamCoordinator {
     //   1. Coarse ancestor tier (lod >= 3) across ALL assets first (instant zero-pop rough-in!)
     //   2. Medium detail tier (lod 1..2) sorted by highest screen-space pixel error across ALL assets!
     //   3. Fine detail tier (lod 0) sorted by highest screen-space pixel error across ALL assets!
-    //   (Zenobia close-up face & foreground lions ALWAYS jump ahead of distant boulders!)
+    //   (High-priority foreground hero assets jump ahead of distant background assets.)
     allCands.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
       if (a.tier === 0 && b.lod !== a.lod) return b.lod - a.lod;

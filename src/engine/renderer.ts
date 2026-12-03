@@ -16,17 +16,10 @@ import {
   parseVgmMetaPrefix,
   type VgmMetadata,
 } from './vgm-format.ts';
-import { CanyonSanctumRenderer, type FreeFlyInputs } from './canyon-renderer.ts';
+import { VirtualMeshSceneRenderer, type FreeFlyInputs } from './scene-renderer.ts';
+import type { VirtualMeshSceneDefinition } from './scene-types.ts';
 import { getSharedDecodePool } from './decode-pool.ts';
 import { HdrPostProcessor } from './postprocess.ts';
-import {
-  computeSunShadowViewProj,
-  SOLARIS_SUN_DIR,
-  WorldLightingResources,
-} from './world-lighting.ts';
-import { buildSanctumOfTheSunCanyonScene, type CanyonSceneDefinition } from '../world/canyon-scene.ts';
-import { buildRimefrostFjordScene } from '../world/fjord-scene.ts';
-import { buildEmeraldCloisterScene } from '../world/cloister-scene.ts';
 
 export type VisMode =
   | 0 // Lit Studio PBR
@@ -164,7 +157,6 @@ export class VirtualMeshRenderer {
   private renderPipelineRgba8!: GPURenderPipeline;
   private skyPipelineRgba8!: GPURenderPipeline;
 
-  private worldLighting!: WorldLightingResources;
   private postProcessor!: HdrPostProcessor;
 
   private computeBGL0!: GPUBindGroupLayout;
@@ -218,9 +210,10 @@ export class VirtualMeshRenderer {
   private referenceComputeBG0: GPUBindGroup | null = null;
   private referenceRenderBG: GPUBindGroup | null = null;
 
-  // Multi-Asset Virtualized Showcase World resources (Sun Canyon, Rimefrost Fjord, Emerald Cloister)
-  isCanyonSanctum = false;
-  canyon: CanyonSanctumRenderer | null = null;
+  // Generic Multi-Asset Virtualized Scene Renderer & host-registered scene factories
+  isSceneMode = false;
+  sceneRenderer: VirtualMeshSceneRenderer | null = null;
+  private sceneFactories = new Map<string, () => VirtualMeshSceneDefinition>();
   private freeFlyInputs: FreeFlyInputs = {
     fwd: false,
     back: false,
@@ -230,12 +223,6 @@ export class VirtualMeshRenderer {
     down: false,
     fast: false,
   };
-  private roadSdfSampler!: GPUSampler;
-  private orthoSampler!: GPUSampler;
-  private dummySdfTex!: GPUTexture;
-  private dummySdfView!: GPUTextureView;
-  private dummyOrthoTex!: GPUTexture;
-  private dummyOrthoView!: GPUTextureView;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -461,49 +448,6 @@ export class VirtualMeshRenderer {
       compute: { module: hizModule, entryPoint: 'reduce_mip4' },
     });
 
-    // Render Pipelines (includes road SDF lookup texture & sampler for Open-World racing circuit)
-    this.roadSdfSampler = this.device.createSampler({
-      label: 'vgm-road-sdf-sampler',
-      magFilter: 'linear',
-      minFilter: 'linear',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-    });
-    this.orthoSampler = this.device.createSampler({
-      label: 'vgm-ortho-sampler',
-      magFilter: 'linear',
-      minFilter: 'linear',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-    });
-    this.dummySdfTex = this.device.createTexture({
-      label: 'vgm-dummy-sdf',
-      size: { width: 1, height: 1 },
-      format: 'rgba16float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    this.device.queue.writeTexture(
-      { texture: this.dummySdfTex },
-      new Uint16Array([0x5400, 0x3c00, 0x0000, 0x0000]),
-      { bytesPerRow: 8 },
-      { width: 1, height: 1 }
-    );
-    this.dummySdfView = this.dummySdfTex.createView();
-
-    this.dummyOrthoTex = this.device.createTexture({
-      label: 'vgm-dummy-ortho',
-      size: { width: 1, height: 1 },
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    this.device.queue.writeTexture(
-      { texture: this.dummyOrthoTex },
-      new Uint8Array([128, 128, 128, 255]),
-      { bytesPerRow: 4 },
-      { width: 1, height: 1 }
-    );
-    this.dummyOrthoView = this.dummyOrthoTex.createView();
-
     this.renderBGL = this.device.createBindGroupLayout({
       label: 'vgm-render-bgl',
       entries: [
@@ -516,33 +460,12 @@ export class VirtualMeshRenderer {
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-        {
-          binding: 5,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-        {
-          binding: 6,
-          visibility: GPUShaderStage.FRAGMENT,
-          sampler: { type: 'filtering' },
-        },
-        {
-          binding: 7,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-        {
-          binding: 8,
-          visibility: GPUShaderStage.FRAGMENT,
-          sampler: { type: 'filtering' },
-        },
       ],
     });
-    this.worldLighting = new WorldLightingResources(this.device);
     this.postProcessor = new HdrPostProcessor(this.device, this.canvasFormat);
 
     const renderLayout = this.device.createPipelineLayout({
-      bindGroupLayouts: [this.renderBGL, this.worldLighting.bindGroupLayout],
+      bindGroupLayouts: [this.renderBGL],
     });
 
     const makeRenderPipelines = (colorFormat: GPUTextureFormat) => {
@@ -787,49 +710,54 @@ export class VirtualMeshRenderer {
    * so visitors literally SEE that ~98-99% of the world was culled live on the GPU!
    */
   triggerFreezeAndFlyUp(enable: boolean): void {
-    if (this.isCanyonSanctum && this.canyon) {
+    if (this.isSceneMode && this.sceneRenderer) {
       if (enable) {
         this.setFreezeLodCamera(true);
-        this.canyon.flyUpForFreezeInspect(this.camera);
+        this.sceneRenderer.flyUpForFreezeInspect(this.camera);
       } else {
         this.setFreezeLodCamera(false);
-        this.canyon.restorePreFreezeCamera(this.camera);
+        this.sceneRenderer.restorePreFreezeCamera(this.camera);
       }
       return;
     }
     this.setFreezeLodCamera(enable);
   }
 
-  private buildShowcaseScene(assetId: string): CanyonSceneDefinition | null {
-    if (assetId === 'sanctum_canyon') return buildSanctumOfTheSunCanyonScene();
-    if (assetId === 'rimefrost_fjord') return buildRimefrostFjordScene();
-    if (assetId === 'emerald_cloister') return buildEmeraldCloisterScene();
-    return null;
+  /**
+   * Register a named multi-asset virtualized scene factory so host apps can load
+   * custom worlds cleanly without coupling scene definitions into the engine library.
+   */
+  registerSceneFactory(id: string, factory: () => VirtualMeshSceneDefinition): void {
+    this.sceneFactories.set(id, factory);
+  }
+
+  async loadScene(scene: VirtualMeshSceneDefinition, initialCamera?: CameraPose): Promise<void> {
+    this.unloadAsset();
+    this.isSceneMode = true;
+    this.sceneRenderer = new VirtualMeshSceneRenderer(this.device, scene);
+    await this.sceneRenderer.load(this.settings.memoryBudgetMB);
+    this.camera.near = 0.25;
+    this.camera.far = 950.0;
+    this.camera.minDistance = 0.85;
+    this.camera.maxDistance = 380.0;
+    this.camera.fovYDeg = scene.bookmarks[0]?.fovYDeg ?? 46.0;
+    this.camera.clearDirectLookAt();
+    if (initialCamera) {
+      this.camera.setPoseImmediate(initialCamera);
+    } else if (scene.bookmarks[0]) {
+      this.sceneRenderer.applyBookmark(scene.bookmarks[0].id, this.camera, true);
+    }
+    this.settings.freezeLodCamera = false;
+    this.frameIndex = 0;
   }
 
   async loadAsset(assetId: string, initialCamera?: CameraPose): Promise<VgmMetadata | null> {
-    this.unloadAsset();
-
-    const showcaseScene = this.buildShowcaseScene(assetId);
-    if (showcaseScene) {
-      this.isCanyonSanctum = true;
-      this.canyon = new CanyonSanctumRenderer(this.device, showcaseScene);
-      await this.canyon.load(this.settings.memoryBudgetMB);
-      this.camera.near = 0.25;
-      this.camera.far = 950.0;
-      this.camera.minDistance = 0.85;
-      this.camera.maxDistance = 380.0;
-      this.camera.fovYDeg = showcaseScene.bookmarks[0]?.fovYDeg ?? 46.0;
-      this.camera.clearDirectLookAt();
-      if (initialCamera) {
-        this.camera.setPoseImmediate(initialCamera);
-      } else if (showcaseScene.bookmarks[0]) {
-        this.canyon.applyBookmark(showcaseScene.bookmarks[0].id, this.camera, true);
-      }
-      this.settings.freezeLodCamera = false;
-      this.frameIndex = 0;
+    const factory = this.sceneFactories.get(assetId);
+    if (factory) {
+      await this.loadScene(factory(), initialCamera);
       return null;
     }
+    this.unloadAsset();
 
     const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta?v=6`);
     if (!resp.ok) {
@@ -902,8 +830,8 @@ export class VirtualMeshRenderer {
 
   rebuildPool(memoryBudgetMB: number): void {
     this.settings.memoryBudgetMB = memoryBudgetMB;
-    if (this.isCanyonSanctum && this.canyon) {
-      this.canyon.rebuildPools(memoryBudgetMB);
+    if (this.isSceneMode && this.sceneRenderer) {
+      this.sceneRenderer.rebuildPools(memoryBudgetMB);
       return;
     }
     if (!this.meta) return;
@@ -969,10 +897,6 @@ export class VirtualMeshRenderer {
         { binding: 2, resource: { buffer: this.visibleClustersBuffer } },
         { binding: 3, resource: { buffer: this.pool.pagePoolBuffer } },
         { binding: 4, resource: { buffer: this.pool.pageLoadFramesBuffer } },
-        { binding: 5, resource: this.dummySdfView },
-        { binding: 6, resource: this.roadSdfSampler },
-        { binding: 7, resource: this.dummyOrthoView },
-        { binding: 8, resource: this.orthoSampler },
       ],
     });
 
@@ -980,11 +904,11 @@ export class VirtualMeshRenderer {
   }
 
   setFreezeLodCamera(freeze: boolean): void {
-    if (this.isCanyonSanctum && this.canyon) {
+    if (this.isSceneMode && this.sceneRenderer) {
       if (freeze && !this.settings.freezeLodCamera) {
         const w = Math.max(1, this.canvas.width);
         const h = Math.max(1, this.canvas.height);
-        this.canyon.captureFrozenSnapshot(this.camera, w, h);
+        this.sceneRenderer.captureFrozenSnapshot(this.camera, w, h);
       }
       this.settings.freezeLodCamera = freeze;
       return;
@@ -1092,7 +1016,7 @@ export class VirtualMeshRenderer {
   }
 
   renderFrame(snapCamera = false): void {
-    if (this.isCanyonSanctum && this.canyon) {
+    if (this.isSceneMode && this.sceneRenderer) {
       const now = performance.now();
       const dtSec = Math.max(0.0001, (now - this.lastFrameTimestamp) * 0.001);
       this.lastFrameTimestamp = now;
@@ -1101,7 +1025,7 @@ export class VirtualMeshRenderer {
       const width = Math.max(1, this.canvas.width);
       const height = Math.max(1, this.canvas.height);
       if (!snapCamera && !this.settings.freezeLodCamera) {
-        this.canyon.stepFreeFly(this.camera, dtSec, this.freeFlyInputs);
+        this.sceneRenderer.stepFreeFly(this.camera, dtSec, this.freeFlyInputs);
       }
 
       const canvasView = this.context.getCurrentTexture().createView();
@@ -1110,8 +1034,8 @@ export class VirtualMeshRenderer {
       const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
       const recordTs = querySlotIdx >= 0;
 
-      const encoder = this.device.createCommandEncoder({ label: 'canyon-frame' });
-      const res = this.canyon.renderFrame(
+      const encoder = this.device.createCommandEncoder({ label: 'vgm-scene-frame' });
+      const res = this.sceneRenderer.renderFrame(
         encoder,
         this.camera,
         width,
@@ -1141,7 +1065,7 @@ export class VirtualMeshRenderer {
       this.frameIndex = res.frameIndex;
 
       if (res.pendingFeedbackSlot >= 0) {
-        this.canyon.beginFeedbackReadbacks(res.pendingFeedbackSlot, res.frameIndex);
+        this.sceneRenderer.beginFeedbackReadbacks(res.pendingFeedbackSlot, res.frameIndex);
       }
       if (recordTs && res.tsMask !== 0) {
         this.readTimestampSlotAsync(querySlotIdx, false, true, res.tsMask);
@@ -1196,18 +1120,6 @@ export class VirtualMeshRenderer {
     const colorView = canvasView;
     const activeRenderPipe = this.renderPipelineCanvas;
     const activeSkyPipe = this.skyPipelineCanvas;
-    const timeSec = performance.now() * 0.001 - this.startTimeSec;
-
-    const shadowVP = computeSunShadowViewProj([0, 0, 0], SOLARIS_SUN_DIR, 210.0, 680.0);
-    this.worldLighting.updateUniforms(
-      shadowVP,
-      SOLARIS_SUN_DIR,
-      false,
-      false,
-      false,
-      timeSec,
-      210.0
-    );
 
     const encoder = this.device.createCommandEncoder({ label: 'vgm-frame' });
 
@@ -1272,7 +1184,6 @@ export class VirtualMeshRenderer {
         : {}),
     });
     p1Render.setBindGroup(0, this.renderBG);
-    p1Render.setBindGroup(1, this.worldLighting.bindGroup);
     p1Render.setPipeline(activeRenderPipe);
     p1Render.drawIndirect(this.controlBuffer, 0);
     if (!doTwoPhaseHiZ) {
@@ -1334,7 +1245,6 @@ export class VirtualMeshRenderer {
           : {}),
       });
       p2Render.setBindGroup(0, this.renderBG);
-      p2Render.setBindGroup(1, this.worldLighting.bindGroup);
       if (usePrevHiZ) {
         p2Render.setPipeline(activeRenderPipe);
         p2Render.drawIndirect(this.controlBuffer, 16);
@@ -1430,7 +1340,7 @@ export class VirtualMeshRenderer {
     slotIdx: number,
     twoPhase: boolean,
     hasGtaoSlot = false,
-    canyonTsMask = 0
+    sceneTsMask = 0
   ): void {
     const slot = this.queryReadSlots[slotIdx];
     slot.busy = true;
@@ -1439,17 +1349,17 @@ export class VirtualMeshRenderer {
       .then(() => {
         const ts = new BigUint64Array(slot.buf.getMappedRange());
         const deltaMs = (a: number, b: number) => (ts[b] > ts[a] ? Number(ts[b] - ts[a]) * 1e-6 : 0);
-        const cullMs = canyonTsMask === 0 || (canyonTsMask & 1) !== 0 ? deltaMs(0, 1) : 0;
-        const p1RenderMs = canyonTsMask === 0 || (canyonTsMask & 2) !== 0 ? deltaMs(2, 3) : 0;
+        const cullMs = sceneTsMask === 0 || (sceneTsMask & 1) !== 0 ? deltaMs(0, 1) : 0;
+        const p1RenderMs = sceneTsMask === 0 || (sceneTsMask & 2) !== 0 ? deltaMs(2, 3) : 0;
         const hizMs =
-          (twoPhase || hasGtaoSlot) && (canyonTsMask === 0 || (canyonTsMask & 4) !== 0)
+          (twoPhase || hasGtaoSlot) && (sceneTsMask === 0 || (sceneTsMask & 4) !== 0)
             ? deltaMs(4, 5)
             : 0;
         const p2RenderMs = twoPhase ? deltaMs(6, 7) : 0;
-        const shadowMs = (canyonTsMask & 8) !== 0 ? deltaMs(6, 7) : 0;
-        const prezMs = (canyonTsMask & 16) !== 0 ? deltaMs(8, 9) : 0;
-        const volMs = (canyonTsMask & 32) !== 0 ? deltaMs(10, 11) : 0;
-        const postMs = (canyonTsMask & 64) !== 0 ? deltaMs(12, 13) : 0;
+        const shadowMs = (sceneTsMask & 8) !== 0 ? deltaMs(6, 7) : 0;
+        const prezMs = (sceneTsMask & 16) !== 0 ? deltaMs(8, 9) : 0;
+        const volMs = (sceneTsMask & 32) !== 0 ? deltaMs(10, 11) : 0;
+        const postMs = (sceneTsMask & 64) !== 0 ? deltaMs(12, 13) : 0;
         slot.buf.unmap();
         slot.busy = false;
 
@@ -1460,9 +1370,9 @@ export class VirtualMeshRenderer {
           this.gpuTiming.cullMs = smooth(this.gpuTiming.cullMs, cullMs);
           this.gpuTiming.hizMs = smooth(this.gpuTiming.hizMs, hizMs);
           this.gpuTiming.renderMs = smooth(this.gpuTiming.renderMs, renderMs);
-          if (canyonTsMask !== 0) {
-            const rawShadow = (canyonTsMask & 8) !== 0 ? shadowMs : 0;
-            const rawVol = (canyonTsMask & 32) !== 0 ? volMs : 0;
+          if (sceneTsMask !== 0) {
+            const rawShadow = (sceneTsMask & 8) !== 0 ? shadowMs : 0;
+            const rawVol = (sceneTsMask & 32) !== 0 ? volMs : 0;
             this.lastRawGpuTiming = {
               supported: true,
               cullMs,
@@ -1474,9 +1384,9 @@ export class VirtualMeshRenderer {
               postMs,
               totalGpuMs: cullMs + rawShadow + prezMs + hizMs + renderMs + rawVol + postMs,
             };
-            this.gpuTiming.shadowMs = (canyonTsMask & 8) !== 0 ? smooth(this.gpuTiming.shadowMs, shadowMs) : (this.gpuTiming.shadowMs ?? 0) * 0.8;
+            this.gpuTiming.shadowMs = (sceneTsMask & 8) !== 0 ? smooth(this.gpuTiming.shadowMs, shadowMs) : (this.gpuTiming.shadowMs ?? 0) * 0.8;
             this.gpuTiming.prezMs = smooth(this.gpuTiming.prezMs, prezMs);
-            this.gpuTiming.volMs = (canyonTsMask & 32) !== 0 ? smooth(this.gpuTiming.volMs, volMs) : 0;
+            this.gpuTiming.volMs = (sceneTsMask & 32) !== 0 ? smooth(this.gpuTiming.volMs, volMs) : 0;
             this.gpuTiming.postMs = smooth(this.gpuTiming.postMs, postMs);
             this.gpuTiming.totalGpuMs =
               this.gpuTiming.cullMs +
@@ -1554,10 +1464,6 @@ export class VirtualMeshRenderer {
         { binding: 2, resource: { buffer: this.visibleClustersBuffer! } },
         { binding: 3, resource: { buffer: refPool.pagePoolBuffer } },
         { binding: 4, resource: { buffer: refPool.pageLoadFramesBuffer } },
-        { binding: 5, resource: this.dummySdfView },
-        { binding: 6, resource: this.roadSdfSampler },
-        { binding: 7, resource: this.dummyOrthoView },
-        { binding: 8, resource: this.orthoSampler },
       ],
     });
   }
@@ -1597,8 +1503,6 @@ export class VirtualMeshRenderer {
 
     this.camera.update(0, width / height, true);
     this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ);
-    const capShadowVP = computeSunShadowViewProj([0, 0, 0], SOLARIS_SUN_DIR, 220, 640);
-    this.worldLighting.updateUniforms(capShadowVP, SOLARIS_SUN_DIR, false, false, false, 0, 220);
 
     const colorTex = this.device.createTexture({
       label: 'vgm-capture-color',
@@ -1687,7 +1591,6 @@ export class VirtualMeshRenderer {
         : {}),
     });
     p1Render.setBindGroup(0, renderBG);
-    p1Render.setBindGroup(1, this.worldLighting.bindGroup);
     p1Render.setPipeline(this.renderPipelineRgba8);
     p1Render.drawIndirect(this.controlBuffer, 0);
     if (!doTwoPhaseHiZ) {
@@ -1744,7 +1647,6 @@ export class VirtualMeshRenderer {
           : {}),
       });
       p2Render.setBindGroup(0, renderBG);
-      p2Render.setBindGroup(1, this.worldLighting.bindGroup);
       if (usePrevHiZ) {
         p2Render.setPipeline(this.renderPipelineRgba8);
         p2Render.drawIndirect(this.controlBuffer, 16);
@@ -1820,8 +1722,8 @@ export class VirtualMeshRenderer {
   }
 
   getTelemetry(): TelemetrySnapshot | null {
-    if (this.isCanyonSanctum && this.canyon) {
-      return this.canyon.getTelemetrySnapshot(
+    if (this.isSceneMode && this.sceneRenderer) {
+      return this.sceneRenderer.getTelemetrySnapshot(
         this.smoothFps,
         this.smoothFrameMs,
         this.smoothCpuMs,
@@ -1876,9 +1778,9 @@ export class VirtualMeshRenderer {
   }
 
   private unloadAsset(): void {
-    this.canyon?.destroy();
-    this.canyon = null;
-    this.isCanyonSanctum = false;
+    this.sceneRenderer?.destroy();
+    this.sceneRenderer = null;
+    this.isSceneMode = false;
     this.releaseGroundTruthReference();
     this.streaming?.destroy();
     this.pool?.destroy();
@@ -1912,9 +1814,6 @@ export class VirtualMeshRenderer {
     this.phase2DispatchBuffer?.destroy();
     this.querySet?.destroy();
     this.queryResolveBuf?.destroy();
-    this.dummySdfTex?.destroy();
-    this.dummyOrthoTex?.destroy();
-    this.worldLighting?.destroy();
     this.postProcessor?.destroy();
     for (const s of this.queryReadSlots) s.buf.destroy();
   }

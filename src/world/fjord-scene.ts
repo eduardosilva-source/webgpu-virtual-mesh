@@ -1,11 +1,19 @@
-import type { Vec3 } from '../engine/math.ts';
 import type {
-  CanyonAssetSpec,
-  CanyonCameraBookmark,
-  CanyonInstanceSpec,
-  CanyonSceneDefinition,
-  TourKeyframe,
-} from './canyon-scene.ts';
+  SceneCameraBookmark,
+  SceneTourKeyframe,
+  Vec3,
+  VirtualMeshAssetSpec,
+  VirtualMeshInstanceSpec,
+  VirtualMeshSceneDefinition,
+} from '../engine/index.ts';
+import fjordHooksWgsl from './shaders/fjord_hooks.wgsl?raw';
+
+const FJORD_VOL_DENSITY_WGSL = `
+fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
+  let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
+  return hDens * (0.58 + 0.65 * exp(-max(wp.y, 0.0) * 0.08));
+}
+`;
 
 // Low dramatic Arctic twilight sun (~20 deg elevation) from ahead-left-above, raking sharply across
 // snow-dusted basalt sea-stacks & casting a golden-rose glitter path across the mirror fjord water!
@@ -27,7 +35,7 @@ function makeRng(seed: number): () => number {
   };
 }
 
-const FJORD_TOUR_KEYFRAMES: TourKeyframe[] = [
+const FJORD_TOUR_KEYFRAMES: SceneTourKeyframe[] = [
   // 1. Hero Aurora Fjord entry over glacial mirror water
   { t: 0.0,  eye: [  3.2,  4.4,   11.0], target: [  0.0,  7.4,  -18.0], fov: 48 },
   // 2. Low skim past foreground icy shoal toward Neptune Island
@@ -61,8 +69,8 @@ const FJORD_TOUR_KEYFRAMES: TourKeyframe[] = [
  *   (Neptune 2.69M tris, Oceanus 2.00M tris, Striding Storm-Eagle 541K tris)!
  *   Framed by polar twilight, live shimmering Aurora Borealis, and mirror-reflective glacial water.
  */
-export function buildRimefrostFjordScene(): CanyonSceneDefinition {
-  const assets: CanyonAssetSpec[] = [
+export function buildRimefrostFjordScene(): VirtualMeshSceneDefinition {
+  const assets: VirtualMeshAssetSpec[] = [
     // --- Real Poly Haven CC0 Dark Coastal Basalt Sea-Cliffs & Volcanic Sea-Stacks ---
     {
       id: 'rf_cliff_04',
@@ -187,7 +195,7 @@ export function buildRimefrostFjordScene(): CanyonSceneDefinition {
     },
   ];
 
-  const instances: CanyonInstanceSpec[] = [];
+  const instances: VirtualMeshInstanceSpec[] = [];
   const add = (
     assetId: string,
     pos: [number, number, number],
@@ -312,7 +320,7 @@ export function buildRimefrostFjordScene(): CanyonSceneDefinition {
     add('rf_erratic_01', [x, -0.5, z], [(rng() - 0.5) * 0.3, rng() * Math.PI * 2, (rng() - 0.5) * 0.3], [sc * 1.2, sc * 0.85, sc]);
   }
 
-  const bookmarks: CanyonCameraBookmark[] = [
+  const bookmarks: SceneCameraBookmark[] = [
     {
       id: 'fjord_sanctum',
       label: '1 · Aurora Fjord',
@@ -364,13 +372,29 @@ export function buildRimefrostFjordScene(): CanyonSceneDefinition {
     vis0Label: '1 · Frost Fjord',
     subtitle:
       '100% real CC0 dark coastal basalt sea-cliffs + multi-million-triangle museum laser scans (Neptune, Oceanus, Storm-Eagle) · Live Aurora Borealis · Glacial Mirror Water',
-    themeId: 1,
     floorY: 0.0,
     floorDiffUrl: '/assets/rf_slate_diff.jpg',
     floorNorUrl: '/assets/rf_slate_nor.jpg',
-    volBeamColor: [0.58, 1.08, 1.48],
-    volStrength: 0.011,
     sunDir: FJORD_SUN_DIR,
+    volumetric: {
+      beamColor: [0.58, 1.08, 1.48],
+      strength: 0.011,
+      maxRayDist: 88.0,
+    },
+    computeShadowBounds: (eye, target) => ({
+      halfExtent: 92.0,
+      depthRange: 320.0,
+      focus: [
+        target[0] * 0.55 + eye[0] * 0.45,
+        6.0,
+        target[2] * 0.55 + eye[2] * 0.45,
+      ],
+    }),
+    shaderHooks: {
+      materialAndEnvWgsl: fjordHooksWgsl,
+      volumetricDensityWgsl: FJORD_VOL_DENSITY_WGSL,
+      proceduralFloor: true,
+    },
     assets,
     instances,
     bookmarks,

@@ -1,61 +1,20 @@
-import type { Mat4, Vec3 } from '../engine/math.ts';
+import {
+  evaluateKeyframedTour,
+  type SceneCameraBookmark,
+  type SceneTourKeyframe,
+  type Vec3,
+  type VirtualMeshAssetSpec,
+  type VirtualMeshInstanceSpec,
+  type VirtualMeshSceneDefinition,
+} from '../engine/index.ts';
+import canyonHooksWgsl from './shaders/canyon_hooks.wgsl?raw';
 
-export interface CanyonAssetSpec {
-  id: string;
-  diffUrl: string;
-  norUrl: string;
-  armUrl: string;
-  hasUvs: boolean;
-  poolBudgetMB: number;
-  // Color harmonization tint so all scans belong to ONE cohesive sun-baked red-rock desert canyon!
-  albedoTint: [number, number, number];
-  // Extra roughness bias & triplanar scale (used when hasUvs == false, i.e., multi-million-tri museum laser scans!)
-  roughnessScale: number;
-  triScale: number;
-  // Material class: 0 = desert canyon rock, 1 = ancient carved stone statue, 2 = weathered masonry ruins
-  materialClass: number;
+const CANYON_VOL_DENSITY_WGSL = `
+fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
+  let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
+  return hDens * (0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z));
 }
-
-export interface CanyonInstanceSpec {
-  assetId: string;
-  pos: [number, number, number];
-  rot: [number, number, number]; // Euler XYZ radians (full 3D rock tilting/overhangs!)
-  scale: [number, number, number];
-}
-
-export interface CanyonCameraBookmark {
-  id: string;
-  label: string;
-  eye: Vec3;
-  target: Vec3;
-  fovYDeg: number;
-}
-
-export interface TourKeyframe {
-  t: number;
-  eye: Vec3;
-  target: Vec3;
-  fov: number;
-}
-
-export interface CanyonSceneDefinition {
-  id: string;
-  title: string;
-  badgeTitle: string;
-  vis0Label: string;
-  subtitle: string;
-  themeId: 0 | 1 | 2;
-  floorY: number;
-  floorDiffUrl: string;
-  floorNorUrl: string;
-  volBeamColor: [number, number, number];
-  volStrength: number;
-  sunDir: Vec3;
-  assets: CanyonAssetSpec[];
-  instances: CanyonInstanceSpec[];
-  bookmarks: CanyonCameraBookmark[];
-  tourKeyframes: TourKeyframe[];
-}
+`;
 
 // Dramatic high-angle desert canyon sun (~51 deg elevation) pouring diagonally down from ahead-right-above
 // straight through the solid-boulder cavern skylight cleft onto Zenobia's carved visage & shoulders!
@@ -64,57 +23,6 @@ export const CANYON_SUN_DIR: Vec3 = (() => {
   const l = Math.hypot(x, y, z);
   return [x / l, y / l, z / l] as Vec3;
 })();
-
-/**
- * Build a column-major 4x4 TRS matrix (Ry * Rx * Rz * Scale + Translate).
- */
-export function buildInstanceMat4(
-  pos: [number, number, number],
-  rot: [number, number, number],
-  scale: [number, number, number]
-): Mat4 {
-  const [rx, ry, rz] = rot;
-  const cx = Math.cos(rx), sx = Math.sin(rx);
-  const cy = Math.cos(ry), sy = Math.sin(ry);
-  const cz = Math.cos(rz), sz = Math.sin(rz);
-
-  const m00 = (cy * cz + sy * sx * sz) * scale[0];
-  const m10 = (cx * sz) * scale[0];
-  const m20 = (-sy * cz + cy * sx * sz) * scale[0];
-
-  const m01 = (-cy * sz + sy * sx * cz) * scale[1];
-  const m11 = (cx * cz) * scale[1];
-  const m21 = (sy * sz + cy * sx * cz) * scale[1];
-
-  const m02 = (sy * cx) * scale[2];
-  const m12 = (-sx) * scale[2];
-  const m22 = (cy * cx) * scale[2];
-
-  const out = new Float32Array(16);
-  out[0] = m00; out[1] = m10; out[2] = m20; out[3] = 0;
-  out[4] = m01; out[5] = m11; out[6] = m21; out[7] = 0;
-  out[8] = m02; out[9] = m12; out[10] = m22; out[11] = 0;
-  out[12] = pos[0]; out[13] = pos[1]; out[14] = pos[2]; out[15] = 1;
-  return out;
-}
-
-/**
- * Build inverse-transpose 3x3 normal matrix packed into upper 3x3 of a 4x4 (handles non-uniform rock scaling!).
- */
-export function buildNormalMat4(
-  rot: [number, number, number],
-  scale: [number, number, number]
-): Mat4 {
-  return buildInstanceMat4(
-    [0, 0, 0],
-    rot,
-    [
-      1 / Math.max(Math.abs(scale[0]), 1e-4),
-      1 / Math.max(Math.abs(scale[1]), 1e-4),
-      1 / Math.max(Math.abs(scale[2]), 1e-4),
-    ]
-  );
-}
 
 function makeRng(seed: number): () => number {
   let s = seed >>> 0;
@@ -134,8 +42,8 @@ function makeRng(seed: number): () => number {
  *   - All overhead cavern roofs & natural canyon rock arches use 100% closed 360-degree solid boulders!
  *   - All museum statues (Zenobia, Bayon Lions, Theodoric Sentinels) stand upright & face the viewer!
  */
-export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
-  const assets: CanyonAssetSpec[] = [
+export function buildSanctumOfTheSunCanyonScene(): VirtualMeshSceneDefinition {
+  const assets: VirtualMeshAssetSpec[] = [
     // --- Real Poly Haven CC0 Arid Red-Rock Desert Photogrammetry (2K Diffuse + Normal + ARM!) ---
     {
       id: 'cs_cliff_02',
@@ -284,7 +192,7 @@ export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
     },
   ];
 
-  const instances: CanyonInstanceSpec[] = [];
+  const instances: VirtualMeshInstanceSpec[] = [];
   const add = (
     assetId: string,
     pos: [number, number, number],
@@ -616,7 +524,7 @@ export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
   }
 
   // Curated Cinematic Movie-Still Camera Bookmarks (6 iconic vistas spanning the full 260m world!)
-  const bookmarks: CanyonCameraBookmark[] = [
+  const bookmarks: SceneCameraBookmark[] = [
     {
       id: 'sanctum',
       label: '1 · Sunlit Sanctum',
@@ -676,13 +584,38 @@ export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
     vis0Label: '1 · Sun Canyon',
     subtitle:
       '100% real CC0 red-rock desert photogrammetry + multi-million-triangle museum laser scans · 2K UV PBR · GTAO · Virtualized Shadows · 3D Sunbeams',
-    themeId: 0,
     floorY: -0.28,
     floorDiffUrl: '/assets/cs_sandstone_diff.jpg',
     floorNorUrl: '/assets/cs_sandstone_nor.jpg',
-    volBeamColor: [1.55, 0.86, 0.36],
-    volStrength: 0.015,
     sunDir: CANYON_SUN_DIR,
+    volumetric: {
+      beamColor: [1.55, 0.86, 0.36],
+      strength: 0.015,
+      maxRayDist: 62.0,
+      computeAttenuation: (eye) => {
+        const inValley = Math.max(0, Math.min(1, (-eye[2] - 18.0) / 36.0));
+        return 1.0 - inValley * 0.65;
+      },
+    },
+    computeShadowBounds: (eye, target) => {
+      const inValley = Math.max(0, Math.min(1, (-eye[2] - 18.0) / 36.0));
+      return {
+        halfExtent: 52.0 + inValley * 76.0,
+        depthRange: 280.0 + inValley * 180.0,
+        focus:
+          inValley < 0.35
+            ? [0.0, 5.5, -8.0]
+            : [
+                target[0] * 0.45 + eye[0] * 0.55,
+                8.0,
+                Math.max(-165.0, Math.min(-16.0, target[2] * 0.55 + eye[2] * 0.45)),
+              ],
+      };
+    },
+    shaderHooks: {
+      materialAndEnvWgsl: canyonHooksWgsl,
+      volumetricDensityWgsl: CANYON_VOL_DENSITY_WGSL,
+    },
     assets,
     instances,
     bookmarks,
@@ -690,7 +623,7 @@ export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
   };
 }
 
-export const CANYON_TOUR_KEYFRAMES: TourKeyframe[] = [
+export const CANYON_TOUR_KEYFRAMES: SceneTourKeyframe[] = [
   { t: 0.0,  eye: [  1.4,  3.6,   14.0], target: [  0.0,  5.0,   -5.0], fov: 47 },
   { t: 6.0,  eye: [ -3.0,  2.8,    7.6], target: [ -5.8,  2.2,    4.0], fov: 44 },
   { t: 12.5, eye: [  2.5,  7.6,    1.7], target: [ -0.15, 7.0,   -4.5], fov: 38 },
@@ -707,49 +640,6 @@ export const CANYON_TOUR_KEYFRAMES: TourKeyframe[] = [
   { t: 82.0, eye: [  3.2,  4.8,   -9.5], target: [  0.0,  5.0,    2.0], fov: 48 },
   { t: 86.0, eye: [  1.4,  3.6,   14.0], target: [  0.0,  5.0,   -5.0], fov: 47 },
 ];
-
-export function evaluateKeyframedTour(
-  keyframes: TourKeyframe[],
-  timeSec: number
-): { eye: Vec3; target: Vec3; fovYDeg: number } {
-  const period = keyframes[keyframes.length - 1].t;
-  const u = ((timeSec % period) + period) % period;
-  let seg = 0;
-  for (let i = 0; i < keyframes.length - 1; i++) {
-    if (u >= keyframes[i].t && u <= keyframes[i + 1].t) {
-      seg = i;
-      break;
-    }
-  }
-  const nLast = keyframes.length - 1;
-  const k0 = keyframes[seg === 0 ? nLast - 1 : seg - 1];
-  const k1 = keyframes[seg];
-  const k2 = keyframes[seg + 1];
-  const k3 = keyframes[seg + 1 === nLast ? 1 : seg + 2];
-  const t = (u - k1.t) / Math.max(k2.t - k1.t, 0.001);
-  const t2 = t * t;
-  const t3 = t2 * t;
-  const cr = (p0: number, p1: number, p2: number, p3: number) =>
-    0.5 *
-    (2 * p1 +
-      (-p0 + p2) * t +
-      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
-      (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
-
-  return {
-    eye: [
-      cr(k0.eye[0], k1.eye[0], k2.eye[0], k3.eye[0]),
-      cr(k0.eye[1], k1.eye[1], k2.eye[1], k3.eye[1]),
-      cr(k0.eye[2], k1.eye[2], k2.eye[2], k3.eye[2]),
-    ],
-    target: [
-      cr(k0.target[0], k1.target[0], k2.target[0], k3.target[0]),
-      cr(k0.target[1], k1.target[1], k2.target[1], k3.target[1]),
-      cr(k0.target[2], k1.target[2], k2.target[2], k3.target[2]),
-    ],
-    fovYDeg: cr(k0.fov, k1.fov, k2.fov, k3.fov),
-  };
-}
 
 export function evaluateCanyonTourCamera(
   timeSec: number
