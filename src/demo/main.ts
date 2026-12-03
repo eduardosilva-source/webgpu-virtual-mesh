@@ -58,27 +58,43 @@ function fmtBytes(b: number): string {
   return `${Math.round(b)} B`;
 }
 
-// Fast PSNR + MAE calculation for live interactive Full-Fidelity Comparison overlay
-function computeQuickDiffMetrics(a: Uint8Array, b: Uint8Array): { psnr: number; mae: number; crackPx: number } {
+// Accurate PSNR + MAE + Interior Crack calculation for live interactive Full-Fidelity Comparison
+function computeQuickDiffMetrics(
+  virt: Uint8Array,
+  ref: Uint8Array,
+  width: number,
+  height: number
+): { psnr: number; mae: number; interiorCrackPx: number } {
   let mseSum = 0;
   let absSum = 0;
-  let crackPx = 0;
-  const nPx = a.length >>> 2;
-  for (let i = 0; i < a.length; i += 4) {
-    const dr = a[i] - b[i];
-    const dg = a[i + 1] - b[i + 1];
-    const db = a[i + 2] - b[i + 2];
-    mseSum += dr * dr + dg * dg + db * db;
-    absSum += Math.abs(dr) + Math.abs(dg) + Math.abs(db);
-    // Reference rendered mesh (alpha=255) while virtualized showed background (alpha=0)
-    if (b[i + 3] > 127 && a[i + 3] < 127) {
-      crackPx++;
+  let interiorCrackPx = 0;
+  const nPx = width * height;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const dr = virt[i] - ref[i];
+      const dg = virt[i + 1] - ref[i + 1];
+      const db = virt[i + 2] - ref[i + 2];
+      mseSum += dr * dr + dg * dg + db * db;
+      absSum += Math.abs(dr) + Math.abs(dg) + Math.abs(db);
+      if (ref[i + 3] > 127 && virt[i + 3] <= 127 && x > 0 && x + 1 < width && y > 0 && y + 1 < height) {
+        let allNbrInRef = true;
+        for (let dy = -1; dy <= 1 && allNbrInRef; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (ref[((y + dy) * width + (x + dx)) * 4 + 3] <= 127) {
+              allNbrInRef = false;
+              break;
+            }
+          }
+        }
+        if (allNbrInRef) interiorCrackPx++;
+      }
     }
   }
   const mse = mseSum / Math.max(1, nPx * 3);
   const psnr = mse <= 1e-9 ? 99.0 : 10 * Math.log10((255 * 255) / mse);
   const mae = absSum / Math.max(1, nPx * 3);
-  return { psnr, mae, crackPx };
+  return { psnr, mae, interiorCrackPx };
 }
 
 async function bootstrap() {
@@ -298,7 +314,7 @@ async function bootstrap() {
       const h = canvas.height;
       const virt = await renderer.captureOffscreenFrame(w, h, false);
       const ref = await renderer.captureOffscreenFrame(w, h, true);
-      const diff = computeQuickDiffMetrics(virt.rgba, ref.rgba);
+      const diff = computeQuickDiffMetrics(virt.rgba, ref.rgba, w, h);
 
       compareRefCanvas.width = w;
       compareRefCanvas.height = h;
@@ -312,7 +328,7 @@ async function bootstrap() {
       compareRefCanvas.style.clipPath = `inset(0 0 0 ${splitRatio * 100}%)`;
       compareDivider.style.left = `${splitRatio * 100}%`;
       compareMetricsPill.textContent =
-        `PSNR ${diff.psnr.toFixed(2)} dB · MAE ${diff.mae.toFixed(2)}/255 · Cracks ${diff.crackPx} px · ` +
+        `PSNR ${diff.psnr.toFixed(2)} dB · MAE ${diff.mae.toFixed(2)}/255 · Interior Cracks ${diff.interiorCrackPx} px · ` +
         `Virt ${fmtCount(virt.gpuStats.visibleTriangles)} vs Ref ${fmtCount(ref.gpuStats.visibleTriangles)} tris`;
 
       compareOverlay.classList.remove('hidden');
@@ -439,7 +455,7 @@ async function bootstrap() {
       if (t) {
         const triPct = (t.gpuStats.visibleTriangles / Math.max(1, t.sourceTriangles)) * 100;
         elTris.textContent = `${fmtCount(t.gpuStats.visibleTriangles)} / ${fmtCount(t.sourceTriangles)}`;
-        elTrisSub.textContent = `${triPct.toFixed(1)}% active · ${fmtCount(t.gpuStats.visibleClusters)} clusters · ${t.drawCalls} draw`;
+        elTrisSub.textContent = `${triPct.toFixed(1)}% · ${fmtCount(t.gpuStats.visibleClusters)} cl · ${fmtCount(t.gpuStats.occludedCulled)} Hi-Z culled`;
         barTris.style.width = `${Math.min(100, triPct * 3)}%`;
 
         const poolPct = (t.pool.residentPages / Math.max(1, t.pool.maxSlots)) * 100;

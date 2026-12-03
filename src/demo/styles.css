@@ -316,7 +316,7 @@ h1 {
   position: fixed;
   top: 16px;
   right: 16px;
-  width: 286px;
+  width: 304px;
   max-height: calc(100vh - 32px);
   z-index: 10;
   background: var(--panel-bg);
@@ -383,6 +383,7 @@ h1 {
   color: var(--cyan);
   text-transform: none;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 select {

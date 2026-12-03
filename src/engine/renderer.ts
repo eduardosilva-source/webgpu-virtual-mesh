@@ -875,7 +875,7 @@ export class VirtualMeshRenderer {
     const uploadStats = this.streaming.flushReadyInstalls(this.frameIndex);
     this.lastCpuToGpuBytes = UNIFORM_BUFFER_SIZE + uploadStats.bytesUploaded;
     this.steadyStateBytesWindow.push(this.lastCpuToGpuBytes);
-    if (this.steadyStateBytesWindow.length > 60) this.steadyStateBytesWindow.shift();
+    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
 
     const doTwoPhaseHiZ =
       this.settings.enableOcclusionCulling && !this.settings.freezeLodCamera;

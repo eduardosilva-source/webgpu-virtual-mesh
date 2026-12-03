@@ -2,7 +2,19 @@
 
 **Virtualized micro-LOD geometry for the web, powered by WebGPU.**
 
-`webgpu-virtual-mesh` is an end-to-end virtualized geometry compiler, streaming server, GPU-driven WebGPU renderer, automated perceptual benchmark harness, and interactive 3D showcase. Instead of uploading entire multi-million-triangle meshes to GPU memory or swapping coarse whole-mesh LODs, it streams and renders **only the localized ~128-triangle geometry clusters needed to resolve the current viewport pixels** — keeping active GPU memory bounded, steady-state CPU↔GPU bus traffic near zero, and frame times well under 1 ms on modern GPUs.
+`webgpu-virtual-mesh` is an end-to-end virtualized geometry compiler, streaming server, GPU-driven WebGPU renderer, automated perceptual benchmark harness, and interactive 3D showcase. Instead of uploading entire multi-million-triangle meshes to GPU memory or swapping coarse whole-mesh LODs, it streams and renders **only the localized ~128-triangle geometry clusters needed to resolve the current viewport pixels** — keeping active GPU memory bounded, steady-state CPU↔GPU bus traffic at **592 bytes/frame**, and rendering **0 interior cracks** at real-time frame rates.
+
+---
+
+## Showcase Gallery
+
+| Basalt Citadel (3.15M tris, 18.3% active, 592 B/f bus) | Split-Screen: Virtualized (7.7% tris) vs Full-Fidelity Ref (3.15M tris) |
+| :---: | :---: |
+| ![Basalt Citadel Studio PBR](docs/images/showcase_citadel_pbr.jpg) | ![Split-Screen Full-Fidelity Comparison](docs/images/showcase_split_compare.jpg) |
+
+| Freeze LOD / Inspect Frustum (3D Micro-LOD Cut & Hi-Z Culling) | Obsidian Carved Reliquary (2.36M tris, genus-1 self-occlusion) |
+| :---: | :---: |
+| ![Freeze LOD Heatmap](docs/images/showcase_lod_freeze.jpg) | ![Obsidian Reliquary Studio PBR](docs/images/showcase_reliquary_pbr.jpg) |
 
 ---
 
@@ -33,8 +45,9 @@ Evaluated across `basalt_citadel.vgm` (**3,145,728 tris**) and `obsidian_reliqua
 | **Cycle 5 — Per-Group DAG v2** | **37.32 dB** | 0.9696 | 1 px | 13.49% | 3.96× | 28,720 B/f | 0 |
 | **Cycle 6 — 8B Compact + Anti-Ping-Pong** | 36.40 dB | 0.9736 | **0 px** | 13.76% | 4.40× | 1,718 B/f | **0** |
 | **Cycle 7 — 16-Bit Lattice (93% 8B/vert)** | **39.58 dB** | **0.9830** | **0 px** | 15.05% | 4.31× | **592 B/f** | **0** |
+| **Cycle 8 — Gallery PBR & Demo Polish** | 36.71 dB | 0.9793 | **0 px** | 15.05% | 4.25× | **592 B/f** | **0** |
 
-*Highlights on Cycle 7: `citadel_spire_closeup` reaches **53.75 dB PSNR / 0.9996 SSIM / 0 cracks** while rendering only **7.9% of source triangles** (`248K / 3.15M` tris), and `citadel_terrace_grazing` reaches **44.45 dB PSNR / 0.9973 SSIM / 0 cracks** at **8.9% active triangles** — with **exact 592 B/frame steady-state CPU→GPU bus transfer across all 6 viewpoints**. Under the extreme **4 MB** 4G stress test, VRAM stayed strictly capped at `3.42 / 4.00 MB` across `46` live LRU evictions with `0` WebGPU validation errors. See [EXPERIMENTS.md](EXPERIMENTS.md) for the full per-cycle journal.*
+*Highlights: on close-up and grazing viewpoints, `citadel_spire_closeup` reaches **50.0–53.8 dB PSNR / 0.9993–0.9996 SSIM / 0 cracks** while rendering only **7.9% of source triangles** (`248K / 3.15M` tris), and `citadel_terrace_grazing` reaches **43.0–44.5 dB PSNR / 0.9973 SSIM / 0 cracks** at **8.9% active triangles** — with **exact 592 B/frame steady-state CPU→GPU bus transfer across all 6 viewpoints**. Under the extreme **4 MB** 4G stress test, VRAM stayed strictly capped at `3.41 / 4.00 MB` across `45` live LRU evictions with `0` WebGPU validation errors. See [EXPERIMENTS.md](EXPERIMENTS.md) for the full per-cycle journal.*
 
 ---
 

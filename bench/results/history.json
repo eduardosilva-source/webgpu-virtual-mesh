@@ -294,5 +294,42 @@
       "batchesAborted": 3,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle8-showcase-lighting-polish",
+    "timestamp": "2026-12-03T02:09:44.023Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 36.71,
+      "avgPsnrMasked": 33.85,
+      "avgSsim": 0.97928,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 15.05,
+      "avgResidentMB": 19.72,
+      "avgWireStreamedMB": 28.13,
+      "avgGpuTotalMs": 1.052,
+      "avgRefGpuTotalMs": 4.47,
+      "gpuSpeedupVsRef": 4.25,
+      "avgCpuP50Ms": 0.3,
+      "avgSteadyUploadBytes": 592,
+      "avgConvergeMs": 975.4,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.41,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 45,
+      "midFlightFallbackClusters": 851,
+      "midFlightInteriorCrackPx": 71,
+      "midFlightPsnr": 19.21,
+      "batchesAborted": 1,
+      "validationErrors": 0
+    }
   }
 ]

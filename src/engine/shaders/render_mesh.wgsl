@@ -209,38 +209,41 @@ fn acesFilm(x: vec3<f32>) -> vec3<f32> {
 fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
   let V = normalize(uniforms.camPosAndProjScale.xyz - worldPos);
 
-  // Height & cavity-modulated basalt / warm limestone / metallic ridge patina
+  // Sculpted dark obsidian basalt in crevices, weathered bronze-travertine strata on cliffs,
+  // and subtle gilded mineral sheen on sharp chiseled crests
   let normY = clamp((worldPos.y - uniforms.aabbMinAndPageStride.y) / max(uniforms.aabbExtentAndTotalClusters.y, 0.01), 0.0, 1.0);
-  let strataBand = 0.5 + 0.5 * sin(worldPos.y * 14.0 + sin(worldPos.x * 3.0 + worldPos.z * 3.0) * 1.6);
+  let strataBand = 0.5 + 0.5 * sin(worldPos.y * 16.0 + sin(worldPos.x * 2.6 + worldPos.z * 2.6) * 1.8);
+  let cavPow = pow(clamp(cavity, 0.0, 1.0), 1.35);
 
-  let deepBasalt  = vec3<f32>(0.065, 0.072, 0.088);
-  let midSlate    = vec3<f32>(0.18, 0.19, 0.215);
-  let warmOchre   = vec3<f32>(0.42, 0.34, 0.25);
-  let gildedRidge = vec3<f32>(0.62, 0.52, 0.36);
+  let obsidianCrevice = vec3<f32>(0.024, 0.028, 0.038);
+  let volcanicBasalt  = vec3<f32>(0.095, 0.105, 0.125);
+  let warmSandstone   = vec3<f32>(0.34, 0.25, 0.17);
+  let gildedBronze    = vec3<f32>(0.72, 0.54, 0.30);
 
-  var albedo = mix(deepBasalt, midSlate, smoothstep(0.15, 0.65, cavity));
-  albedo = mix(albedo, warmOchre, smoothstep(0.45, 0.85, normY) * 0.45 + strataBand * 0.12);
-  albedo = mix(albedo, gildedRidge, smoothstep(0.72, 0.96, cavity) * 0.52);
+  var albedo = mix(obsidianCrevice, volcanicBasalt, smoothstep(0.12, 0.58, cavPow));
+  albedo = mix(albedo, warmSandstone, (smoothstep(0.38, 0.88, normY) * 0.42 + strataBand * 0.16) * smoothstep(0.20, 0.72, cavPow));
+  let ridgeMask = smoothstep(0.66, 0.94, cavity);
+  albedo = mix(albedo, gildedBronze, ridgeMask * 0.58);
 
-  let baseRoughness = clamp(0.68 - 0.34 * smoothstep(0.45, 0.92, cavity), 0.20, 0.82);
+  let baseRoughness = clamp(0.62 - 0.36 * smoothstep(0.40, 0.92, cavity), 0.18, 0.78);
   // Geometric Specular Anti-Aliasing (screen-space normal variance roughness filtering)
   // Eliminates sub-pixel specular shimmering during motion and across micro-LOD transitions!
   let dndu = dpdx(N);
   let dndv = dpdy(N);
   let variance = clamp(0.28 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.32);
   let roughness = sqrt(clamp(baseRoughness * baseRoughness + variance, 0.04, 0.92));
-  let metallic = smoothstep(0.76, 0.96, cavity) * 0.32;
+  let metallic = ridgeMask * 0.48;
   let F0 = mix(vec3<f32>(0.045), albedo, metallic);
 
-  // Dramatic 3-point gallery lighting (warm key sun, cool azure sky fill, crisp amber/cyan rim)
-  let L1 = normalize(vec3<f32>(0.62, 0.72, 0.32));
-  let C1 = vec3<f32>(2.65, 2.38, 2.02);
+  // Dramatic gallery 3-point lighting: raking golden key sun, cool cobalt sky fill, luminous rim
+  let L1 = normalize(vec3<f32>(0.74, 0.56, 0.36));
+  let C1 = vec3<f32>(3.35, 2.72, 2.02);
 
-  let L2 = normalize(vec3<f32>(-0.75, 0.28, -0.58));
-  let C2 = vec3<f32>(0.55, 0.78, 1.18);
+  let L2 = normalize(vec3<f32>(-0.78, 0.36, -0.51));
+  let C2 = vec3<f32>(0.52, 0.88, 1.48);
 
-  let L3 = normalize(vec3<f32>(-0.20, -0.55, 0.80));
-  let C3 = vec3<f32>(0.42, 0.30, 0.22);
+  let L3 = normalize(vec3<f32>(-0.18, -0.62, 0.76));
+  let C3 = vec3<f32>(0.48, 0.32, 0.24);
 
   let NdotV = max(dot(N, V), 0.001);
   let a = roughness * roughness;
@@ -249,7 +252,6 @@ fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
 
   var lo = vec3<f32>(0.0);
 
-  // Helper inline lighting evaluation for 3 directional lights
   let lightsDir = array<vec3<f32>, 3>(L1, L2, L3);
   let lightsCol = array<vec3<f32>, 3>(C1, C2, C3);
   for (var i = 0u; i < 3u; i = i + 1u) {
@@ -272,15 +274,15 @@ fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
     }
   }
 
-  // Hemisphere ambient + baked cavity occlusion + subtle Fresnel silhouette rim
+  // Rich crevice AO + cool azure Fresnel edge rim + subtle vertical elevation bounce
   let skyMix = 0.5 + 0.5 * N.y;
-  let hemiCol = mix(vec3<f32>(0.06, 0.065, 0.08), vec3<f32>(0.18, 0.24, 0.34), skyMix);
-  let ao = mix(0.24, 1.0, cavity);
-  let rim = pow(1.0 - NdotV, 3.6) * smoothstep(0.15, 0.9, cavity) * 0.42;
-  let rimColor = vec3<f32>(0.55, 0.72, 0.95);
+  let hemiCol = mix(vec3<f32>(0.035, 0.042, 0.058), vec3<f32>(0.14, 0.22, 0.36), skyMix);
+  let ao = mix(0.14, 1.0, cavPow);
+  let rim = pow(1.0 - NdotV, 3.2) * smoothstep(0.18, 0.92, cavity) * 0.65;
+  let rimColor = vec3<f32>(0.38, 0.72, 1.05);
 
-  let color = lo * mix(0.45, 1.0, ao) + albedo * hemiCol * ao + rim * rimColor;
-  let mapped = acesFilm(color * 1.08);
+  let color = lo * mix(0.32, 1.0, ao) + albedo * hemiCol * ao + rim * rimColor;
+  let mapped = acesFilm(color * 1.15);
   return pow(mapped, vec3<f32>(1.0 / 2.2));
 }
 
@@ -308,15 +310,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base = lodHeatmapColor(in.lodLevel);
     rgb = base * ndl * mix(0.68, 1.05, in.cavity);
   } else if (visMode == 3u) {
-    // Analytical Wireframe & Triangle Density Overlay
+    // Analytical Wireframe & Adaptive Triangle Density Overlay
     let pbr = shadeStudioPbr(in.worldPos, N, in.cavity);
     let dBary = fwidth(in.bary);
-    let edgeDist = smoothstep(vec3<f32>(0.0), dBary * 1.25, in.bary);
+    let edgeDist = smoothstep(vec3<f32>(0.0), dBary * 0.95, in.bary);
     let edgeFactor = 1.0 - min(min(edgeDist.x, edgeDist.y), edgeDist.z);
-    // Estimate sub-pixel density from derivative magnitude
-    let derivMag = clamp(length(dBary) * 2.2, 0.0, 1.0);
-    let wireCol = mix(vec3<f32>(0.20, 0.92, 0.98), vec3<f32>(1.0, 0.35, 0.18), derivMag);
-    rgb = mix(pbr * 0.72, wireCol, edgeFactor * 0.85);
+    let derivMag = clamp(length(dBary) * 1.65, 0.0, 1.0);
+    let wireCol = mix(vec3<f32>(0.22, 0.94, 1.0), vec3<f32>(1.0, 0.68, 0.20), derivMag);
+    rgb = mix(pbr * 0.82, wireCol, edgeFactor * 0.68);
   } else if (visMode == 4u) {
     // Streaming & Residency Pulse (glows cyan/gold for newly arrived pages!)
     let pbr = shadeStudioPbr(in.worldPos, N, in.cavity);
@@ -354,12 +355,14 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
 
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
-  let center = vec2<f32>(0.5, 0.44);
-  let d = length((in.uv - center) * vec2<f32>(1.3, 1.0));
-  let topCol = vec3<f32>(0.022, 0.028, 0.044);
-  let midCol = vec3<f32>(0.055, 0.068, 0.098);
-  let botCol = vec3<f32>(0.016, 0.019, 0.028);
+  let center = vec2<f32>(0.48, 0.45);
+  let d = length((in.uv - center) * vec2<f32>(1.25, 1.0));
+  let topCol = vec3<f32>(0.015, 0.022, 0.038);
+  let midCol = vec3<f32>(0.068, 0.088, 0.132);
+  let warmHorizon = vec3<f32>(0.085, 0.058, 0.042);
+  let botCol = vec3<f32>(0.012, 0.015, 0.022);
   let vertical = mix(topCol, botCol, smoothstep(0.0, 1.0, in.uv.y));
-  let radialGlow = mix(midCol, vertical, smoothstep(0.05, 0.95, d));
-  return vec4<f32>(radialGlow, 0.0);
+  let halo = mix(midCol, vertical, smoothstep(0.04, 0.88, d));
+  let rimWarm = warmHorizon * exp(-pow((in.uv.y - 0.56) * 4.5, 2.0)) * (1.0 - smoothstep(0.15, 0.95, d)) * 0.55;
+  return vec4<f32>(halo + rimWarm, 0.0);
 }
