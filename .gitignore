@@ -9,3 +9,5 @@ assets/*.png
 assets/big_sur_track.json
 bench/results/*.png
 *.log
+__pycache__/
+*.pyc

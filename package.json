@@ -6,6 +6,7 @@
   "description": "End-to-end virtualized micro-LOD geometry system for WebGPU",
   "scripts": {
     "build:compiler": "g++ -O3 -std=c++20 -fopenmp -Wall -Wextra tools/vgm-builder/main.cpp -o tools/vgm-builder/vgm-builder",
+    "build:canyon": "python3 tools/fetch_canyon_sanctum.py && npm run build:compiler && for f in data_cache/canyon/cs_*.vmesh2; do base=$(basename \"$f\" .vmesh2); ./tools/vgm-builder/vgm-builder --vmesh2 \"$f\" --out \"assets/${base}.vgm\"; done",
     "build:bigsur": "python3 tools/fetch_big_sur.py && python3 tools/fetch_photogrammetry.py && python3 tools/fetch_visual_pack.py && npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset bigsur --out assets/big_sur_pch.vgm && ./tools/vgm-builder/vgm-builder --vmesh data_cache/photogrammetry/coastal_cliff.vmesh --out assets/ph_coastal_cliff.vgm && ./tools/vgm-builder/vgm-builder --vmesh data_cache/photogrammetry/coast_rocks.vmesh --out assets/ph_coast_rocks.vgm && ./tools/vgm-builder/vgm-builder --vmesh data_cache/photogrammetry/boulder.vmesh --out assets/ph_boulder.vgm",
     "build:world": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset solaris --out assets/solaris_circuit.vgm",
     "build:assets": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset solaris --out assets/solaris_circuit.vgm && ./tools/vgm-builder/vgm-builder --preset citadel --out assets/basalt_citadel.vgm && ./tools/vgm-builder/vgm-builder --preset reliquary --out assets/obsidian_reliquary.vgm",
@@ -14,6 +15,7 @@
     "serve": "node server/index.mjs",
     "typecheck": "tsc --noEmit",
     "bench": "node bench/run-bench.mjs",
+    "capture:canyon": "node bench/capture-canyon.mjs",
     "check:trademarks": "! grep -rniIE '[n]anite|[u]nreal [e]ngine|\\b[u]e5\\b' --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=assets ."
   },
   "devDependencies": {

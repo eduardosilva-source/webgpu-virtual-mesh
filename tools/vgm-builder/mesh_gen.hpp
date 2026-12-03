@@ -15,8 +15,10 @@ namespace vgm {
 struct SourceMesh {
     std::vector<Vec3> positions;
     std::vector<Vec3> normals;
+    std::vector<Vec2> uvs;     // optional: populated when hasUvs == true
     std::vector<float> cavity; // [0..1], 0 = deep crevice, 1 = exposed ridge
     std::vector<uint32_t> indices; // 3 * triCount
+    bool hasUvs = false;
 };
 
 // Fast deterministic 3D gradient/value noise (zero external dependencies)

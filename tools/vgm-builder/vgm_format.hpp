@@ -12,11 +12,41 @@ constexpr uint32_t VGM_VERSION = 2u;
 constexpr uint32_t VGM_FLAG_SOLARIS_WORLD = 1u;  // Self-contained C++ Hydraulic-Erosion Open World
 constexpr uint32_t VGM_FLAG_BIG_SUR_WORLD = 2u;  // Real 1m USGS LiDAR + 4K Aerial Orthophoto World
 constexpr uint32_t VGM_FLAG_PHOTOGRAMMETRY = 3u; // Real CC0 Photogrammetry multi-instance rock/cliff
+constexpr uint32_t VGM_FLAG_HAS_UVS = 8u;        // Per-vertex float16x2 UV word appended to each vertex!
 constexpr uint32_t INVALID_PAGE = 0xFFFFu;
 constexpr uint32_t INVALID_GROUP = 0xFFFFFFFFu;
 constexpr uint32_t MAX_CLUSTER_TRIS = 128u;
 constexpr uint32_t MAX_CLUSTER_VERTS = 256u;
 constexpr uint32_t DEFAULT_MAX_PAGE_BYTES = 32768u; // 32 KB GPU pool slot stride
+
+struct Vec2 {
+    float u = 0.0f, v = 0.0f;
+    Vec2() = default;
+    Vec2(float u_, float v_) : u(u_), v(v_) {}
+    Vec2 operator+(const Vec2& o) const { return {u + o.u, v + o.v}; }
+    Vec2 operator-(const Vec2& o) const { return {u - o.u, v - o.v}; }
+    Vec2 operator*(float s) const { return {u * s, v * s}; }
+};
+
+inline uint16_t floatToHalfBits(float val) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+inline uint32_t packHalf2x16(const Vec2& uv) {
+    return static_cast<uint32_t>(floatToHalfBits(uv.u)) |
+           (static_cast<uint32_t>(floatToHalfBits(uv.v)) << 16);
+}
 
 struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;

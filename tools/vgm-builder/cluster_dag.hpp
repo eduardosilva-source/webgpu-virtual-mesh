@@ -105,6 +105,7 @@ struct SimplifiedGroupOutput {
     struct NewVert {
         Vec3 pos;
         Vec3 normal;
+        Vec2 uv;
         float cavity;
     };
     // Triangles referencing either existing global verts (id < 0x80000000) or newVerts (id & 0x7FFFFFFF)
@@ -119,6 +120,8 @@ constexpr uint32_t NEW_VERT_FLAG = 0x80000000u;
 inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
     const std::vector<Vec3>& globalPositions,
     const std::vector<Vec3>& globalNormals,
+    const std::vector<Vec2>& globalUvs,
+    bool hasUvs,
     const std::vector<float>& globalCavity,
     const std::vector<uint32_t>& groupTris, // 3 * inTris global vertex indices
     const std::vector<uint8_t>& globalVertexLocked,
@@ -140,6 +143,7 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
     struct LocalVert {
         Vec3 pos;
         Vec3 normal;
+        Vec2 uv;
         float cavity;
         uint32_t globalId; // original globalId or INVALID_IDX if moved/newly created
         bool locked;
@@ -159,6 +163,7 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
         uint32_t gv = localToGlobal[i];
         verts[i].pos = globalPositions[gv];
         verts[i].normal = globalNormals[gv];
+        verts[i].uv = hasUvs ? globalUvs[gv] : Vec2{0.0f, 0.0f};
         verts[i].cavity = globalCavity[gv];
         verts[i].globalId = gv;
         verts[i].locked = (globalVertexLocked[gv] != 0);
@@ -314,13 +319,23 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
         float cavDiff = std::abs(verts[u].cavity - verts[v].cavity);
         double cavityWorldErr = static_cast<double>(edgeLen * cavDiff) * 0.28;
 
+        double uvSeamPen = 0.0;
+        if (hasUvs) {
+            float du = verts[u].uv.u - verts[v].uv.u;
+            float dv = verts[u].uv.v - verts[v].uv.v;
+            float uvD2 = du * du + dv * dv;
+            if (uvD2 > 0.02f) {
+                uvSeamPen = static_cast<double>(uvD2 * edgeLen * edgeLen) * 50.0;
+            }
+        }
+
         // Perceptually calibrated world-space error capturing geometry, normal creases & cavity contrast
         double combinedWorldErr = std::max({qemWorldErr * 0.68, perpPull * 0.72, creaseSagErr, cavityWorldErr});
 
         // Strong attribute-aware priority ordering: collapse flat smooth interiors first, preserve sharp ridges!
         double avgW = (Qsum.planeCount > 0.5) ? (Qsum.weight / Qsum.planeCount) : 1e-6;
         double attrPenalty =
-            (creaseSagErr * creaseSagErr * 5.0 + cavityWorldErr * cavityWorldErr * 2.5) *
+            (creaseSagErr * creaseSagErr * 5.0 + cavityWorldErr * cavityWorldErr * 2.5 + uvSeamPen) *
             std::max(avgW, 1e-6);
         double cost = rawQ + attrPenalty;
 
@@ -445,6 +460,9 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
             float tBlend = (dU + dV > 1e-8f) ? (dV / (dU + dV)) : 0.5f;
             verts[v].pos = c.targetPos;
             verts[v].normal = normalize(verts[v].normal * (1.0f - tBlend) + verts[u].normal * tBlend);
+            if (hasUvs) {
+                verts[v].uv = verts[v].uv * (1.0f - tBlend) + verts[u].uv * tBlend;
+            }
             verts[v].cavity = verts[v].cavity * (1.0f - tBlend) + verts[u].cavity * tBlend;
             verts[v].globalId = INVALID_IDX; // mark as newly created unlocked vertex
         }
@@ -536,7 +554,7 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
                     outVertHandle[lv] = verts[lv].globalId;
                 } else {
                     uint32_t newIdx = static_cast<uint32_t>(out.newVerts.size());
-                    out.newVerts.push_back({verts[lv].pos, verts[lv].normal, verts[lv].cavity});
+                    out.newVerts.push_back({verts[lv].pos, verts[lv].normal, verts[lv].uv, verts[lv].cavity});
                     outVertHandle[lv] = NEW_VERT_FLAG | newIdx;
                 }
             }
@@ -705,6 +723,11 @@ inline DagBuildStats buildAndWriteVgm(
     uint32_t maxPageBytes = DEFAULT_MAX_PAGE_BYTES,
     uint32_t headerFlags = 0u
 ) {
+    const bool hasUvs = mesh.hasUvs && (mesh.uvs.size() == mesh.positions.size());
+    if (hasUvs) {
+        headerFlags |= VGM_FLAG_HAS_UVS;
+    }
+
     DagBuildStats stats;
     stats.sourceTris = static_cast<uint32_t>(mesh.indices.size() / 3);
     stats.sourceVerts = static_cast<uint32_t>(mesh.positions.size());
@@ -801,7 +824,7 @@ inline DagBuildStats buildAndWriteVgm(
                 : std::max(32u, totalInTris / 2);
 
             groupOuts[lg] = simplifyGroupBoundaryLocked(
-                mesh.positions, mesh.normals, mesh.cavity,
+                mesh.positions, mesh.normals, mesh.uvs, hasUvs, mesh.cavity,
                 mergedTris, vertLocked, quantGrid, targetTris
             );
         }
@@ -815,11 +838,13 @@ inline DagBuildStats buildAndWriteVgm(
         }
         mesh.positions.reserve(mesh.positions.size() + totalNewVerts);
         mesh.normals.reserve(mesh.normals.size() + totalNewVerts);
+        if (hasUvs) mesh.uvs.reserve(mesh.uvs.size() + totalNewVerts);
         mesh.cavity.reserve(mesh.cavity.size() + totalNewVerts);
         for (uint32_t lg = 0; lg < ng; ++lg) {
             for (const auto& nv : groupOuts[lg].newVerts) {
                 mesh.positions.push_back(nv.pos);
                 mesh.normals.push_back(nv.normal);
+                if (hasUvs) mesh.uvs.push_back(nv.uv);
                 mesh.cavity.push_back(nv.cavity);
             }
         }
@@ -933,12 +958,13 @@ inline DagBuildStats buildAndWriteVgm(
     };
 
     // Helper: exact encoded byte size of a cluster inside a page payload (4-byte aligned)
+    const uint32_t uvWordsPerVert = hasUvs ? 1u : 0u;
     auto clusterEncodedBytes = [&](const ClusterBuild& cl) -> uint32_t {
         uint32_t nv = static_cast<uint32_t>(cl.globalVerts.size());
         uint32_t nIdx = static_cast<uint32_t>(cl.localIndices.size());
         bool wide = clusterNeedsWideVert(cl);
-        // Compact: 2-word origin header + 2 words/vert (8 B/vert); Wide: 3 words/vert (12 B/vert)
-        uint32_t vertWords = wide ? (nv * 3u) : (2u + nv * 2u);
+        // Compact: 2-word origin header + (2 + uv) words/vert; Wide: (3 + uv) words/vert
+        uint32_t vertWords = wide ? (nv * (3u + uvWordsPerVert)) : (2u + nv * (2u + uvWordsPerVert));
         uint32_t idxWords = (nIdx + 3u) / 4u;
         return (vertWords + idxWords) * 4u;
     };
@@ -1167,7 +1193,7 @@ inline DagBuildStats buildAndWriteVgm(
                                 (maxZ - minZ > LOCAL_DELTA_MAX);
 
             if (isWide) {
-                // Wide format: 3 x u32 = 12 bytes/vert on exact 18-bit global lattice
+                // Wide format: 3 (+1 if UVs) x u32 per vert on exact 16-bit global lattice
                 for (uint32_t gv : cl.globalVerts) {
                     uint32_t gx, gy, gz;
                     quantGrid.quantize(mesh.positions[gv], gx, gy, gz);
@@ -1177,10 +1203,13 @@ inline DagBuildStats buildAndWriteVgm(
                     page.payloadWords.push_back(w0);
                     page.payloadWords.push_back(w1);
                     page.payloadWords.push_back(w2);
+                    if (hasUvs) {
+                        page.payloadWords.push_back(packHalf2x16(mesh.uvs[gv]));
+                    }
                 }
             } else {
                 totalCompactClusters++;
-                // Compact format: 2-word cluster grid origin + 2 x u32 = 8 bytes/vert on exact 18-bit lattice!
+                // Compact format: 2-word cluster grid origin + 2 (+1 if UVs) x u32 per vert!
                 uint32_t h0, h1;
                 packClusterOrigin18(minX, minY, minZ, h0, h1);
                 page.payloadWords.push_back(h0);
@@ -1193,6 +1222,9 @@ inline DagBuildStats buildAndWriteVgm(
                                      mesh.normals[gv], mesh.cavity[gv], w0, w1);
                     page.payloadWords.push_back(w0);
                     page.payloadWords.push_back(w1);
+                    if (hasUvs) {
+                        page.payloadWords.push_back(packHalf2x16(mesh.uvs[gv]));
+                    }
                 }
             }
 

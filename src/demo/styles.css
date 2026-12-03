@@ -390,6 +390,94 @@ h1 {
   font-weight: 600;
 }
 
+/* Bottom-right Canyon Sanctum Cinema Bar */
+#canyon-hud {
+  position: fixed;
+  bottom: 14px;
+  right: 14px;
+  z-index: 12;
+  width: 316px;
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.canyon-hud-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.canyon-badge {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--amber);
+}
+
+.btn-tour-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 185, 66, 0.42);
+  background: rgba(245, 185, 66, 0.14);
+  color: var(--amber);
+  font-family: var(--font);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+
+.btn-tour-pill:hover {
+  background: rgba(245, 185, 66, 0.25);
+}
+
+.btn-tour-pill.active {
+  background: var(--amber);
+  color: #160e02;
+  border-color: var(--amber);
+}
+
+.canyon-bm-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.canyon-bm-grid button {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: #c5d6ec;
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  transition: all 120ms ease;
+}
+
+.canyon-bm-grid button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.canyon-bm-grid button.active {
+  background: rgba(245, 185, 66, 0.2);
+  border-color: var(--amber);
+  color: #ffe3a3;
+}
+
 /* Bottom-right Racing Cockpit & "Freeze & Fly Up" CTA */
 #racing-hud {
   position: fixed;

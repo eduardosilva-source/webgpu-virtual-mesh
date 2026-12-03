@@ -1,0 +1,2041 @@
+import canyonVgmWgsl from './shaders/canyon_vgm.wgsl?raw';
+import gtaoWgsl from './shaders/gtao.wgsl?raw';
+import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
+import volumetricLightWgsl from './shaders/volumetric_light.wgsl?raw';
+
+import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
+import { GpuPagePool } from './gpu-pool.ts';
+import {
+  extractFrustumPlanesWebGPU,
+  mat4Invert,
+  type Mat4,
+  type OrbitCamera,
+  type Vec3,
+} from './math.ts';
+import type { HdrPostProcessor } from './postprocess.ts';
+import type { EngineSettings, GpuTimingStats, TelemetrySnapshot } from './renderer.ts';
+import { StreamingManager } from './streaming-manager.ts';
+import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
+import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
+import {
+  buildInstanceMat4,
+  buildNormalMat4,
+  buildSanctumOfTheSunCanyonScene,
+  evaluateCanyonTourCamera,
+  type CanyonAssetSpec,
+  type CanyonSceneDefinition,
+} from '../world/canyon-scene.ts';
+
+const INST_UNIFORM_BYTES = 432; // 108 floats exact (includes prevView, prevProj, hizInfo!)
+const LIGHT_UNIFORM_BYTES = 240; // 60 floats exact
+const GTAO_PARAM_BYTES = 96; // 24 floats exact
+const VOL_PARAM_BYTES = 176; // 44 floats exact
+const VOL_COMP_PARAM_BYTES = 16; // 4 floats exact
+
+interface CanyonAssetGroup {
+  spec: CanyonAssetSpec;
+  meta: VgmMetadata;
+  pool: GpuPagePool;
+  streaming: StreamingManager;
+  feedback: GpuFeedbackRing;
+  instanceCount: number;
+  maxVisible: number;
+  clusterMetaBuf: GPUBuffer;
+  instancesBuf: GPUBuffer;
+  // Main camera culling & rendering buffers
+  mainUniformBuf: GPUBuffer;
+  mainUniformArr: ArrayBuffer;
+  mainUniformF32: Float32Array;
+  mainUniformU32: Uint32Array;
+  mainVisibleBuf: GPUBuffer;
+  mainCtrlBuf: GPUBuffer;
+  // Shadow map culling & rendering buffers
+  shadowUniformBuf: GPUBuffer;
+  shadowUniformArr: ArrayBuffer;
+  shadowUniformF32: Float32Array;
+  shadowUniformU32: Uint32Array;
+  shadowVisibleBuf: GPUBuffer;
+  shadowCtrlBuf: GPUBuffer;
+  // GPU feedback buffers (written only by Main camera cull pass)
+  groupReqBuf: GPUBuffer;
+  pageUseBuf: GPUBuffer;
+  // Shared deduplicated textures
+  diffTex: GPUTexture;
+  norTex: GPUTexture;
+  armTex: GPUTexture;
+  // Bind groups (rebuilt on pool resize)
+  mainComputeBG: GPUBindGroup;
+  shadowComputeBG: GPUBindGroup;
+  mainRenderBG: GPUBindGroup;
+  shadowRenderBG: GPUBindGroup;
+}
+
+interface ScreenTargets {
+  width: number;
+  height: number;
+  halfW: number;
+  halfH: number;
+  hizW0: number;
+  hizH0: number;
+  hizMipCount: number;
+  depthTex: GPUTexture;
+  depthView: GPUTextureView;
+  hizTex: GPUTexture;
+  hizFullView: GPUTextureView;
+  hizParamBufs: GPUBuffer[];
+  hizMip0BG: GPUBindGroup;
+  hizReduceBGs: GPUBindGroup[];
+  hizMipSizes: Array<{ w: number; h: number }>;
+  computeHizBG1: GPUBindGroup;
+  aoTexA: GPUTexture;
+  aoViewA: GPUTextureView;
+  aoTexB: GPUTexture;
+  aoViewB: GPUTextureView;
+  volHalfTex: GPUTexture;
+  volHalfView: GPUTextureView;
+  gtaoRawBG: GPUBindGroup;
+  gtaoBlurHBG: GPUBindGroup;
+  gtaoBlurVBG: GPUBindGroup;
+  volMarchBG: GPUBindGroup;
+  volCompBG: GPUBindGroup;
+  lightBG: GPUBindGroup;
+}
+
+export interface FreeFlyInputs {
+  fwd: boolean;
+  back: boolean;
+  left: boolean;
+  right: boolean;
+  up: boolean;
+  down: boolean;
+  fast: boolean;
+}
+
+async function loadMipmappedTexture2D(
+  device: GPUDevice,
+  url: string,
+  cache: Map<string, GPUTexture>
+): Promise<GPUTexture> {
+  const existing = cache.get(url);
+  if (existing) return existing;
+
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
+  const blob = await resp.blob();
+  const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+
+  const size = Math.min(1024, Math.max(bmp.width, bmp.height));
+  // Clamp to power-of-two <= 1024 for clean complete mipmap chains
+  let pot = 1;
+  while ((pot << 1) <= size) pot <<= 1;
+  const mipCount = Math.floor(Math.log2(pot)) + 1;
+
+  const tex = device.createTexture({
+    label: `canyon-tex-${url}`,
+    size: { width: pot, height: pot },
+    mipLevelCount: mipCount,
+    format: 'rgba8unorm',
+    usage:
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_DST |
+      GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d')!;
+  let w = pot;
+  let h = pot;
+  for (let mip = 0; mip < mipCount; mip++) {
+    canvas.width = w;
+    canvas.height = h;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(bmp, 0, 0, w, h);
+    device.queue.copyExternalImageToTexture(
+      { source: canvas },
+      { texture: tex, mipLevel: mip },
+      [w, h]
+    );
+    w = Math.max(1, w >> 1);
+    h = Math.max(1, h >> 1);
+  }
+  bmp.close();
+  cache.set(url, tex);
+  return tex;
+}
+
+// 12 edges of an NDC frustum box ([x, y, z] corners in WebGPU NDC z in [0, 1])
+const FRUSTUM_NDC_CORNERS: Array<[number, number, number]> = [
+  [-1, -1, 0.002],
+  [ 1, -1, 0.002],
+  [ 1,  1, 0.002],
+  [-1,  1, 0.002],
+  [-1, -1, 0.996],
+  [ 1, -1, 0.996],
+  [ 1,  1, 0.996],
+  [-1,  1, 0.996],
+];
+const FRUSTUM_EDGE_INDICES = [
+  0, 1, 1, 2, 2, 3, 3, 0, // near quad
+  4, 5, 5, 6, 6, 7, 7, 4, // far quad
+  0, 4, 1, 5, 2, 6, 3, 7, // side rays
+];
+
+/**
+ * "Sanctum of the Sun Canyon" — Multi-Asset Film-Grade Virtualized Geometry Renderer:
+ *   - 100% real Poly Haven CC0 red-rock canyon photogrammetry + ThreeDScans multi-million-triangle museum laser scans
+ *   - ~105M+ effective virtualized triangles in a bounded ~48–56 MB GPU page pool
+ *   - 6-pass GPU-driven WebGPU pipeline:
+ *       1. GPU Compute Micro-LOD Selection & Culling (Main Camera + 2048x2048 Sun Shadow Camera)
+ *       2. Virtualized 2048x2048 Directional Sun Shadow Map Pass
+ *       3. Full-Res Pre-Z Depth Pass (zero shading overdraw!)
+ *       4. Half-Res Screen-Space Horizon-Based GTAO + Separable Bilateral Depth Denoiser
+ *       5. Main HDR 2K UV PBR + Multi-Bounce Warm Canyon GI + Sandstone Floor + Desert Sky Pass
+ *       6. Shadow-Mapped 3D Volumetric Sunbeams (half-res ray-march -> 9-tap smooth additive composite)
+ *       7. Cinematic HDR Bloom + Filmic ACES Post-Processing
+ */
+export class CanyonSanctumRenderer {
+  readonly device: GPUDevice;
+  readonly scene: CanyonSceneDefinition;
+
+  tourActive = false;
+  tourTimeSec = 0;
+  activeBookmarkId = 'sanctum';
+
+  private groups: CanyonAssetGroup[] = [];
+  private texCache = new Map<string, GPUTexture>();
+  private floorDiffTex!: GPUTexture;
+  private floorNorTex!: GPUTexture;
+  private loaded = false;
+  private destroyed = false;
+
+  // Samplers & Shadow Map
+  private matSampler!: GPUSampler;
+  private tileSampler!: GPUSampler;
+  private clampSampler!: GPUSampler;
+  private shadowCmpSampler!: GPUSampler;
+  private shadowMapTex!: GPUTexture;
+  private shadowMapView!: GPUTextureView;
+
+  // Shared Uniform & Frustum Wireframe Buffers
+  private lightUniformBuf!: GPUBuffer;
+  private lightUniformF32 = new Float32Array(LIGHT_UNIFORM_BYTES / 4);
+  private gtaoRawUBuf!: GPUBuffer;
+  private gtaoBlurHUBuf!: GPUBuffer;
+  private gtaoBlurVUBuf!: GPUBuffer;
+  private gtaoParamF32 = new Float32Array(GTAO_PARAM_BYTES / 4);
+  private volParamBuf!: GPUBuffer;
+  private volParamF32 = new Float32Array(VOL_PARAM_BYTES / 4);
+  private volCompParamBuf!: GPUBuffer;
+  private volCompParamF32 = new Float32Array(VOL_COMP_PARAM_BYTES / 4);
+  private frustumVertBuf!: GPUBuffer;
+
+  // Bind Group Layouts
+  private computeBGL!: GPUBindGroupLayout;
+  private computeHizBGL!: GPUBindGroupLayout;
+  private hizMip0BGL!: GPUBindGroupLayout;
+  private hizReduceBGL!: GPUBindGroupLayout;
+  private assetRenderBGL!: GPUBindGroupLayout;
+  private emptyBGL!: GPUBindGroupLayout;
+  private emptyBG!: GPUBindGroup;
+  private lightBGL!: GPUBindGroupLayout;
+  private gtaoBGL!: GPUBindGroupLayout;
+  private volMarchBGL!: GPUBindGroupLayout;
+  private volCompBGL!: GPUBindGroupLayout;
+
+  // Pipelines
+  private resetPipeline!: GPUComputePipeline;
+  private cullPipeline!: GPUComputePipeline;
+  private hizMip0Pipeline!: GPUComputePipeline;
+  private hizReducePipeline!: GPUComputePipeline;
+  private gtaoComputePipeline!: GPUComputePipeline;
+  private gtaoBlurPipeline!: GPUComputePipeline;
+
+  private shadowDepthPipeline!: GPURenderPipeline;
+  private prezMeshPipeline!: GPURenderPipeline;
+  private prezFloorPipeline!: GPURenderPipeline;
+  private mainMeshPipeline!: GPURenderPipeline;
+  private mainFloorPipeline!: GPURenderPipeline;
+  private skyPipeline!: GPURenderPipeline;
+  private frustumPipeline!: GPURenderPipeline;
+  private volMarchPipeline!: GPURenderPipeline;
+  private volCompPipeline!: GPURenderPipeline;
+
+  // Resolution-dependent screen targets
+  private targets: ScreenTargets | null = null;
+  private dummyAoTex!: GPUTexture;
+  private dummyAoView!: GPUTextureView;
+
+  // Scratch math matrices & Hi-Z temporal camera history
+  private shadowPlanes = new Float32Array(24);
+  private invProjMat = new Float32Array(16);
+  private invFrozenVP = new Float32Array(16);
+  private prevViewMat = new Float32Array(16);
+  private prevProjMat = new Float32Array(16);
+  private prevHizValid = false;
+
+  // Frozen LOD camera snapshot
+  private frozenFrustumPlanes = new Float32Array(24);
+  private frozenCullEye: Vec3 = [0, 4, 14];
+  private frozenProjScale = 900;
+  private preFreezeEye: Vec3 = [1.6, 3.2, 13.8];
+  private preFreezeTarget: Vec3 = [0.0, 4.9, -6.5];
+  private preFreezeFov = 46;
+
+  // Aggregate metrics
+  private totalEffectiveSourceTris = 0;
+  private totalDagClusters = 0;
+  private totalPages = 0;
+  private maxLodLevel = 0;
+  private frameIndex = 0;
+  private lastCpuToGpuBytes = 0;
+  private steadyStateBytesWindow: number[] = [];
+
+  constructor(device: GPUDevice) {
+    this.device = device;
+    this.scene = buildSanctumOfTheSunCanyonScene();
+    this.initPipelinesAndSharedResources();
+  }
+
+  private initPipelinesAndSharedResources(): void {
+    const device = this.device;
+
+    const canyonMod = device.createShaderModule({
+      label: 'canyon-vgm-shader',
+      code: canyonVgmWgsl,
+    });
+    const gtaoMod = device.createShaderModule({
+      label: 'canyon-gtao-shader',
+      code: gtaoWgsl,
+    });
+    const hizMod = device.createShaderModule({
+      label: 'canyon-hiz-shader',
+      code: hizBuildWgsl,
+    });
+    const volMod = device.createShaderModule({
+      label: 'canyon-volumetric-shader',
+      code: volumetricLightWgsl,
+    });
+
+    this.matSampler = device.createSampler({
+      label: 'canyon-mat-sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      maxAnisotropy: 8,
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+    });
+    this.tileSampler = device.createSampler({
+      label: 'canyon-tile-sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      maxAnisotropy: 8,
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+    });
+    this.clampSampler = device.createSampler({
+      label: 'canyon-clamp-sampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+    this.shadowCmpSampler = device.createSampler({
+      label: 'canyon-shadow-cmp-sampler',
+      compare: 'less-equal',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+
+    this.shadowMapTex = device.createTexture({
+      label: 'canyon-shadow-2k',
+      size: { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE },
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shadowMapView = this.shadowMapTex.createView();
+
+    this.dummyAoTex = device.createTexture({
+      label: 'canyon-dummy-ao',
+      size: { width: 1, height: 1 },
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: this.dummyAoTex },
+      new Uint8Array([255, 255, 255, 255]),
+      { bytesPerRow: 4 },
+      { width: 1, height: 1 }
+    );
+    this.dummyAoView = this.dummyAoTex.createView();
+
+    // Uniforms & frustum wireframe vertices (24 vertices = 12 line segments * 3 floats)
+    const mkU = (label: string, size: number) =>
+      device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.lightUniformBuf = mkU('canyon-light-u', LIGHT_UNIFORM_BYTES);
+    this.gtaoRawUBuf = mkU('canyon-gtao-raw-u', GTAO_PARAM_BYTES);
+    this.gtaoBlurHUBuf = mkU('canyon-gtao-bh-u', GTAO_PARAM_BYTES);
+    this.gtaoBlurVUBuf = mkU('canyon-gtao-bv-u', GTAO_PARAM_BYTES);
+    this.volParamBuf = mkU('canyon-vol-u', VOL_PARAM_BYTES);
+    this.volCompParamBuf = mkU('canyon-vol-comp-u', VOL_COMP_PARAM_BYTES);
+
+    this.frustumVertBuf = device.createBuffer({
+      label: 'canyon-frustum-lines',
+      size: FRUSTUM_EDGE_INDICES.length * 12,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+
+    // --- Bind Group Layouts ---
+    this.computeBGL = device.createBindGroupLayout({
+      label: 'canyon-compute-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.computeHizBGL = device.createBindGroupLayout({
+      label: 'canyon-compute-hiz-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.hizMip0BGL = device.createBindGroupLayout({
+      label: 'canyon-hiz-mip0-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.hizReduceBGL = device.createBindGroupLayout({
+      label: 'canyon-hiz-reduce-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+
+    this.assetRenderBGL = device.createBindGroupLayout({
+      label: 'canyon-asset-render-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' },
+        },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ],
+    });
+
+    this.emptyBGL = device.createBindGroupLayout({ label: 'canyon-empty-bgl', entries: [] });
+    this.emptyBG = device.createBindGroup({
+      label: 'canyon-empty-bg',
+      layout: this.emptyBGL,
+      entries: [],
+    });
+
+    this.lightBGL = device.createBindGroupLayout({
+      label: 'canyon-light-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' },
+        },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ],
+    });
+
+    this.gtaoBGL = device.createBindGroupLayout({
+      label: 'canyon-gtao-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+        },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+      ],
+    });
+
+    this.volMarchBGL = device.createBindGroupLayout({
+      label: 'canyon-vol-march-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+      ],
+    });
+
+    this.volCompBGL = device.createBindGroupLayout({
+      label: 'canyon-vol-comp-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      ],
+    });
+
+    // --- Compute Pipelines ---
+    const computeLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
+    });
+    this.resetPipeline = device.createComputePipeline({
+      label: 'canyon-reset-indirect',
+      layout: computeLayout,
+      compute: { module: canyonMod, entryPoint: 'reset_canyon_indirect' },
+    });
+    this.cullPipeline = device.createComputePipeline({
+      label: 'canyon-cull',
+      layout: computeLayout,
+      compute: { module: canyonMod, entryPoint: 'cull_canyon' },
+    });
+
+    this.hizMip0Pipeline = device.createComputePipeline({
+      label: 'canyon-hiz-mip0',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
+      compute: { module: hizMod, entryPoint: 'build_mip0' },
+    });
+    this.hizReducePipeline = device.createComputePipeline({
+      label: 'canyon-hiz-reduce',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
+      compute: { module: hizMod, entryPoint: 'reduce_mip' },
+    });
+
+    const gtaoLayout = device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBGL] });
+    this.gtaoComputePipeline = device.createComputePipeline({
+      label: 'canyon-gtao-compute',
+      layout: gtaoLayout,
+      compute: { module: gtaoMod, entryPoint: 'compute_gtao' },
+    });
+    this.gtaoBlurPipeline = device.createComputePipeline({
+      label: 'canyon-gtao-blur',
+      layout: gtaoLayout,
+      compute: { module: gtaoMod, entryPoint: 'blur_gtao' },
+    });
+
+    // --- Render Pipelines ---
+    const depthAssetLayout = device.createPipelineLayout({ bindGroupLayouts: [this.assetRenderBGL] });
+    const mainAssetLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.assetRenderBGL, this.lightBGL],
+    });
+    const lightOnlyLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.emptyBGL, this.lightBGL],
+    });
+
+    this.shadowDepthPipeline = device.createRenderPipeline({
+      label: 'canyon-shadow-depth',
+      layout: depthAssetLayout,
+      vertex: { module: canyonMod, entryPoint: 'vs_canyon_depth' },
+      primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+        depthBias: 2,
+        depthBiasSlopeScale: 2.2,
+      },
+    });
+
+    this.prezMeshPipeline = device.createRenderPipeline({
+      label: 'canyon-prez-mesh',
+      layout: depthAssetLayout,
+      vertex: { module: canyonMod, entryPoint: 'vs_canyon_depth' },
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+      },
+    });
+
+    this.prezFloorPipeline = device.createRenderPipeline({
+      label: 'canyon-prez-floor',
+      layout: lightOnlyLayout,
+      vertex: { module: canyonMod, entryPoint: 'vs_canyon_floor' },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+      },
+    });
+
+    this.mainMeshPipeline = device.createRenderPipeline({
+      label: 'canyon-main-mesh-hdr',
+      layout: mainAssetLayout,
+      vertex: { module: canyonMod, entryPoint: 'vs_canyon_main' },
+      fragment: {
+        module: canyonMod,
+        entryPoint: 'fs_canyon_main',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'less-equal',
+      },
+    });
+
+    this.mainFloorPipeline = device.createRenderPipeline({
+      label: 'canyon-main-floor-hdr',
+      layout: lightOnlyLayout,
+      vertex: { module: canyonMod, entryPoint: 'vs_canyon_floor' },
+      fragment: {
+        module: canyonMod,
+        entryPoint: 'fs_canyon_floor',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'less-equal',
+      },
+    });
+
+    this.skyPipeline = device.createRenderPipeline({
+      label: 'canyon-sky-hdr',
+      layout: lightOnlyLayout,
+      vertex: { module: canyonMod, entryPoint: 'vs_canyon_sky' },
+      fragment: {
+        module: canyonMod,
+        entryPoint: 'fs_canyon_sky',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'less-equal',
+      },
+    });
+
+    this.frustumPipeline = device.createRenderPipeline({
+      label: 'canyon-frustum-lines',
+      layout: lightOnlyLayout,
+      vertex: {
+        module: canyonMod,
+        entryPoint: 'vs_canyon_frustum',
+        buffers: [
+          {
+            arrayStride: 12,
+            attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+          },
+        ],
+      },
+      fragment: {
+        module: canyonMod,
+        entryPoint: 'fs_canyon_frustum',
+        targets: [
+          {
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
+          },
+        ],
+      },
+      primitive: { topology: 'line-list' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'less-equal',
+      },
+    });
+
+    this.volMarchPipeline = device.createRenderPipeline({
+      label: 'canyon-vol-march',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.volMarchBGL] }),
+      vertex: { module: volMod, entryPoint: 'vs_vol' },
+      fragment: {
+        module: volMod,
+        entryPoint: 'fs_vol',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+
+    this.volCompPipeline = device.createRenderPipeline({
+      label: 'canyon-vol-composite',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.volCompBGL] }),
+      vertex: { module: volMod, entryPoint: 'vs_vol' },
+      fragment: {
+        module: volMod,
+        entryPoint: 'fs_vol_composite',
+        targets: [
+          {
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+              alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+            },
+          },
+        ],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+  }
+
+  async load(totalBudgetMB = 56): Promise<void> {
+    if (this.loaded) return;
+
+    // Group instances by assetId
+    const byAsset = new Map<string, typeof this.scene.instances>();
+    for (const inst of this.scene.instances) {
+      let arr = byAsset.get(inst.assetId);
+      if (!arr) {
+        arr = [];
+        byAsset.set(inst.assetId, arr);
+      }
+      arr.push(inst);
+    }
+
+    const activeSpecs = this.scene.assets.filter((s) => (byAsset.get(s.id)?.length ?? 0) > 0);
+    const baseSumMB = activeSpecs.reduce((acc, s) => acc + s.poolBudgetMB, 0);
+    const budgetScale = Math.max(0.25, totalBudgetMB / Math.max(1, baseSumMB));
+
+    // Preload all unique texture URLs in parallel (deduplicated!)
+    const uniqueUrls = new Set<string>([
+      '/assets/cs_sandstone_diff.jpg',
+      '/assets/cs_sandstone_nor.jpg',
+    ]);
+    for (const spec of activeSpecs) {
+      uniqueUrls.add(spec.diffUrl);
+      uniqueUrls.add(spec.norUrl);
+      uniqueUrls.add(spec.armUrl);
+    }
+
+    await Promise.all(
+      Array.from(uniqueUrls).map((url) => loadMipmappedTexture2D(this.device, url, this.texCache))
+    );
+    if (this.destroyed) return;
+
+    this.floorDiffTex = this.texCache.get('/assets/cs_sandstone_diff.jpg')!;
+    this.floorNorTex = this.texCache.get('/assets/cs_sandstone_nor.jpg')!;
+
+    // Fetch all .vgm metadata prefixes in parallel
+    const loadedGroups = await Promise.all(
+      activeSpecs.map(async (spec) => {
+        const list = byAsset.get(spec.id)!;
+        const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta`);
+        if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
+        const buf = await resp.arrayBuffer();
+        if (this.destroyed) return null;
+
+        const meta = parseVgmMetaPrefix(spec.id, buf);
+        const budgetBytes = Math.max(2 * 1024 * 1024, Math.round(spec.poolBudgetMB * budgetScale * 1024 * 1024));
+        const pool = new GpuPagePool(this.device, meta, budgetBytes);
+        const streaming = new StreamingManager(meta, pool);
+        const feedback = new GpuFeedbackRing(this.device, meta.header.totalPages, meta.header.totalGroups);
+
+        const clusterMetaBuf = this.device.createBuffer({
+          label: `canyon-cm-${spec.id}`,
+          size: meta.clusterMetaBytes.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(
+          clusterMetaBuf,
+          0,
+          meta.clusterMetaBytes.buffer,
+          meta.clusterMetaBytes.byteOffset,
+          meta.clusterMetaBytes.byteLength
+        );
+
+        // Pack full 3D mat4 model + mat4 inverse-transpose normal + vec4 meta (36 floats = 144 B / inst)
+        const instF32 = new Float32Array(list.length * 36);
+        for (let i = 0; i < list.length; i++) {
+          const it = list[i];
+          const m = buildInstanceMat4(it.pos, it.rot, it.scale);
+          const nm = buildNormalMat4(it.rot, it.scale);
+          const maxScale = Math.max(Math.abs(it.scale[0]), Math.abs(it.scale[1]), Math.abs(it.scale[2]));
+          // Deterministic per-instance warm geological albedo variation in [0, 1]
+          const tintVar = (((i * 2654435761) >>> 16) & 0xffff) / 65535;
+          instF32.set(m, i * 36);
+          instF32.set(nm, i * 36 + 16);
+          instF32[i * 36 + 32] = maxScale;
+          instF32[i * 36 + 33] = tintVar;
+          instF32[i * 36 + 34] = 0;
+          instF32[i * 36 + 35] = 0;
+        }
+        const instancesBuf = this.device.createBuffer({
+          label: `canyon-inst-${spec.id}`,
+          size: instF32.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(instancesBuf, 0, instF32);
+
+        const maxVisible = Math.min(96000, Math.max(1024, meta.header.totalClusters * list.length));
+        const mkUniform = (tag: string) => {
+          const arr = new ArrayBuffer(INST_UNIFORM_BYTES);
+          return {
+            buf: this.device.createBuffer({
+              label: `canyon-u-${tag}-${spec.id}`,
+              size: INST_UNIFORM_BYTES,
+              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            }),
+            arr,
+            f32: new Float32Array(arr),
+            u32: new Uint32Array(arr),
+          };
+        };
+        const mainU = mkUniform('main');
+        const shadowU = mkUniform('shad');
+
+        const mainVisibleBuf = this.device.createBuffer({
+          label: `canyon-vis-main-${spec.id}`,
+          size: maxVisible * 16,
+          usage: GPUBufferUsage.STORAGE,
+        });
+        const shadowVisibleBuf = this.device.createBuffer({
+          label: `canyon-vis-shad-${spec.id}`,
+          size: maxVisible * 16,
+          usage: GPUBufferUsage.STORAGE,
+        });
+        const mainCtrlBuf = this.device.createBuffer({
+          label: `canyon-ctrl-main-${spec.id}`,
+          size: 48,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
+        });
+        const shadowCtrlBuf = this.device.createBuffer({
+          label: `canyon-ctrl-shad-${spec.id}`,
+          size: 48,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+        });
+
+        const groupReqBuf = this.device.createBuffer({
+          label: `canyon-req-${spec.id}`,
+          size: Math.max(4, meta.header.totalGroups * 4),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        const pageUseBuf = this.device.createBuffer({
+          label: `canyon-use-${spec.id}`,
+          size: Math.max(4, meta.header.totalPages * 4),
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+
+        const diffTex = this.texCache.get(spec.diffUrl)!;
+        const norTex = this.texCache.get(spec.norUrl)!;
+        const armTex = this.texCache.get(spec.armUrl)!;
+
+        const g: CanyonAssetGroup = {
+          spec,
+          meta,
+          pool,
+          streaming,
+          feedback,
+          instanceCount: list.length,
+          maxVisible,
+          clusterMetaBuf,
+          instancesBuf,
+          mainUniformBuf: mainU.buf,
+          mainUniformArr: mainU.arr,
+          mainUniformF32: mainU.f32,
+          mainUniformU32: mainU.u32,
+          mainVisibleBuf,
+          mainCtrlBuf,
+          shadowUniformBuf: shadowU.buf,
+          shadowUniformArr: shadowU.arr,
+          shadowUniformF32: shadowU.f32,
+          shadowUniformU32: shadowU.u32,
+          shadowVisibleBuf,
+          shadowCtrlBuf,
+          groupReqBuf,
+          pageUseBuf,
+          diffTex,
+          norTex,
+          armTex,
+          mainComputeBG: null as unknown as GPUBindGroup,
+          shadowComputeBG: null as unknown as GPUBindGroup,
+          mainRenderBG: null as unknown as GPUBindGroup,
+          shadowRenderBG: null as unknown as GPUBindGroup,
+        };
+        this.bindAssetGroup(g);
+        return g;
+      })
+    );
+
+    if (this.destroyed) return;
+    this.groups = loadedGroups.filter((g): g is CanyonAssetGroup => g !== null);
+
+    this.totalEffectiveSourceTris = 0;
+    this.totalDagClusters = 0;
+    this.totalPages = 0;
+    this.maxLodLevel = 0;
+    for (const g of this.groups) {
+      this.totalEffectiveSourceTris += g.meta.header.sourceTriangleCount * g.instanceCount;
+      this.totalDagClusters += g.meta.header.totalClusters * g.instanceCount;
+      this.totalPages += g.meta.header.totalPages;
+      this.maxLodLevel = Math.max(this.maxLodLevel, g.meta.header.maxLodLevel);
+    }
+
+    this.loaded = true;
+    this.frameIndex = 0;
+    this.steadyStateBytesWindow = [];
+  }
+
+  private bindAssetGroup(g: CanyonAssetGroup): void {
+    g.mainComputeBG = this.device.createBindGroup({
+      label: `canyon-cbg-main-${g.spec.id}`,
+      layout: this.computeBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.mainUniformBuf } },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 4, resource: { buffer: g.mainVisibleBuf } },
+        { binding: 5, resource: { buffer: g.mainCtrlBuf } },
+        { binding: 6, resource: { buffer: g.groupReqBuf } },
+        { binding: 7, resource: { buffer: g.pageUseBuf } },
+      ],
+    });
+    g.shadowComputeBG = this.device.createBindGroup({
+      label: `canyon-cbg-shad-${g.spec.id}`,
+      layout: this.computeBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.shadowUniformBuf } },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 4, resource: { buffer: g.shadowVisibleBuf } },
+        { binding: 5, resource: { buffer: g.shadowCtrlBuf } },
+        { binding: 6, resource: { buffer: g.groupReqBuf } },
+        { binding: 7, resource: { buffer: g.pageUseBuf } },
+      ],
+    });
+
+    const diffView = g.diffTex.createView();
+    const norView = g.norTex.createView();
+    const armView = g.armTex.createView();
+
+    g.mainRenderBG = this.device.createBindGroup({
+      label: `canyon-rbg-main-${g.spec.id}`,
+      layout: this.assetRenderBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.mainUniformBuf } },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.mainVisibleBuf } },
+        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
+        { binding: 4, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: g.pool.pageLoadFramesBuffer } },
+        { binding: 6, resource: diffView },
+        { binding: 7, resource: norView },
+        { binding: 8, resource: armView },
+        { binding: 9, resource: this.matSampler },
+      ],
+    });
+    g.shadowRenderBG = this.device.createBindGroup({
+      label: `canyon-rbg-shad-${g.spec.id}`,
+      layout: this.assetRenderBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.shadowUniformBuf } },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
+        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
+        { binding: 4, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: g.pool.pageLoadFramesBuffer } },
+        { binding: 6, resource: diffView },
+        { binding: 7, resource: norView },
+        { binding: 8, resource: armView },
+        { binding: 9, resource: this.matSampler },
+      ],
+    });
+  }
+
+  private ensureScreenTargets(width: number, height: number): ScreenTargets {
+    if (this.targets && this.targets.width === width && this.targets.height === height) {
+      return this.targets;
+    }
+    this.destroyScreenTargets();
+
+    const halfW = Math.max(1, Math.ceil(width / 2));
+    const halfH = Math.max(1, Math.ceil(height / 2));
+
+    const prevPow2 = (v: number) => {
+      let p = 1;
+      while ((p << 1) <= v) p <<= 1;
+      return p;
+    };
+    const hizW0 = Math.max(1, prevPow2(Math.max(1, Math.min(width, 1024))));
+    const hizH0 = Math.max(1, prevPow2(Math.max(1, Math.min(height, 1024))));
+    const hizMipCount = Math.floor(Math.log2(Math.max(hizW0, hizH0))) + 1;
+
+    const depthTex = this.device.createTexture({
+      label: 'canyon-depth',
+      size: { width, height },
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const depthView = depthTex.createView();
+
+    const hizTex = this.device.createTexture({
+      label: 'canyon-hiz-pyramid',
+      size: { width: hizW0, height: hizH0 },
+      mipLevelCount: hizMipCount,
+      format: 'r32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    const hizFullView = hizTex.createView({ baseMipLevel: 0, mipLevelCount: hizMipCount });
+    const hizMipViews: GPUTextureView[] = [];
+    const hizMipSizes: Array<{ w: number; h: number }> = [];
+    for (let m = 0; m < hizMipCount; m++) {
+      hizMipViews.push(hizTex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
+      hizMipSizes.push({ w: Math.max(1, hizW0 >>> m), h: Math.max(1, hizH0 >>> m) });
+    }
+    const hizParamBufs: GPUBuffer[] = [];
+    const mkHizP = (sw: number, sh: number, dw: number, dh: number) => {
+      const b = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(b, 0, new Uint32Array([sw, sh, dw, dh]));
+      hizParamBufs.push(b);
+      return b;
+    };
+    const hizMip0BG = this.device.createBindGroup({
+      layout: this.hizMip0BGL,
+      entries: [
+        { binding: 0, resource: { buffer: mkHizP(width, height, hizW0, hizH0) } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: hizMipViews[0] },
+      ],
+    });
+    const hizReduceBGs: GPUBindGroup[] = [];
+    for (let m = 1; m < hizMipCount; m++) {
+      hizReduceBGs.push(
+        this.device.createBindGroup({
+          layout: this.hizReduceBGL,
+          entries: [
+            {
+              binding: 0,
+              resource: {
+                buffer: mkHizP(
+                  hizMipSizes[m - 1].w,
+                  hizMipSizes[m - 1].h,
+                  hizMipSizes[m].w,
+                  hizMipSizes[m].h
+                ),
+              },
+            },
+            { binding: 2, resource: hizMipViews[m] },
+            { binding: 3, resource: hizMipViews[m - 1] },
+          ],
+        })
+      );
+    }
+    const computeHizBG1 = this.device.createBindGroup({
+      label: 'canyon-compute-hiz-bg1',
+      layout: this.computeHizBGL,
+      entries: [{ binding: 0, resource: hizFullView }],
+    });
+    this.prevHizValid = false;
+
+    const mkAo = (label: string) =>
+      this.device.createTexture({
+        label,
+        size: { width: halfW, height: halfH },
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+    const aoTexA = mkAo('canyon-gtao-a');
+    const aoTexB = mkAo('canyon-gtao-b');
+    const aoViewA = aoTexA.createView();
+    const aoViewB = aoTexB.createView();
+
+    const volHalfTex = this.device.createTexture({
+      label: 'canyon-vol-half',
+      size: { width: halfW, height: halfH },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const volHalfView = volHalfTex.createView();
+
+    const gtaoRawBG = this.device.createBindGroup({
+      label: 'canyon-gtao-raw-bg',
+      layout: this.gtaoBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoRawUBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: aoViewA },
+        { binding: 3, resource: this.dummyAoView },
+      ],
+    });
+    const gtaoBlurHBG = this.device.createBindGroup({
+      label: 'canyon-gtao-bh-bg',
+      layout: this.gtaoBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoBlurHUBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: aoViewB },
+        { binding: 3, resource: aoViewA },
+      ],
+    });
+    const gtaoBlurVBG = this.device.createBindGroup({
+      label: 'canyon-gtao-bv-bg',
+      layout: this.gtaoBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoBlurVUBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: aoViewA },
+        { binding: 3, resource: aoViewB },
+      ],
+    });
+
+    const volMarchBG = this.device.createBindGroup({
+      label: 'canyon-vol-march-bg',
+      layout: this.volMarchBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.volParamBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: this.shadowMapView },
+        { binding: 3, resource: this.shadowCmpSampler },
+      ],
+    });
+    const volCompBG = this.device.createBindGroup({
+      label: 'canyon-vol-comp-bg',
+      layout: this.volCompBGL,
+      entries: [
+        { binding: 0, resource: volHalfView },
+        { binding: 1, resource: this.clampSampler },
+        { binding: 2, resource: { buffer: this.volCompParamBuf } },
+      ],
+    });
+
+    const lightBG = this.device.createBindGroup({
+      label: 'canyon-light-bg',
+      layout: this.lightBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.lightUniformBuf } },
+        { binding: 1, resource: this.shadowMapView },
+        { binding: 2, resource: this.shadowCmpSampler },
+        { binding: 3, resource: aoViewA },
+        { binding: 4, resource: this.clampSampler },
+        { binding: 5, resource: this.floorDiffTex.createView() },
+        { binding: 6, resource: this.floorNorTex.createView() },
+        { binding: 7, resource: this.tileSampler },
+      ],
+    });
+
+    this.targets = {
+      width,
+      height,
+      halfW,
+      halfH,
+      hizW0,
+      hizH0,
+      hizMipCount,
+      depthTex,
+      depthView,
+      hizTex,
+      hizFullView,
+      hizParamBufs,
+      hizMip0BG,
+      hizReduceBGs,
+      hizMipSizes,
+      computeHizBG1,
+      aoTexA,
+      aoViewA,
+      aoTexB,
+      aoViewB,
+      volHalfTex,
+      volHalfView,
+      gtaoRawBG,
+      gtaoBlurHBG,
+      gtaoBlurVBG,
+      volMarchBG,
+      volCompBG,
+      lightBG,
+    };
+    return this.targets;
+  }
+
+  private destroyScreenTargets(): void {
+    if (!this.targets) return;
+    this.targets.depthTex.destroy();
+    this.targets.hizTex.destroy();
+    for (const b of this.targets.hizParamBufs) b.destroy();
+    this.targets.aoTexA.destroy();
+    this.targets.aoTexB.destroy();
+    this.targets.volHalfTex.destroy();
+    this.targets = null;
+    this.prevHizValid = false;
+  }
+
+  rebuildPools(totalBudgetMB: number): void {
+    if (!this.loaded || this.groups.length === 0) return;
+    const baseSumMB = this.groups.reduce((acc, g) => acc + g.spec.poolBudgetMB, 0);
+    const scale = Math.max(0.25, totalBudgetMB / Math.max(1, baseSumMB));
+    for (const g of this.groups) {
+      g.streaming.destroy();
+      g.pool.destroy();
+      const budgetBytes = Math.max(2 * 1024 * 1024, Math.round(g.spec.poolBudgetMB * scale * 1024 * 1024));
+      g.pool = new GpuPagePool(this.device, g.meta, budgetBytes);
+      g.streaming = new StreamingManager(g.meta, g.pool);
+      this.bindAssetGroup(g);
+    }
+  }
+
+  resetPoolsToRoot(): void {
+    for (const g of this.groups) {
+      g.streaming.resetCountersAndAbort();
+      g.pool.resetToRootOnly();
+      g.feedback.clearLatest();
+    }
+  }
+
+  notifyCameraChanged(): void {
+    for (const g of this.groups) {
+      g.pool.notifyCameraOrLodChanged();
+    }
+  }
+
+  applyBookmark(bookmarkId: string, camera: OrbitCamera, snap = false): void {
+    const bm =
+      this.scene.bookmarks.find((b) => b.id === bookmarkId) ?? this.scene.bookmarks[0];
+    this.activeBookmarkId = bm.id;
+    this.tourActive = false;
+
+    const dx = bm.eye[0] - bm.target[0];
+    const dy = bm.eye[1] - bm.target[1];
+    const dz = bm.eye[2] - bm.target[2];
+    const dist = Math.max(1.2, Math.hypot(dx, dy, dz));
+    const el = Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist)));
+    const az = Math.atan2(dx, dz);
+    const pose = {
+      distance: dist,
+      azimuth: az,
+      elevation: el,
+      target: [bm.target[0], bm.target[1], bm.target[2]] as Vec3,
+      fovYDeg: bm.fovYDeg,
+    };
+    if (snap) {
+      camera.setPoseImmediate(pose);
+    } else {
+      camera.animateToPose(pose);
+    }
+    this.prevHizValid = false;
+    this.notifyCameraChanged();
+  }
+
+  setDirectCamera(camera: OrbitCamera, eye: Vec3, target: Vec3, fovYDeg = 48): void {
+    this.tourActive = false;
+    const dx = eye[0] - target[0];
+    const dy = eye[1] - target[1];
+    const dz = eye[2] - target[2];
+    const dist = Math.max(0.8, Math.hypot(dx, dy, dz));
+    const el = Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist)));
+    const az = Math.atan2(dx, dz);
+    camera.setPoseImmediate({
+      distance: dist,
+      azimuth: az,
+      elevation: el,
+      target: [target[0], target[1], target[2]],
+      fovYDeg,
+    });
+    this.prevHizValid = false;
+    this.notifyCameraChanged();
+  }
+
+  stepFreeFly(camera: OrbitCamera, dtSec: number, keys: FreeFlyInputs): boolean {
+    const moveFwd = (keys.fwd ? 1 : 0) - (keys.back ? 1 : 0);
+    const moveRight = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    const moveUp = (keys.up ? 1 : 0) - (keys.down ? 1 : 0);
+    if (moveFwd === 0 && moveRight === 0 && moveUp === 0) return false;
+
+    this.tourActive = false;
+    camera.clearDirectLookAt();
+    const speed = (keys.fast ? 44.0 : 16.0) * Math.min(dtSec, 0.05);
+
+    const fx = camera.target[0] - camera.eyePos[0];
+    const fy = camera.target[1] - camera.eyePos[1];
+    const fz = camera.target[2] - camera.eyePos[2];
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    const fwd: Vec3 = [fx / fl, fy / fl, fz / fl];
+    // right = normalize(cross(fwd, up))
+    let rx = -fwd[2];
+    let rz = fwd[0];
+    const rl = Math.hypot(rx, rz) || 1;
+    rx /= rl;
+    rz /= rl;
+
+    const dx = (fwd[0] * moveFwd + rx * moveRight) * speed;
+    const dy = (fwd[1] * moveFwd + moveUp) * speed;
+    const dz = (fwd[2] * moveFwd + rz * moveRight) * speed;
+
+    const pose = camera.getPose();
+    pose.target = [pose.target[0] + dx, pose.target[1] + dy, pose.target[2] + dz];
+    camera.animateToPose(pose);
+    this.notifyCameraChanged();
+    return true;
+  }
+
+  updateFrustumWireframe(viewProj: Mat4): void {
+    mat4Invert(this.invFrozenVP, viewProj);
+    const m = this.invFrozenVP;
+    const corners: Vec3[] = [];
+    for (const [nx, ny, nz] of FRUSTUM_NDC_CORNERS) {
+      const wx = m[0] * nx + m[4] * ny + m[8] * nz + m[12];
+      const wy = m[1] * nx + m[5] * ny + m[9] * nz + m[13];
+      const wz = m[2] * nx + m[6] * ny + m[10] * nz + m[14];
+      const ww = m[3] * nx + m[7] * ny + m[11] * nz + m[15];
+      const invW = Math.abs(ww) > 1e-6 ? 1.0 / ww : 1.0;
+      corners.push([wx * invW, wy * invW, wz * invW]);
+    }
+    const lineData = new Float32Array(FRUSTUM_EDGE_INDICES.length * 3);
+    for (let i = 0; i < FRUSTUM_EDGE_INDICES.length; i++) {
+      const c = corners[FRUSTUM_EDGE_INDICES[i]];
+      lineData[i * 3 + 0] = c[0];
+      lineData[i * 3 + 1] = c[1];
+      lineData[i * 3 + 2] = c[2];
+    }
+    this.device.queue.writeBuffer(this.frustumVertBuf, 0, lineData);
+  }
+
+  captureFrozenSnapshot(camera: OrbitCamera, width: number, height: number): void {
+    camera.update(0, width / height, true);
+    this.frozenFrustumPlanes.set(camera.frustumPlanes);
+    this.frozenCullEye = [camera.eyePos[0], camera.eyePos[1], camera.eyePos[2]];
+    this.frozenProjScale = camera.getProjScale(height);
+    this.preFreezeEye = [camera.eyePos[0], camera.eyePos[1], camera.eyePos[2]];
+    this.preFreezeTarget = [camera.target[0], camera.target[1], camera.target[2]];
+    this.preFreezeFov = camera.fovYDeg;
+    this.updateFrustumWireframe(camera.viewProjMatrix);
+  }
+
+  flyUpForFreezeInspect(camera: OrbitCamera): void {
+    this.tourActive = false;
+    // Pull out diagonally above & behind the frozen camera so the glowing cyan frustum wedge
+    // slicing out ~1% of the 100M+ tri canyon & cavern is dramatically visible!
+    const fx = this.preFreezeTarget[0] - this.preFreezeEye[0];
+    const fy = this.preFreezeTarget[1] - this.preFreezeEye[1];
+    const fz = this.preFreezeTarget[2] - this.preFreezeEye[2];
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    const dirX = fx / fl;
+    const dirZ = fz / fl;
+    const focus: Vec3 = [
+      this.preFreezeEye[0] + dirX * 36.0,
+      this.preFreezeEye[1] + 8.0,
+      this.preFreezeEye[2] + dirZ * 36.0,
+    ];
+    camera.clearDirectLookAt();
+    camera.animateToPose({
+      distance: 108.0,
+      azimuth: Math.atan2(-dirX * 0.68 + -dirZ * 0.72, -dirZ * 0.68 + dirX * 0.72),
+      elevation: 0.66,
+      target: focus,
+      fovYDeg: 52,
+    });
+  }
+
+  restorePreFreezeCamera(camera: OrbitCamera): void {
+    this.setDirectCamera(camera, this.preFreezeEye, this.preFreezeTarget, this.preFreezeFov);
+  }
+
+  private writeInstUniforms(
+    g: CanyonAssetGroup,
+    isShadow: boolean,
+    viewProj: Mat4,
+    frustumPlanes: Float32Array,
+    renderEye: Vec3,
+    cullEye: Vec3,
+    projScale: number,
+    errorThreshPx: number,
+    frameIndex: number,
+    visMode: number,
+    flags: number,
+    nearPlane: number,
+    targets: ScreenTargets,
+    useHiZ: boolean
+  ): void {
+    const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
+    const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
+    const buf = isShadow ? g.shadowUniformBuf : g.mainUniformBuf;
+    const arr = isShadow ? g.shadowUniformArr : g.mainUniformArr;
+
+    f.set(viewProj, 0);
+    f.set(frustumPlanes, 16);
+    f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
+    f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
+
+    f[48] = g.meta.header.aabbMin[0];
+    f[49] = g.meta.header.aabbMin[1];
+    f[50] = g.meta.header.aabbMin[2];
+    u32[51] = g.pool.pageStrideWords;
+
+    f[52] = g.meta.header.aabbExtent[0];
+    f[53] = g.meta.header.aabbExtent[1];
+    f[54] = g.meta.header.aabbExtent[2];
+    u32[55] = g.meta.header.totalClusters;
+
+    u32[56] = frameIndex;
+    u32[57] = visMode;
+    u32[58] = flags;
+    u32[59] = g.maxVisible;
+
+    u32[60] = g.instanceCount;
+    u32[61] = g.pool.groupBitsWordOffset;
+    u32[62] = g.meta.header.totalClusters;
+    u32[63] = (g.spec.hasUvs ? 1 : 0) | ((g.spec.materialClass & 0xff) << 8);
+
+    f[64] = g.spec.albedoTint[0];
+    f[65] = g.spec.albedoTint[1];
+    f[66] = g.spec.albedoTint[2];
+    f[67] = g.spec.triScale;
+
+    f[68] = g.spec.roughnessScale;
+    f[69] = isShadow ? 1.0 : 0.0;
+    f[70] = nearPlane;
+    f[71] = 0.0;
+
+    f.set(this.prevViewMat, 72);
+    f.set(this.prevProjMat, 88);
+    u32[104] = targets.hizW0;
+    u32[105] = targets.hizH0;
+    u32[106] = Math.max(0, targets.hizMipCount - 1);
+    u32[107] = !isShadow && useHiZ ? 1 : 0;
+
+    this.device.queue.writeBuffer(buf, 0, arr);
+  }
+
+  renderFrame(
+    encoder: GPUCommandEncoder,
+    camera: OrbitCamera,
+    width: number,
+    height: number,
+    dtSec: number,
+    snapCamera: boolean,
+    settings: EngineSettings,
+    postProcessor: HdrPostProcessor,
+    canvasView: GPUTextureView,
+    timeSec: number,
+    querySet: GPUQuerySet | null,
+    recordTs: boolean
+  ): {
+    uploadedBytes: number;
+    pendingFeedback: Array<{ g: CanyonAssetGroup; slot: number }>;
+    frameIndex: number;
+  } {
+    if (!this.loaded || this.groups.length === 0) {
+      return { uploadedBytes: 0, pendingFeedback: [], frameIndex: this.frameIndex };
+    }
+
+    if (this.tourActive && !settings.freezeLodCamera && !snapCamera) {
+      this.tourTimeSec += dtSec;
+      const tCam = evaluateCanyonTourCamera(this.tourTimeSec);
+      camera.setDirectLookAt(tCam.eye, tCam.target, [0, 1, 0], tCam.fovYDeg);
+    }
+
+    const moved = camera.update(dtSec, width / height, snapCamera);
+    if (moved) {
+      this.notifyCameraChanged();
+    }
+
+    this.frameIndex++;
+    const targets = this.ensureScreenTargets(width, height);
+    const hdrView = postProcessor.ensureHdrTarget(width, height);
+
+    const sunDir = this.scene.sunDir;
+    const useFrozen = settings.freezeLodCamera;
+    const cullEye = useFrozen ? this.frozenCullEye : camera.eyePos;
+    const cullPlanes = useFrozen ? this.frozenFrustumPlanes : camera.frustumPlanes;
+    const projScale = useFrozen ? this.frozenProjScale : camera.getProjScale(height);
+
+    // Adaptive shadow frustum: razor-sharp 52m half-extent inside the Sunlit Cavern Sanctum
+    // (gives ~5cm shadow texels for crisp Zenobia drapery & skylight beam edges!),
+    // expanding smoothly to 128m when flying out across the vast 220m Sun Canyon Valley!
+    const inValley = Math.max(0, Math.min(1, (-camera.eyePos[2] - 18.0) / 36.0));
+    const shadowHalfExt = 52.0 + inValley * 76.0;
+    const shadowDepthRange = 280.0 + inValley * 180.0;
+    const shadowFocus: Vec3 =
+      inValley < 0.35
+        ? [0.0, 5.5, -8.0]
+        : [
+            camera.target[0] * 0.45 + camera.eyePos[0] * 0.55,
+            8.0,
+            Math.max(-165.0, Math.min(-16.0, camera.target[2] * 0.55 + camera.eyePos[2] * 0.45)),
+          ];
+    const shadowVP = computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, shadowDepthRange);
+    extractFrustumPlanesWebGPU(this.shadowPlanes, shadowVP);
+
+    // Shadow ortho camera eye + equivalent texel-space projScale
+    const shadowEye: Vec3 = [
+      shadowFocus[0] + sunDir[0] * (shadowDepthRange * 0.5),
+      shadowFocus[1] + sunDir[1] * (shadowDepthRange * 0.5),
+      shadowFocus[2] + sunDir[2] * (shadowDepthRange * 0.5),
+    ];
+    const shadowProjScale = (SHADOW_MAP_SIZE / (2.0 * shadowHalfExt)) * (shadowDepthRange * 0.5);
+
+    const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
+    const cullFlags =
+      (settings.enableFrustumCulling ? 1 : 0) |
+      (settings.enableBackfaceCulling ? 2 : 0) |
+      (useHiZ ? 16 : 0);
+
+    // Update shared lighting uniform buffer
+    const lf = this.lightUniformF32;
+    lf.set(camera.viewProjMatrix, 0);
+    lf.set(camera.invViewProjMatrix, 16);
+    lf.set(shadowVP, 32);
+    lf[48] = camera.eyePos[0]; lf[49] = camera.eyePos[1]; lf[50] = camera.eyePos[2]; lf[51] = timeSec;
+    lf[52] = sunDir[0]; lf[53] = sunDir[1]; lf[54] = sunDir[2]; lf[55] = 1.0 / SHADOW_MAP_SIZE;
+    lf[56] = width; lf[57] = height; lf[58] = settings.visMode; lf[59] = 1.0;
+    this.device.queue.writeBuffer(this.lightUniformBuf, 0, lf);
+
+    // Update GTAO uniform buffers (3 separate buffers for raw, blurH, blurV!)
+    mat4Invert(this.invProjMat, camera.projMatrix);
+    const writeGtaoU = (buf: GPUBuffer, dirX: number, dirY: number) => {
+      const gf = this.gtaoParamF32;
+      gf.set(this.invProjMat, 0);
+      gf[16] = width; gf[17] = height; gf[18] = targets.halfW; gf[19] = targets.halfH;
+      gf[20] = 1.85; // 1.85m world-space contact & crevice occlusion radius!
+      gf[21] = 1.38; // Rich cinematic cavern crevice grounding
+      gf[22] = dirX; gf[23] = dirY;
+      this.device.queue.writeBuffer(buf, 0, gf);
+    };
+    writeGtaoU(this.gtaoRawUBuf, 0, 0);
+    writeGtaoU(this.gtaoBlurHUBuf, 1, 0);
+    writeGtaoU(this.gtaoBlurVUBuf, 0, 1);
+
+    // Update Volumetric Sunbeam uniform buffers
+    const vf = this.volParamF32;
+    vf.set(camera.invViewProjMatrix, 0);
+    vf.set(shadowVP, 16);
+    vf[32] = camera.eyePos[0]; vf[33] = camera.eyePos[1]; vf[34] = camera.eyePos[2]; vf[35] = timeSec;
+    vf[36] = sunDir[0]; vf[37] = sunDir[1]; vf[38] = sunDir[2];
+    // Focused volumetric sunbeam intensity inside cavern, clean crisp air in the open canyon valley!
+    vf[39] = 0.015 * (1.0 - inValley * 0.65);
+    vf[40] = width; vf[41] = height; vf[42] = 62.0; vf[43] = settings.visMode;
+    this.device.queue.writeBuffer(this.volParamBuf, 0, vf);
+
+    this.volCompParamF32[0] = 1.0 / targets.halfW;
+    this.volCompParamF32[1] = 1.0 / targets.halfH;
+    this.volCompParamF32[2] = settings.visMode === 0 ? 1.0 : 0.0;
+    this.volCompParamF32[3] = 0.0;
+    this.device.queue.writeBuffer(this.volCompParamBuf, 0, this.volCompParamF32);
+
+    // =========================================================================
+    // PASS 1: GPU COMPUTE MICRO-LOD CULLING (ALL 13 ASSETS — MAIN + SHADOW!)
+    // =========================================================================
+    let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES + VOL_COMP_PARAM_BYTES;
+
+    const cullPass = encoder.beginComputePass({
+      label: 'canyon-cull-all',
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: 0,
+              endOfPassWriteIndex: 1,
+            },
+          }
+        : {}),
+    });
+
+    cullPass.setBindGroup(1, targets.computeHizBG1);
+    for (const g of this.groups) {
+      g.streaming.transportMode = settings.transportMode;
+      g.streaming.netSim = settings.netSim;
+      const up = g.streaming.flushReadyInstalls(this.frameIndex);
+      uploadedBytes += up.bytesUploaded + INST_UNIFORM_BYTES * 2;
+
+      // Main camera cull uniforms + dispatch
+      this.writeInstUniforms(
+        g,
+        false,
+        camera.viewProjMatrix,
+        cullPlanes,
+        camera.eyePos,
+        cullEye,
+        projScale,
+        settings.errorThresholdPx,
+        this.frameIndex,
+        settings.visMode,
+        cullFlags,
+        camera.near,
+        targets,
+        useHiZ
+      );
+      // Shadow camera cull uniforms + dispatch (coarser 4.5px shadow-texel threshold, frustum only!)
+      this.writeInstUniforms(
+        g,
+        true,
+        shadowVP,
+        this.shadowPlanes,
+        shadowEye,
+        shadowEye,
+        shadowProjScale,
+        4.5,
+        this.frameIndex,
+        0,
+        1,
+        camera.near,
+        targets,
+        false
+      );
+
+      const totalWork = g.meta.header.totalClusters * g.instanceCount;
+      const wg = Math.ceil(totalWork / 64);
+
+      cullPass.setBindGroup(0, g.mainComputeBG);
+      cullPass.setPipeline(this.resetPipeline);
+      cullPass.dispatchWorkgroups(1);
+      cullPass.setPipeline(this.cullPipeline);
+      cullPass.dispatchWorkgroups(wg);
+
+      cullPass.setBindGroup(0, g.shadowComputeBG);
+      cullPass.setPipeline(this.resetPipeline);
+      cullPass.dispatchWorkgroups(1);
+      cullPass.setPipeline(this.cullPipeline);
+      cullPass.dispatchWorkgroups(wg);
+    }
+    cullPass.end();
+
+    this.lastCpuToGpuBytes = uploadedBytes;
+    this.steadyStateBytesWindow.push(uploadedBytes);
+    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
+
+    // =========================================================================
+    // PASS 2: 2048x2048 VIRTUALIZED SUN SHADOW MAP PASS
+    // =========================================================================
+    const shadowPass = encoder.beginRenderPass({
+      label: 'canyon-shadow-pass',
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: this.shadowMapView,
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+    });
+    shadowPass.setPipeline(this.shadowDepthPipeline);
+    for (const g of this.groups) {
+      shadowPass.setBindGroup(0, g.shadowRenderBG);
+      shadowPass.drawIndirect(g.shadowCtrlBuf, 0);
+    }
+    shadowPass.end();
+
+    // =========================================================================
+    // PASS 3: FULL-RES PRE-Z DEPTH PASS (ZERO SHADING OVERDRAW + CRISP GTAO!)
+    // =========================================================================
+    const prezPass = encoder.beginRenderPass({
+      label: 'canyon-prez-pass',
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: targets.depthView,
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+    });
+    prezPass.setPipeline(this.prezMeshPipeline);
+    for (const g of this.groups) {
+      prezPass.setBindGroup(0, g.mainRenderBG);
+      prezPass.drawIndirect(g.mainCtrlBuf, 0);
+    }
+    prezPass.setPipeline(this.prezFloorPipeline);
+    prezPass.setBindGroup(0, this.emptyBG);
+    prezPass.setBindGroup(1, targets.lightBG);
+    prezPass.draw(6);
+    prezPass.end();
+
+    // =========================================================================
+    // PASS 4: HALF-RES SCREEN-SPACE GTAO + BILATERAL DEPTH DENOISER
+    // =========================================================================
+    const gtaoPass = encoder.beginComputePass({
+      label: 'canyon-gtao-pass',
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: 4,
+              endOfPassWriteIndex: 5,
+            },
+          }
+        : {}),
+    });
+    const gx = Math.ceil(targets.halfW / 8);
+    const gy = Math.ceil(targets.halfH / 8);
+    gtaoPass.setPipeline(this.gtaoComputePipeline);
+    gtaoPass.setBindGroup(0, targets.gtaoRawBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
+    gtaoPass.setPipeline(this.gtaoBlurPipeline);
+    gtaoPass.setBindGroup(0, targets.gtaoBlurHBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
+    gtaoPass.setBindGroup(0, targets.gtaoBlurVBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
+    // Build full Hi-Z occlusion pyramid right from the fresh Pre-Z depth buffer (paused when frozen so the cut locks!)
+    if (settings.enableOcclusionCulling && !settings.freezeLodCamera) {
+      gtaoPass.setPipeline(this.hizMip0Pipeline);
+      gtaoPass.setBindGroup(0, targets.hizMip0BG);
+      gtaoPass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
+      gtaoPass.setPipeline(this.hizReducePipeline);
+      for (let m = 1; m < targets.hizMipCount; m++) {
+        gtaoPass.setBindGroup(0, targets.hizReduceBGs[m - 1]);
+        gtaoPass.dispatchWorkgroups(
+          Math.ceil(targets.hizMipSizes[m].w / 8),
+          Math.ceil(targets.hizMipSizes[m].h / 8)
+        );
+      }
+      this.prevViewMat.set(camera.viewMatrix);
+      this.prevProjMat.set(camera.projMatrix);
+      this.prevHizValid = true;
+    } else if (!settings.enableOcclusionCulling) {
+      this.prevHizValid = false;
+    }
+    gtaoPass.end();
+
+    // =========================================================================
+    // PASS 5: ZERO-OVERDRAW MAIN HDR 2K UV PBR + MULTI-BOUNCE GI + FLOOR + SKY
+    // =========================================================================
+    const mainPass = encoder.beginRenderPass({
+      label: 'canyon-main-hdr-pass',
+      colorAttachments: [
+        {
+          view: hdrView,
+          clearValue: { r: 0.02, g: 0.02, b: 0.03, a: 1.0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: targets.depthView,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+      },
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: 2,
+              endOfPassWriteIndex: 3,
+            },
+          }
+        : {}),
+    });
+
+    mainPass.setBindGroup(1, targets.lightBG);
+    mainPass.setPipeline(this.mainMeshPipeline);
+    for (const g of this.groups) {
+      mainPass.setBindGroup(0, g.mainRenderBG);
+      mainPass.drawIndirect(g.mainCtrlBuf, 0);
+    }
+
+    mainPass.setPipeline(this.mainFloorPipeline);
+    mainPass.setBindGroup(0, this.emptyBG);
+    mainPass.draw(6);
+
+    mainPass.setPipeline(this.skyPipeline);
+    mainPass.draw(3);
+
+    if (settings.freezeLodCamera) {
+      mainPass.setPipeline(this.frustumPipeline);
+      mainPass.setVertexBuffer(0, this.frustumVertBuf);
+      mainPass.draw(FRUSTUM_EDGE_INDICES.length);
+    }
+    mainPass.end();
+
+    // =========================================================================
+    // PASS 6: SHADOW-MAPPED 3D VOLUMETRIC SUNBEAMS (HALF-RES -> 9-TAP ADDITIVE!)
+    // =========================================================================
+    if (settings.visMode === 0) {
+      const volMarchPass = encoder.beginRenderPass({
+        label: 'canyon-vol-march-pass',
+        colorAttachments: [
+          {
+            view: targets.volHalfView,
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            loadOp: 'clear',
+            storeOp: 'store',
+          },
+        ],
+      });
+      volMarchPass.setPipeline(this.volMarchPipeline);
+      volMarchPass.setBindGroup(0, targets.volMarchBG);
+      volMarchPass.draw(3);
+      volMarchPass.end();
+
+      const volCompPass = encoder.beginRenderPass({
+        label: 'canyon-vol-comp-pass',
+        colorAttachments: [
+          {
+            view: hdrView,
+            loadOp: 'load',
+            storeOp: 'store',
+          },
+        ],
+      });
+      volCompPass.setPipeline(this.volCompPipeline);
+      volCompPass.setBindGroup(0, targets.volCompBG);
+      volCompPass.draw(3);
+      volCompPass.end();
+    }
+
+    // =========================================================================
+    // PASS 7: CINEMATIC HDR BLOOM + FILMIC ACES TONE MAP -> SWAPCHAIN CANVAS
+    // =========================================================================
+    postProcessor.encodePostProcess(
+      encoder,
+      canvasView,
+      settings.visMode,
+      0.94, // Crisp high-contrast cinema exposure (rich shadows + luminous sunlit focal point!)
+      0.16  // Clean subtle golden skylight & portal bloom halo without washing out highlights!
+    );
+
+    // Encode async GPU->CPU residency feedback for all 13 virtualized asset pools
+    const pendingFeedback: Array<{ g: CanyonAssetGroup; slot: number }> = [];
+    for (const g of this.groups) {
+      const fb = g.feedback.getLatest();
+      const active =
+        !g.streaming.isConverged() ||
+        this.frameIndex < 35 ||
+        moved ||
+        (fb !== null && fb.stats.fallbackClusters > 0);
+      const interval = active ? 2 : 18;
+      const slot = g.feedback.encodeIfReady(
+        encoder,
+        g.mainCtrlBuf,
+        16,
+        g.groupReqBuf,
+        g.pageUseBuf,
+        this.frameIndex,
+        interval
+      );
+      if (slot >= 0) pendingFeedback.push({ g, slot });
+    }
+
+    return { uploadedBytes, pendingFeedback, frameIndex: this.frameIndex };
+  }
+
+  beginFeedbackReadbacks(
+    pending: Array<{ g: CanyonAssetGroup; slot: number }>,
+    submittedFrame: number
+  ): void {
+    for (const { g, slot } of pending) {
+      g.feedback.beginAsyncReadback(slot, (snap) => {
+        g.streaming.onGpuFeedback(snap.groupRequests, snap.pageLastUsed, submittedFrame);
+      });
+    }
+  }
+
+  isAllConverged(): boolean {
+    if (!this.loaded || this.groups.length === 0) return false;
+    for (const g of this.groups) {
+      if (!g.streaming.isConverged()) return false;
+      const fb = g.feedback.getLatest();
+      if (!fb) return false;
+      const ps = g.pool.getStats();
+      const atCap = ps.residentPages >= ps.maxSlots - 2;
+      if (!atCap && (fb.stats.fallbackClusters > 0 || fb.stats.requestedPages > 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  getTelemetrySnapshot(
+    fps: number,
+    frameTimeMs: number,
+    cpuEncodeMs: number,
+    gpuTiming: GpuTimingStats,
+    validationErrorCount: number,
+    adapterVendor: string,
+    adapterArch: string
+  ): TelemetrySnapshot {
+    const gpuStats: GpuFrameStats = {
+      visibleClusters: 0,
+      visibleTriangles: 0,
+      frustumCulled: 0,
+      backfaceCulled: 0,
+      fallbackClusters: 0,
+      requestedPages: 0,
+      occludedCulled: 0,
+    };
+
+    let residentPages = 0;
+    let maxSlots = 0;
+    let residentGeometryBytes = 0;
+    let poolAllocatedBytes = 0;
+    let totalEvictions = 0;
+    let totalInstalls = 0;
+
+    let totalNetworkBytes = 0;
+    let totalWireBytes = 0;
+    let pagesStreamed = 0;
+    let batchesCompleted = 0;
+    let batchesAborted = 0;
+    let inFlightPages = 0;
+    let queuedPages = 0;
+    let pendingInstallPages = 0;
+    let allConverged = this.groups.length > 0;
+
+    for (const g of this.groups) {
+      const fb = g.feedback.getLatest();
+      if (fb) {
+        gpuStats.visibleClusters += fb.stats.visibleClusters;
+        gpuStats.visibleTriangles += fb.stats.visibleTriangles;
+        gpuStats.frustumCulled += fb.stats.frustumCulled;
+        gpuStats.backfaceCulled += fb.stats.backfaceCulled;
+        gpuStats.fallbackClusters += fb.stats.fallbackClusters;
+        gpuStats.requestedPages += fb.stats.requestedPages;
+        gpuStats.occludedCulled += fb.stats.occludedCulled;
+      }
+      const ps = g.pool.getStats();
+      residentPages += ps.residentPages;
+      maxSlots += ps.maxSlots;
+      residentGeometryBytes += ps.residentGeometryBytes;
+      poolAllocatedBytes += ps.poolAllocatedBytes;
+      totalEvictions += ps.totalEvictions;
+      totalInstalls += ps.totalInstalls;
+
+      const ss = g.streaming.getStats();
+      totalNetworkBytes += ss.totalNetworkBytes;
+      totalWireBytes += ss.totalWireBytes;
+      pagesStreamed += ss.pagesStreamed;
+      batchesCompleted += ss.batchesCompleted;
+      batchesAborted += ss.batchesAborted;
+      inFlightPages += ss.inFlightPages;
+      queuedPages += ss.queuedPages;
+      pendingInstallPages += ss.pendingInstallPages;
+      if (!ss.isConverged) allConverged = false;
+    }
+
+    const avgBytes =
+      this.steadyStateBytesWindow.length > 0
+        ? this.steadyStateBytesWindow.reduce((a, b) => a + b, 0) /
+          this.steadyStateBytesWindow.length
+        : this.lastCpuToGpuBytes;
+
+    return {
+      assetId: 'sanctum_canyon',
+      sourceTriangles: this.totalEffectiveSourceTris,
+      totalDagClusters: this.totalDagClusters,
+      totalPages: this.totalPages,
+      maxLodLevel: this.maxLodLevel,
+      frameIndex: this.frameIndex,
+      fps,
+      frameTimeMs,
+      cpuEncodeMs,
+      cpuToGpuBytesThisFrame: this.lastCpuToGpuBytes,
+      steadyStateBytesPerFrame: avgBytes,
+      drawCalls: this.groups.length * 3 + 4,
+      computeDispatches: this.groups.length * 4 + 3,
+      gpuStats,
+      gpuTiming: { ...gpuTiming },
+      pool: {
+        residentPages,
+        totalPages: this.totalPages,
+        maxSlots,
+        residentGeometryBytes,
+        poolAllocatedBytes,
+        totalEvictions,
+        totalInstalls,
+      },
+      streaming: {
+        totalNetworkBytes,
+        totalWireBytes,
+        pagesStreamed,
+        batchesCompleted,
+        batchesAborted,
+        inFlightPages,
+        queuedPages,
+        pendingInstallPages,
+        isConverged: allConverged,
+        lastUploadStats: { bytesUploaded: this.lastCpuToGpuBytes, pagesInstalled: 0, pagesEvicted: 0 },
+      },
+      validationErrorCount,
+      adapterVendor,
+      adapterArch,
+    };
+  }
+
+  getTotalAssetFileBytes(): number {
+    // Approximate combined size of all 13 unique .vgm files (~155 MB)
+    return 155 * 1024 * 1024;
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.destroyScreenTargets();
+    for (const g of this.groups) {
+      g.streaming.destroy();
+      g.pool.destroy();
+      g.feedback.destroy();
+      g.clusterMetaBuf.destroy();
+      g.instancesBuf.destroy();
+      g.mainUniformBuf.destroy();
+      g.shadowUniformBuf.destroy();
+      g.mainVisibleBuf.destroy();
+      g.shadowVisibleBuf.destroy();
+      g.mainCtrlBuf.destroy();
+      g.shadowCtrlBuf.destroy();
+      g.groupReqBuf.destroy();
+      g.pageUseBuf.destroy();
+    }
+    this.groups = [];
+    for (const tex of this.texCache.values()) {
+      tex.destroy();
+    }
+    this.texCache.clear();
+    this.shadowMapTex.destroy();
+    this.dummyAoTex.destroy();
+    this.lightUniformBuf.destroy();
+    this.gtaoRawUBuf.destroy();
+    this.gtaoBlurHUBuf.destroy();
+    this.gtaoBlurVUBuf.destroy();
+    this.volParamBuf.destroy();
+    this.volCompParamBuf.destroy();
+    this.frustumVertBuf.destroy();
+    this.loaded = false;
+  }
+}

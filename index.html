@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>webgpu-virtual-mesh — Open-World Virtualized Geometry on WebGPU</title>
+    <title>webgpu-virtual-mesh — Virtualized Geometry for WebGPU</title>
     <link rel="stylesheet" href="/src/demo/styles.css" />
   </head>
   <body>
@@ -26,10 +26,10 @@
       <!-- Top-Center Explainer Banner (visible during "Freeze & Fly Up" X-Ray inspection!) -->
       <div id="freeze-banner" class="hidden">
         <div class="freeze-dot"></div>
-        <div class="freeze-copy">
-          <strong>FROZEN WINDSHIELD VIEW</strong> — Everything outside the cyan cone or hidden behind coastal cliffs was <b>culled live on the GPU</b>. Drag to orbit!
+        <div class="freeze-copy" id="freeze-copy">
+          <strong>FROZEN CAMERA CUT</strong> — Everything outside the cyan cone was <b>culled live on the GPU</b>. Drag to orbit!
         </div>
-        <button id="btn-resume-drive" class="btn-cyan-sm">Resume Driving (F)</button>
+        <button id="btn-resume-drive" class="btn-cyan-sm">Resume View (F)</button>
       </div>
 
       <!-- Top-Left Brand & Plain-English Live Telemetry HUD -->
@@ -91,6 +91,23 @@
         <div class="hint-line" id="hint-line">
           <code>W A S D</code> / Arrows: Drive · <code>Shift</code> Nitro · <code>Space</code> Drift · <code>F</code> Freeze &amp; Fly Up · <code>1–6</code> X-Ray Lenses
         </div>
+      </div>
+
+      <!-- Bottom-Right Canyon Sanctum Cinema Bar -->
+      <div id="canyon-hud" class="hidden">
+        <div class="canyon-hud-header">
+          <span class="canyon-badge">SANCTUM OF THE SUN CANYON</span>
+          <button id="btn-canyon-tour" class="btn-tour-pill">▶ Guided Tour</button>
+        </div>
+        <div class="canyon-bm-grid" id="canyon-bookmarks">
+          <button data-bm="sanctum" class="active">1 · Sunlit Sanctum</button>
+          <button data-bm="statue_closeup">2 · Statue Macro</button>
+          <button data-bm="canyon_gate">3 · Canyon Gate</button>
+          <button data-bm="valley_aerial">4 · Sun Valley</button>
+        </div>
+        <button id="btn-canyon-freeze" class="btn-hero-xray">
+          ⚡ Freeze Camera &amp; Inspect Cut (F)
+        </button>
       </div>
 
       <!-- Bottom-Right Open-World Racing Cockpit & "See What's Loaded" Hero CTA -->
@@ -155,7 +172,7 @@
               GPU Resident Pool Budget
               <span class="val-readout" id="val-budget">32 MB</span>
             </label>
-            <input type="range" id="rng-budget" min="4" max="64" step="2" value="32" />
+            <input type="range" id="rng-budget" min="4" max="96" step="2" value="56" />
           </section>
 
           <section class="ctrl-section">

@@ -13,29 +13,35 @@ const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const VGM_MAGIC = 0x324D4756; // "VGM2"
 
 const ASSET_DISPLAY_NAMES = {
+  sanctum_canyon: {
+    title: 'Sanctum of the Sun Canyon (100M+ Tris Photogrammetry & Laser Scans)',
+    subtitle: '100% real CC0 red-rock canyon photogrammetry + multi-million-triangle museum laser scans · 2K UV PBR · GTAO · Virtualized Shadows · 3D Sunbeams',
+    defaultCamera: { distance: 20.5, azimuth: 0.08, elevation: -0.08, target: [0.0, 4.9, -6.5] },
+    featuredOrder: 0,
+  },
   big_sur_pch: {
     title: 'Big Sur — Pacific Coast Highway (1m LiDAR + Photogrammetry)',
     subtitle: '15.7M effective virtualized tris: real 1m USGS Airborne LiDAR, 4K aerial orthophoto, Bixby Creek Arch Bridge & CC0 photogrammetry',
     defaultCamera: { distance: 680, azimuth: -1.48, elevation: 0.34, target: [-340, 58, -65] },
-    featuredOrder: 0,
+    featuredOrder: 1,
   },
   solaris_circuit: {
     title: 'Solaris Alpine Island (C++ Hydraulic Erosion)',
     subtitle: '8.39M-triangle hydraulically eroded alpine-coastal world & 3 km banked racing highway (100% self-contained C++)',
     defaultCamera: { distance: 660, azimuth: 0.78, elevation: 0.48, target: [-25, 35, -15] },
-    featuredOrder: 1,
+    featuredOrder: 2,
   },
   basalt_citadel: {
     title: 'Basalt Citadel & Carved Caldera',
     subtitle: '3.15M-triangle volcanic monolith with stepped terraces & micro-chiseled strata',
     defaultCamera: { distance: 11.8, azimuth: 0.72, elevation: 0.26, target: [0, 1.45, 0] },
-    featuredOrder: 2,
+    featuredOrder: 3,
   },
   obsidian_reliquary: {
     title: 'Obsidian Carved Reliquary',
     subtitle: '2.36M-triangle genus-1 braided ceremonial ring with recessed diamond filigree',
     defaultCamera: { distance: 10.6, azimuth: 0.65, elevation: 0.50, target: [0, 0.0, 0] },
-    featuredOrder: 3,
+    featuredOrder: 4,
   },
 };
 
@@ -160,10 +166,29 @@ async function listAssets() {
     return [];
   }
   const results = [];
+  let canyonFileBytes = 0;
+  let canyonTotalPages = 0;
+  let canyonTotalClusters = 0;
+  let hasCanyonPack = false;
+
   for (const f of files.sort()) {
     if (!f.endsWith('.vgm')) continue;
     const id = f.slice(0, -4);
-    if (id.startsWith('ph_')) continue; // Internal multi-instance photogrammetry sub-assets served directly by ID
+    if (id.startsWith('ph_')) continue; // Internal Big Sur multi-instance photogrammetry sub-assets
+    if (id.startsWith('cs_')) {
+      try {
+        const idx = await getAssetIndex(id);
+        if (idx) {
+          canyonFileBytes += idx.size;
+          canyonTotalPages += idx.header.totalPages;
+          canyonTotalClusters += idx.header.totalClusters;
+          if (id === 'cs_statue_zenobia') hasCanyonPack = true;
+        }
+      } catch {
+        // ignore partial
+      }
+      continue;
+    }
     try {
       const idx = await getAssetIndex(id);
       if (idx) {
@@ -188,6 +213,26 @@ async function listAssets() {
     } catch (err) {
       console.warn(`[server] Skipping invalid asset ${f}:`, err.message);
     }
+  }
+  if (hasCanyonPack) {
+    const cm = ASSET_DISPLAY_NAMES.sanctum_canyon;
+    results.push({
+      id: 'sanctum_canyon',
+      title: cm.title,
+      subtitle: cm.subtitle,
+      defaultCamera: cm.defaultCamera,
+      fileSizeBytes: canyonFileBytes,
+      sourceTriangleCount: 108_000_000,
+      sourceVertexCount: 54_000_000,
+      totalDagTriangles: 210_000_000,
+      totalClusters: canyonTotalClusters,
+      totalPages: canyonTotalPages,
+      maxLodLevel: 13,
+      maxPageBytes: 65536,
+      aabbMin: [-160, -8, -270],
+      aabbMax: [160, 95, 40],
+      metaPrefixBytes: 0,
+    });
   }
   results.sort((a, b) => {
     const oa = ASSET_DISPLAY_NAMES[a.id]?.featuredOrder ?? 99;

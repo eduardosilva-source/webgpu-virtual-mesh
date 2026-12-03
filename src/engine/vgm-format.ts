@@ -4,6 +4,7 @@ export const VGM_MAGIC = 0x324d4756; // "VGM2"
 export const VGM_FLAG_SOLARIS_WORLD = 1;
 export const VGM_FLAG_BIG_SUR_WORLD = 2;
 export const VGM_FLAG_PHOTOGRAMMETRY = 3;
+export const VGM_FLAG_HAS_UVS = 8;
 export const INVALID_PAGE = 0xffff;
 export const INVALID_GROUP = 0xffffffff;
 export const PAGE_NOT_RESIDENT = 0xffffffff;

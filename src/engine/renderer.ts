@@ -18,6 +18,7 @@ import {
   type VgmMetadata,
 } from './vgm-format.ts';
 import { VirtualizedPropLayer } from './instanced-vgm.ts';
+import { CanyonSanctumRenderer, type FreeFlyInputs } from './canyon-renderer.ts';
 import { HdrPostProcessor } from './postprocess.ts';
 import {
   BIG_SUR_SUN_DIR,
@@ -221,8 +222,19 @@ export class VirtualMeshRenderer {
   // Open-World resources (Big Sur 1m LiDAR + 4K ortho + CC0 Photogrammetry OR Solaris Hydraulic Erosion)
   isOpenWorld = false;
   isBigSur = false;
+  isCanyonSanctum = false;
+  canyon: CanyonSanctumRenderer | null = null;
   worldCameraMode: WorldCameraMode = 'chase';
   car: HypercarController | null = null;
+  private freeFlyInputs: FreeFlyInputs = {
+    fwd: false,
+    back: false,
+    left: false,
+    right: false,
+    up: false,
+    down: false,
+    fast: false,
+  };
   private activeTrack: SolarisTrack | null = null;
   private activeTrackKind: 'none' | 'solaris' | 'bigsur' = 'none';
   private worldCompanions: WorldCompanionsRenderer | null = null;
@@ -813,6 +825,10 @@ export class VirtualMeshRenderer {
     Object.assign(this.driveInputs, inputs);
   }
 
+  setFreeFlyInputs(inputs: Partial<FreeFlyInputs>): void {
+    Object.assign(this.freeFlyInputs, inputs);
+  }
+
   setWorldCameraMode(mode: WorldCameraMode): void {
     this.worldCameraMode = mode;
     if (mode === 'orbit') {
@@ -822,11 +838,21 @@ export class VirtualMeshRenderer {
 
   /**
    * Signature layperson "AHA!" action:
-   * Freezes GPU LOD selection & culling from the car's exact live windshield view, renders the glowing
-   * electric-cyan 3D camera frustum pyramid, and smoothly lifts the camera into an aerial Helicopter orbit
-   * so visitors literally SEE that 95% of the 8.39M-triangle world is culled outside the car's windshield!
+   * Freezes GPU LOD selection & culling from the current camera view, renders the glowing
+   * electric-cyan 3D camera frustum pyramid, and smoothly pulls back into an overview
+   * so visitors literally SEE that ~98-99% of the world was culled live on the GPU!
    */
   triggerFreezeAndFlyUp(enable: boolean): void {
+    if (this.isCanyonSanctum && this.canyon) {
+      if (enable) {
+        this.setFreezeLodCamera(true);
+        this.canyon.flyUpForFreezeInspect(this.camera);
+      } else {
+        this.setFreezeLodCamera(false);
+        this.canyon.restorePreFreezeCamera(this.camera);
+      }
+      return;
+    }
     if (!this.isOpenWorld || !this.car) {
       this.setFreezeLodCamera(enable);
       return;
@@ -859,8 +885,30 @@ export class VirtualMeshRenderer {
     }
   }
 
-  async loadAsset(assetId: string, initialCamera?: CameraPose): Promise<VgmMetadata> {
+  async loadAsset(assetId: string, initialCamera?: CameraPose): Promise<VgmMetadata | null> {
     this.unloadAsset();
+
+    if (assetId === 'sanctum_canyon') {
+      this.isCanyonSanctum = true;
+      this.isOpenWorld = false;
+      this.isBigSur = false;
+      this.canyon = new CanyonSanctumRenderer(this.device);
+      await this.canyon.load(this.settings.memoryBudgetMB);
+      this.camera.near = 0.25;
+      this.camera.far = 950.0;
+      this.camera.minDistance = 0.85;
+      this.camera.maxDistance = 380.0;
+      this.camera.fovYDeg = 46.0;
+      this.camera.clearDirectLookAt();
+      if (initialCamera) {
+        this.camera.setPoseImmediate(initialCamera);
+      } else {
+        this.canyon.applyBookmark('sanctum', this.camera, true);
+      }
+      this.settings.freezeLodCamera = false;
+      this.frameIndex = 0;
+      return null;
+    }
 
     const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta`);
     if (!resp.ok) {
@@ -949,6 +997,10 @@ export class VirtualMeshRenderer {
 
   rebuildPool(memoryBudgetMB: number): void {
     this.settings.memoryBudgetMB = memoryBudgetMB;
+    if (this.isCanyonSanctum && this.canyon) {
+      this.canyon.rebuildPools(memoryBudgetMB);
+      return;
+    }
     if (!this.meta) return;
 
     this.streaming?.destroy();
@@ -1025,6 +1077,15 @@ export class VirtualMeshRenderer {
   }
 
   setFreezeLodCamera(freeze: boolean): void {
+    if (this.isCanyonSanctum && this.canyon) {
+      if (freeze && !this.settings.freezeLodCamera) {
+        const w = Math.max(1, this.canvas.width);
+        const h = Math.max(1, this.canvas.height);
+        this.canyon.captureFrozenSnapshot(this.camera, w, h);
+      }
+      this.settings.freezeLodCamera = freeze;
+      return;
+    }
     if (freeze && !this.settings.freezeLodCamera) {
       const w = Math.max(1, this.canvas.width);
       const h = Math.max(1, this.canvas.height);
@@ -1133,6 +1194,68 @@ export class VirtualMeshRenderer {
   }
 
   renderFrame(snapCamera = false): void {
+    if (this.isCanyonSanctum && this.canyon) {
+      const now = performance.now();
+      const dtSec = Math.max(0.0001, (now - this.lastFrameTimestamp) * 0.001);
+      this.lastFrameTimestamp = now;
+      const cpuStart = performance.now();
+
+      const width = Math.max(1, this.canvas.width);
+      const height = Math.max(1, this.canvas.height);
+      if (!snapCamera && !this.settings.freezeLodCamera) {
+        this.canyon.stepFreeFly(this.camera, dtSec, this.freeFlyInputs);
+      }
+
+      const canvasView = this.context.getCurrentTexture().createView();
+      const timeSec = performance.now() * 0.001 - this.startTimeSec;
+      const useTimestamps = this.hasTimestampQuery && this.querySet !== null;
+      const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
+      const recordTs = querySlotIdx >= 0;
+
+      const encoder = this.device.createCommandEncoder({ label: 'canyon-frame' });
+      const res = this.canyon.renderFrame(
+        encoder,
+        this.camera,
+        width,
+        height,
+        dtSec,
+        snapCamera,
+        this.settings,
+        this.postProcessor,
+        canvasView,
+        timeSec,
+        this.querySet,
+        recordTs
+      );
+
+      if (recordTs) {
+        encoder.resolveQuerySet(this.querySet!, 0, 6, this.queryResolveBuf!, 0);
+        encoder.copyBufferToBuffer(
+          this.queryResolveBuf!,
+          0,
+          this.queryReadSlots[querySlotIdx].buf,
+          0,
+          6 * 8
+        );
+      }
+
+      this.device.queue.submit([encoder.finish()]);
+      this.frameIndex = res.frameIndex;
+
+      if (res.pendingFeedback.length > 0) {
+        this.canyon.beginFeedbackReadbacks(res.pendingFeedback, res.frameIndex);
+      }
+      if (recordTs) {
+        this.readTimestampSlotAsync(querySlotIdx, false, true);
+      }
+
+      const cpuMs = performance.now() - cpuStart;
+      this.smoothCpuMs = this.smoothCpuMs * 0.9 + cpuMs * 0.1;
+      this.smoothFrameMs = this.smoothFrameMs * 0.9 + dtSec * 1000 * 0.1;
+      this.smoothFps = 1000 / Math.max(this.smoothFrameMs, 0.01);
+      return;
+    }
+
     if (!this.meta || !this.pool || !this.streaming || !this.feedback) return;
     if (!this.computeBG0 || !this.renderBG) return;
 
@@ -1513,7 +1636,7 @@ export class VirtualMeshRenderer {
     return -1;
   }
 
-  private readTimestampSlotAsync(slotIdx: number, twoPhase: boolean): void {
+  private readTimestampSlotAsync(slotIdx: number, twoPhase: boolean, hasGtaoSlot = false): void {
     const slot = this.queryReadSlots[slotIdx];
     slot.busy = true;
     slot.buf
@@ -1522,7 +1645,7 @@ export class VirtualMeshRenderer {
         const ts = new BigUint64Array(slot.buf.getMappedRange());
         const cullMs = ts[1] > ts[0] ? Number(ts[1] - ts[0]) * 1e-6 : 0;
         const p1RenderMs = ts[3] > ts[2] ? Number(ts[3] - ts[2]) * 1e-6 : 0;
-        const hizMs = twoPhase && ts[5] > ts[4] ? Number(ts[5] - ts[4]) * 1e-6 : 0;
+        const hizMs = (twoPhase || hasGtaoSlot) && ts[5] > ts[4] ? Number(ts[5] - ts[4]) * 1e-6 : 0;
         const p2RenderMs = twoPhase && ts[7] > ts[6] ? Number(ts[7] - ts[6]) * 1e-6 : 0;
         slot.buf.unmap();
         slot.busy = false;
@@ -1888,6 +2011,17 @@ export class VirtualMeshRenderer {
   }
 
   getTelemetry(): TelemetrySnapshot | null {
+    if (this.isCanyonSanctum && this.canyon) {
+      return this.canyon.getTelemetrySnapshot(
+        this.smoothFps,
+        this.smoothFrameMs,
+        this.smoothCpuMs,
+        this.gpuTiming,
+        this.validationErrors.length,
+        this.adapterVendor,
+        this.adapterArch
+      );
+    }
     if (!this.meta || !this.pool || !this.streaming) return null;
     const latestFb = this.feedback?.getLatest();
     const avgBytes =
@@ -1949,6 +2083,9 @@ export class VirtualMeshRenderer {
   }
 
   private unloadAsset(): void {
+    this.canyon?.destroy();
+    this.canyon = null;
+    this.isCanyonSanctum = false;
     this.releaseGroundTruthReference();
     this.streaming?.destroy();
     this.pool?.destroy();

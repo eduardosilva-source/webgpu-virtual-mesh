@@ -24,6 +24,7 @@ int main(int argc, char** argv) {
     std::string preset = "citadel";
     std::string inputPath;
     std::string vmeshPath;
+    std::string vmesh2Path;
     std::string outPath = "assets/basalt_citadel.vgm";
     uint32_t resOverride = 0;
     uint32_t pageBytes = vgm::DEFAULT_MAX_PAGE_BYTES;
@@ -33,6 +34,9 @@ int main(int argc, char** argv) {
             preset = argv[++i];
         } else if (std::strcmp(argv[i], "--vmesh") == 0 && i + 1 < argc) {
             vmeshPath = argv[++i];
+            preset.clear();
+        } else if (std::strcmp(argv[i], "--vmesh2") == 0 && i + 1 < argc) {
+            vmesh2Path = argv[++i];
             preset.clear();
         } else if (std::strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
             inputPath = argv[++i];
@@ -54,7 +58,11 @@ int main(int argc, char** argv) {
     uint32_t headerFlags = 0u;
 
     try {
-        if (!vmeshPath.empty()) {
+        if (!vmesh2Path.empty()) {
+            std::cout << "[vgm-builder] Loading UV/Laser Photogrammetry .vmesh2: " << vmesh2Path << "...\n";
+            mesh = vgm::loadVmesh2(vmesh2Path);
+            headerFlags = vgm::VGM_FLAG_PHOTOGRAMMETRY | (mesh.hasUvs ? vgm::VGM_FLAG_HAS_UVS : 0u);
+        } else if (!vmeshPath.empty()) {
             std::cout << "[vgm-builder] Loading CC0 Photogrammetry .vmesh: " << vmeshPath << "...\n";
             mesh = vgm::loadVmesh(vmeshPath);
             headerFlags = vgm::VGM_FLAG_PHOTOGRAMMETRY;
