@@ -10,7 +10,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const ASSETS_DIR = path.join(ROOT_DIR, 'assets');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
-const VGM_MAGIC = 0x314D4756; // "VGM1"
+const VGM_MAGIC = 0x324D4756; // "VGM2"
 
 const ASSET_DISPLAY_NAMES = {
   basalt_citadel: {
@@ -58,13 +58,16 @@ function parseHeader(buf) {
     sourceVertexCount: dv.getUint32(32, true),
     totalDagTriangles: dv.getUint32(36, true),
     maxPageBytes: dv.getUint32(40, true),
-    totalPageDeps: dv.getUint32(44, true),
+    totalGroups: dv.getUint32(44, true),
     aabbMin: [dv.getFloat32(48, true), dv.getFloat32(52, true), dv.getFloat32(56, true)],
     aabbMax: [dv.getFloat32(64, true), dv.getFloat32(68, true), dv.getFloat32(72, true)],
     clusterMetaOffset: Number(dv.getBigUint64(80, true)),
     pageTableOffset: Number(dv.getBigUint64(88, true)),
-    pageDepsOffset: Number(dv.getBigUint64(96, true)),
-    pageDataOffset: Number(dv.getBigUint64(104, true)),
+    groupDirOffset: Number(dv.getBigUint64(96, true)),
+    groupDepsOffset: Number(dv.getBigUint64(104, true)),
+    pageDataOffset: Number(dv.getBigUint64(112, true)),
+    totalGroupDeps: dv.getUint32(120, true),
+    rootGroupId: dv.getUint32(124, true),
   };
 }
 

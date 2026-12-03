@@ -478,6 +478,7 @@ async function bootstrap() {
     },
     setCamera(pose: CameraPose) {
       renderer.camera.setPoseImmediate(pose);
+      renderer.invalidateHiZ();
     },
     setSettings(partial: Partial<typeof renderer.settings>) {
       if (partial.memoryBudgetMB !== undefined && partial.memoryBudgetMB !== renderer.settings.memoryBudgetMB) {
@@ -505,14 +506,20 @@ async function bootstrap() {
         await new Promise((r) => setTimeout(r, 8));
         const fb = renderer.feedback?.getLatest();
         const t = renderer.getTelemetry();
-        if (
+        const idealConverged =
           fb &&
-          fb.frameIndex > startFrameIdx + 1 &&
+          fb.frameIndex > startFrameIdx + 2 &&
           t &&
           t.streaming.isConverged &&
           fb.stats.fallbackClusters === 0 &&
-          fb.stats.requestedPages === 0
-        ) {
+          fb.stats.requestedPages === 0;
+        const budgetConverged =
+          fb &&
+          fb.frameIndex > startFrameIdx + 6 &&
+          t &&
+          t.streaming.isConverged &&
+          t.pool.residentPages >= t.pool.maxSlots - 2;
+        if (idealConverged || budgetConverged) {
           steadyZeroReqStreak++;
           if (steadyZeroReqStreak >= 4) break;
         } else {

@@ -7,12 +7,13 @@
 
 namespace vgm {
 
-constexpr uint32_t VGM_MAGIC = 0x314D4756u; // "VGM1" little-endian
-constexpr uint32_t VGM_VERSION = 1u;
-constexpr uint32_t INVALID_PAGE = 0xFFFFFFFFu;
+constexpr uint32_t VGM_MAGIC = 0x324D4756u; // "VGM2" little-endian
+constexpr uint32_t VGM_VERSION = 2u;
+constexpr uint32_t INVALID_PAGE = 0xFFFFu;
+constexpr uint32_t INVALID_GROUP = 0xFFFFFFFFu;
 constexpr uint32_t MAX_CLUSTER_TRIS = 128u;
 constexpr uint32_t MAX_CLUSTER_VERTS = 256u;
-constexpr uint32_t DEFAULT_MAX_PAGE_BYTES = 32768u; // 32 KB fixed GPU pool slot stride
+constexpr uint32_t DEFAULT_MAX_PAGE_BYTES = 32768u; // 32 KB GPU pool slot stride
 
 struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;
@@ -69,33 +70,35 @@ struct FileHeader {
     uint32_t sourceVertexCount = 0;
     uint32_t totalDagTriangles = 0;
     uint32_t maxPageBytes = DEFAULT_MAX_PAGE_BYTES;
-    uint32_t totalPageDeps = 0;
+    uint32_t totalGroups = 0;
 
     float aabbMin[4] = {0, 0, 0, 0};
     float aabbMax[4] = {0, 0, 0, 0};
 
     uint64_t clusterMetaOffset = 0;
     uint64_t pageTableOffset = 0;
-    uint64_t pageDepsOffset = 0;
-    uint64_t pageDataOffset = 0;
+    uint64_t groupDirOffset = 0;
+    uint64_t groupDepsOffset = 0;
 
-    uint32_t reserved[4] = {0, 0, 0, 0};
+    uint64_t pageDataOffset = 0;
+    uint32_t totalGroupDeps = 0;
+    uint32_t rootGroupId = 0;
 };
 static_assert(sizeof(FileHeader) == 128, "FileHeader must be 128 bytes");
 
 // 80 bytes per cluster (5 x vec4 alignment in WGSL)
 struct ClusterMeta {
-    float cullSphere[4];       // xyz center, w radius
-    float ownSphere[4];        // xyz center, w radius (monotonic own error sphere)
-    float parentSphere[4];     // xyz center, w radius (monotonic parent error sphere)
-    float ownError;            // -1.0 for leaf LOD 0
-    float parentError;         // +1e30 for root clusters
-    uint32_t normalConePacked; // snorm8 x,y,z + snorm8 cutoff (byte 3)
-    uint32_t pageId;           // page owning this cluster
-    uint32_t childPageId;      // page owning child group clusters (INVALID_PAGE for leaves)
-    uint32_t clusterDataOff;   // u32 word offset inside owning page payload
-    uint32_t vertCountTriCnt;  // low 16: vertCount (<=256), high 16: triCount (<=128)
-    uint32_t lodAndGroup;      // low 8: lodLevel, high 24: groupId
+    float cullSphere[4];        // xyz center, w radius
+    float ownSphere[4];         // xyz center, w radius (monotonic own error sphere)
+    float parentSphere[4];      // xyz center, w radius (monotonic parent error sphere)
+    float ownError;             // -1.0 for leaf LOD 0
+    float parentError;          // +1e30 for root clusters
+    uint32_t normalConePacked;  // snorm8 x,y,z + snorm8 cutoff (byte 3)
+    uint32_t pageAndChildPage;  // low 16: pageId, high 16: childPageId (0xFFFF = invalid)
+    uint32_t childGroupId;      // group that generated this cluster (INVALID_GROUP for LOD 0)
+    uint32_t clusterDataOff;    // u32 word offset inside owning page payload
+    uint32_t vertCountTriCnt;   // low 16: vertCount (<=256), high 16: triCount (<=128)
+    uint32_t lodAndGroup;       // low 8: lodLevel, high 24: owning groupId
 };
 static_assert(sizeof(ClusterMeta) == 80, "ClusterMeta must be 80 bytes");
 
@@ -105,16 +108,29 @@ struct PageDirEntry {
     uint32_t byteSize;
     uint32_t clusterStart;
     uint32_t clusterCount;
-    uint32_t depOffset;
-    uint32_t depCount;
+    uint32_t groupStart;
+    uint32_t groupCount;
     uint32_t lodLevel;
 };
 static_assert(sizeof(PageDirEntry) == 32, "PageDirEntry must be 32 bytes");
 
+// 16 bytes per cluster group (per-group watertight parent DAG!)
+struct GroupDirEntry {
+    uint32_t pageId;            // streaming page containing this group's child clusters
+    uint32_t parentGroupOffset; // offset in GroupParentGroups[]
+    uint32_t parentGroupCount;  // typically 1-2 parent groups (0 for root group)
+    uint32_t lodLevel;          // LOD level of clusters in this group
+};
+static_assert(sizeof(GroupDirEntry) == 16, "GroupDirEntry must be 16 bytes");
+
 #pragma pack(pop)
 
-// Global 21-bit fixed-point quantization helpers (guaranteed bit-exact across LOD boundaries)
-constexpr uint32_t POS_QUANT_MAX = (1u << 21) - 1u; // 2,097,151
+// Global 18-bit fixed-point quantization lattice (262,143 steps across AABB -> ~0.03mm on 8m mesh,
+// guaranteed bit-exact across ALL LOD boundaries for both compact 8B/vert and wide 12B/vert clusters!)
+constexpr uint32_t POS_QUANT_BITS = 18u;
+constexpr uint32_t POS_QUANT_MAX = (1u << POS_QUANT_BITS) - 1u; // 262,143
+constexpr uint32_t LOCAL_DELTA_MAX = (1u << 12) - 1u;           // 4,095 (fits 12+12+12 = 36 bits)
+constexpr uint32_t CLUSTER_FLAG_WIDE_VERT = 0x80000000u;        // stored in bit 31 of vertCountTriCnt
 
 struct QuantGrid {
     Vec3 minB;
@@ -157,15 +173,49 @@ struct QuantGrid {
     }
 };
 
-// Pack 3x21-bit integer coords into 2 u32 words:
-// w0 = gx[0..20] | (gy[0..10] << 21)
-// w1 = gy[11..20] | (gz[0..20] << 10)
-inline void packPos21(uint32_t gx, uint32_t gy, uint32_t gz, uint32_t& w0, uint32_t& w1) {
+// Wide format (coarse clusters spanning > 4095 grid steps): 3 x u32 = 12 bytes/vert on exact 18-bit lattice
+inline void packPos18Wide(uint32_t gx, uint32_t gy, uint32_t gz, uint32_t& w0, uint32_t& w1) {
     gx &= POS_QUANT_MAX;
     gy &= POS_QUANT_MAX;
     gz &= POS_QUANT_MAX;
-    w0 = gx | ((gy & 0x7FFu) << 21);
-    w1 = (gy >> 11) | (gz << 10);
+    w0 = gx | ((gy & 0x3FFFu) << 18);
+    w1 = (gy >> 14) | (gz << 4);
+}
+
+// Compact format (~99% of clusters!): 2 x u32 = 8 bytes/vert on exact 18-bit lattice!
+// w0 = dx[0..11] | (dy[0..11] << 12) | (dz[0..7] << 24)
+// w1 = dz[8..11] | (octX_10[0..9] << 4) | (octY_10[0..9] << 14) | (cavity_8[0..7] << 24)
+inline void packVertCompact8(
+    uint32_t dx, uint32_t dy, uint32_t dz,
+    const Vec3& nIn, float attr01,
+    uint32_t& w0, uint32_t& w1
+) {
+    Vec3 n = normalize(nIn);
+    float l1 = std::abs(n.x) + std::abs(n.y) + std::abs(n.z);
+    float ox = (l1 > 1e-12f) ? (n.x / l1) : 0.0f;
+    float oy = (l1 > 1e-12f) ? (n.y / l1) : 0.0f;
+    if (n.z < 0.0f) {
+        float tmpX = (1.0f - std::abs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+        float tmpY = (1.0f - std::abs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+        ox = tmpX;
+        oy = tmpY;
+    }
+    int32_t ix = std::clamp(static_cast<int32_t>(std::lround(ox * 511.0f)), -511, 511);
+    int32_t iy = std::clamp(static_cast<int32_t>(std::lround(oy * 511.0f)), -511, 511);
+    uint32_t ux = static_cast<uint32_t>(ix + 512) & 0x3FFu;
+    uint32_t uy = static_cast<uint32_t>(iy + 512) & 0x3FFu;
+    uint32_t ua = static_cast<uint32_t>(std::clamp(std::lround(attr01 * 255.0f), 0l, 255l)) & 0xFFu;
+
+    dx &= LOCAL_DELTA_MAX;
+    dy &= LOCAL_DELTA_MAX;
+    dz &= LOCAL_DELTA_MAX;
+    w0 = dx | (dy << 12) | ((dz & 0xFFu) << 24);
+    w1 = (dz >> 8) | (ux << 4) | (uy << 14) | (ua << 24);
+}
+
+// Wide cluster origin header (2 words = 8 bytes): packs (originGx, originGy, originGz) on 18-bit lattice
+inline void packClusterOrigin18(uint32_t ox, uint32_t oy, uint32_t oz, uint32_t& h0, uint32_t& h1) {
+    packPos18Wide(ox, oy, oz, h0, h1);
 }
 
 // Pack unit normal (12-bit octahedral x, 12-bit octahedral y) + 8-bit unorm attr (cavity/AO)

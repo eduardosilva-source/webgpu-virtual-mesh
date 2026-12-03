@@ -24,8 +24,8 @@ struct ClusterMeta {
   ownError: f32,
   parentError: f32,
   normalConePacked: u32,
-  pageId: u32,
-  childPageId: u32,
+  pageAndChildPage: u32,
+  childGroupId: u32,
   clusterDataOff: u32,
   vertCountTriCnt: u32,
   lodAndGroup: u32,
@@ -53,9 +53,7 @@ struct VsOut {
   @location(6) @interpolate(flat) pageId: u32,
 };
 
-fn decodeOctNormal12(w2: u32) -> vec3<f32> {
-  let ox = (f32(w2 & 0xFFFu) - 2048.0) / 2047.0;
-  let oy = (f32((w2 >> 12u) & 0xFFFu) - 2048.0) / 2047.0;
+fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));
   if (n.z < 0.0) {
     let oldX = n.x;
@@ -63,6 +61,18 @@ fn decodeOctNormal12(w2: u32) -> vec3<f32> {
     n.y = (1.0 - abs(oldX)) * select(-1.0, 1.0, n.y >= 0.0);
   }
   return normalize(n);
+}
+
+fn decodeOctNormal12(w2: u32) -> vec3<f32> {
+  let ox = (f32(w2 & 0xFFFu) - 2048.0) / 2047.0;
+  let oy = (f32((w2 >> 12u) & 0xFFFu) - 2048.0) / 2047.0;
+  return decodeOctNormal(ox, oy);
+}
+
+fn decodeOctNormal10(w1: u32) -> vec3<f32> {
+  let ox = (f32((w1 >> 4u) & 0x3FFu) - 512.0) / 511.0;
+  let oy = (f32((w1 >> 14u) & 0x3FFu) - 512.0) / 511.0;
+  return decodeOctNormal(ox, oy);
 }
 
 @vertex
@@ -79,7 +89,8 @@ fn vs_main(
   let vis = visibleClusters[instanceIndex];
   let cl = clusters[vis.clusterId];
   let vertCount = cl.vertCountTriCnt & 0xFFFFu;
-  let triCount = (cl.vertCountTriCnt >> 16u) & 0xFFFFu;
+  let triCount = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
+  let isWide = (cl.vertCountTriCnt & 0x80000000u) != 0u;
 
   let triIdx = vertexIndex / 3u;
   let corner = vertexIndex - triIdx * 3u;
@@ -93,26 +104,52 @@ fn vs_main(
   let pageStrideWords = bitcast<u32>(uniforms.aabbMinAndPageStride.w);
   let clusterBaseWord = vis.pageSlot * pageStrideWords + cl.clusterDataOff;
 
-  // Read packed u8 local vertex index
+  let vertSectionWords = select(2u + vertCount * 2u, vertCount * 3u, isWide);
   let idxByte = triIdx * 3u + corner;
-  let idxWord = pagePool[clusterBaseWord + vertCount * 3u + (idxByte >> 2u)];
+  let idxWord = pagePool[clusterBaseWord + vertSectionWords + (idxByte >> 2u)];
   let localVert = (idxWord >> ((idxByte & 3u) * 8u)) & 0xFFu;
 
-  // Read 3 x u32 packed vertex (21-bit global fixed-point position + 12-bit oct normal + 8-bit cavity)
-  let vWordBase = clusterBaseWord + localVert * 3u;
-  let w0 = pagePool[vWordBase + 0u];
-  let w1 = pagePool[vWordBase + 1u];
-  let w2 = pagePool[vWordBase + 2u];
+  var gx: u32;
+  var gy: u32;
+  var gz: u32;
+  var worldNormal: vec3<f32>;
+  var cavity: f32;
 
-  let gx = w0 & 0x1FFFFFu;
-  let gy = (w0 >> 21u) | ((w1 & 0x3FFu) << 11u);
-  let gz = (w1 >> 10u) & 0x1FFFFFu;
+  if (isWide) {
+    // Wide 12-byte vertex on exact 18-bit global lattice
+    let vBase = clusterBaseWord + localVert * 3u;
+    let w0 = pagePool[vBase + 0u];
+    let w1 = pagePool[vBase + 1u];
+    let w2 = pagePool[vBase + 2u];
+    gx = w0 & 0x3FFFFu;
+    gy = (w0 >> 18u) | ((w1 & 0xFu) << 14u);
+    gz = (w1 >> 4u) & 0x3FFFFu;
+    worldNormal = decodeOctNormal12(w2);
+    cavity = f32((w2 >> 24u) & 0xFFu) / 255.0;
+  } else {
+    // Compact 8-byte vertex: 2-word 18-bit origin + 12-bit local delta -> bit-exact 18-bit global lattice!
+    let h0 = pagePool[clusterBaseWord + 0u];
+    let h1 = pagePool[clusterBaseWord + 1u];
+    let ox = h0 & 0x3FFFFu;
+    let oy = (h0 >> 18u) | ((h1 & 0xFu) << 14u);
+    let oz = (h1 >> 4u) & 0x3FFFFu;
 
-  let invMax = 1.0 / 2097151.0;
+    let vBase = clusterBaseWord + 2u + localVert * 2u;
+    let w0 = pagePool[vBase + 0u];
+    let w1 = pagePool[vBase + 1u];
+    let dx = w0 & 0xFFFu;
+    let dy = (w0 >> 12u) & 0xFFFu;
+    let dz = (w0 >> 24u) | ((w1 & 0xFu) << 8u);
+    gx = ox + dx;
+    gy = oy + dy;
+    gz = oz + dz;
+    worldNormal = decodeOctNormal10(w1);
+    cavity = f32((w1 >> 24u) & 0xFFu) / 255.0;
+  }
+
+  let invMax = 1.0 / 262143.0;
   let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invMax;
   let worldPos = uniforms.aabbMinAndPageStride.xyz + normPos * uniforms.aabbExtentAndTotalClusters.xyz;
-  let worldNormal = decodeOctNormal12(w2);
-  let cavity = f32((w2 >> 24u) & 0xFFu) / 255.0;
 
   out.clipPos = uniforms.viewProj * vec4<f32>(worldPos, 1.0);
   out.worldPos = worldPos;
@@ -120,7 +157,7 @@ fn vs_main(
   out.cavity = cavity;
   out.clusterId = vis.clusterId;
   out.lodLevel = cl.lodAndGroup & 0xFFu;
-  out.pageId = cl.pageId;
+  out.pageId = cl.pageAndChildPage & 0xFFFFu;
 
   if (corner == 0u) {
     out.bary = vec3<f32>(1.0, 0.0, 0.0);
@@ -185,7 +222,13 @@ fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
   albedo = mix(albedo, warmOchre, smoothstep(0.45, 0.85, normY) * 0.45 + strataBand * 0.12);
   albedo = mix(albedo, gildedRidge, smoothstep(0.72, 0.96, cavity) * 0.52);
 
-  let roughness = clamp(0.68 - 0.34 * smoothstep(0.45, 0.92, cavity), 0.20, 0.82);
+  let baseRoughness = clamp(0.68 - 0.34 * smoothstep(0.45, 0.92, cavity), 0.20, 0.82);
+  // Geometric Specular Anti-Aliasing (screen-space normal variance roughness filtering)
+  // Eliminates sub-pixel specular shimmering during motion and across micro-LOD transitions!
+  let dndu = dpdx(N);
+  let dndv = dpdy(N);
+  let variance = clamp(0.28 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.32);
+  let roughness = sqrt(clamp(baseRoughness * baseRoughness + variance, 0.04, 0.92));
   let metallic = smoothstep(0.76, 0.96, cavity) * 0.32;
   let F0 = mix(vec3<f32>(0.045), albedo, metallic);
 

@@ -243,12 +243,12 @@ async function run() {
     await page.evaluate(() => window.__vgmBench.releaseReference());
   }
 
-  // Stress test: Tight 8 MB VRAM pool + 4G latency teleportation + mid-flight zero-crack check!
-  console.log('\n[bench] === Streaming, Eviction & Zero-Hole Mid-Flight Stress Test (8 MB Pool, 4G Sim) ===');
+  // Stress test: Ultra-tight 4 MB VRAM pool (only ~7% of .vgm!) + 4G latency teleportation + eviction proof!
+  console.log('\n[bench] === Streaming, Eviction & Zero-Hole Mid-Flight Stress Test (4 MB Pool, 4G Sim) ===');
   const stressRes = await page.evaluate(async () => {
     window.__vgmBench.setSettings({
       errorThresholdPx: 1.0,
-      memoryBudgetMB: 8,
+      memoryBudgetMB: 4,
       visMode: 0,
       transportMode: 'coalesced',
       netSim: { delayMs: 35, kbps: 25000 },

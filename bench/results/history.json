@@ -109,5 +109,153 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle3-thrashfree-specaa",
+    "timestamp": "2026-12-03T01:47:17.436Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 36.16,
+      "avgPsnrMasked": 33.29,
+      "avgSsim": 0.96508,
+      "totalInteriorCracks": 1,
+      "avgActiveTriPct": 13.99,
+      "avgResidentMB": 21.64,
+      "avgWireStreamedMB": 51.7,
+      "avgGpuTotalMs": 0.313,
+      "avgRefGpuTotalMs": 2.016,
+      "gpuSpeedupVsRef": 6.43,
+      "avgCpuP50Ms": 0.117,
+      "avgSteadyUploadBytes": 40995,
+      "avgConvergeMs": 1272.7,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 6.91,
+      "poolBudgetMB": 8,
+      "budgetRespected": true,
+      "totalEvictions": 0,
+      "midFlightFallbackClusters": 1526,
+      "midFlightInteriorCrackPx": 27,
+      "midFlightPsnr": 23.81,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
+  },
+  {
+    "label": "cycle4-parent-affinity-16kb",
+    "timestamp": "2026-12-03T01:49:53.279Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 32.53,
+      "avgPsnrMasked": 29.66,
+      "avgSsim": 0.94092,
+      "totalInteriorCracks": 1,
+      "avgActiveTriPct": 11.93,
+      "avgResidentMB": 19.16,
+      "avgWireStreamedMB": 85.87,
+      "avgGpuTotalMs": 0.554,
+      "avgRefGpuTotalMs": 1.791,
+      "gpuSpeedupVsRef": 3.23,
+      "avgCpuP50Ms": 0.417,
+      "avgSteadyUploadBytes": 65685,
+      "avgConvergeMs": 2668.6,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 5.57,
+      "poolBudgetMB": 7.99,
+      "budgetRespected": true,
+      "totalEvictions": 0,
+      "midFlightFallbackClusters": 1376,
+      "midFlightInteriorCrackPx": 7,
+      "midFlightPsnr": 23.16,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
+  },
+  {
+    "label": "cycle5-per-group-dag-v2",
+    "timestamp": "2026-12-03T01:57:55.630Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 37.32,
+      "avgPsnrMasked": 34.45,
+      "avgSsim": 0.96962,
+      "totalInteriorCracks": 1,
+      "avgActiveTriPct": 13.49,
+      "avgResidentMB": 20.43,
+      "avgWireStreamedMB": 32.25,
+      "avgGpuTotalMs": 0.462,
+      "avgRefGpuTotalMs": 1.829,
+      "gpuSpeedupVsRef": 3.96,
+      "avgCpuP50Ms": 0.183,
+      "avgSteadyUploadBytes": 28720,
+      "avgConvergeMs": 802.8,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 5.92,
+      "poolBudgetMB": 8,
+      "budgetRespected": true,
+      "totalEvictions": 0,
+      "midFlightFallbackClusters": 1458,
+      "midFlightInteriorCrackPx": 26,
+      "midFlightPsnr": 22.89,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
+  },
+  {
+    "label": "cycle6-compact-8b-vert-zero-pingpong",
+    "timestamp": "2026-12-03T02:01:55.598Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 36.4,
+      "avgPsnrMasked": 33.53,
+      "avgSsim": 0.97364,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 13.76,
+      "avgResidentMB": 20.63,
+      "avgWireStreamedMB": 29.57,
+      "avgGpuTotalMs": 1.035,
+      "avgRefGpuTotalMs": 4.559,
+      "gpuSpeedupVsRef": 4.4,
+      "avgCpuP50Ms": 0.333,
+      "avgSteadyUploadBytes": 1718,
+      "avgConvergeMs": 1047.9,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 39,
+      "midFlightFallbackClusters": 831,
+      "midFlightInteriorCrackPx": 33,
+      "midFlightPsnr": 22.36,
+      "batchesAborted": 3,
+      "validationErrors": 0
+    }
   }
 ]

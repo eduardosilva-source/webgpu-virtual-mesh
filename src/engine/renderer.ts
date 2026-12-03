@@ -646,20 +646,21 @@ export class VirtualMeshRenderer {
       usage: GPUBufferUsage.STORAGE,
     });
 
-    const pageBufBytes = Math.max(4, meta.header.totalPages * 4);
+    const groupReqBufBytes = Math.max(4, meta.header.totalGroups * 4);
+    const pageUseBufBytes = Math.max(4, meta.header.totalPages * 4);
     this.pageRequestBuffer = this.device.createBuffer({
-      label: 'vgm-page-requests',
-      size: pageBufBytes,
+      label: 'vgm-group-requests',
+      size: groupReqBufBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.pageLastUsedBuffer = this.device.createBuffer({
       label: 'vgm-page-last-used',
-      size: pageBufBytes,
+      size: pageUseBufBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
 
     this.rebuildPool(this.settings.memoryBudgetMB);
-    this.feedback = new GpuFeedbackRing(this.device, meta.header.totalPages);
+    this.feedback = new GpuFeedbackRing(this.device, meta.header.totalPages, meta.header.totalGroups);
 
     if (initialCamera) {
       this.camera.setPoseImmediate(initialCamera);
@@ -759,6 +760,8 @@ export class VirtualMeshRenderer {
 
   invalidateHiZ(): void {
     this.prevHizValid = false;
+    this.cameraMovingFrames = 24;
+    this.pool?.notifyCameraOrLodChanged();
   }
 
   private writeUniforms(
@@ -820,6 +823,7 @@ export class VirtualMeshRenderer {
     if (referenceMode) flags |= 4;
     if (this.settings.enablePrefetchFrustum) flags |= 8;
     if (this.settings.enableOcclusionCulling && !referenceMode && !useFrozen) flags |= 16;
+    if (usePrevHiZ && (flags & 16) !== 0) flags |= 32;
 
     u32[136] = this.frameIndex;
     u32[137] = this.settings.visMode;
@@ -832,11 +836,11 @@ export class VirtualMeshRenderer {
     f32[142] = width;
     f32[143] = height;
 
-    // 144..147: hizInfo
+    // 144..147: hizInfo (w = groupBitsWordOffset inside pageTableBuffer!)
     u32[144] = hiz.hizW0;
     u32[145] = hiz.hizH0;
     u32[146] = Math.max(0, hiz.mipCount - 1);
-    u32[147] = usePrevHiZ && (flags & 16) !== 0 ? 1 : 0;
+    u32[147] = pool.groupBitsWordOffset;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformArrayBuf);
   }
@@ -856,8 +860,12 @@ export class VirtualMeshRenderer {
     if (!this.computeBG1) return;
 
     const moved = this.camera.update(dtSec, width / height, snapCamera);
-    if (moved) this.cameraMovingFrames = 20;
-    else if (this.cameraMovingFrames > 0) this.cameraMovingFrames--;
+    if (moved) {
+      this.cameraMovingFrames = 20;
+      this.pool.notifyCameraOrLodChanged();
+    } else if (this.cameraMovingFrames > 0) {
+      this.cameraMovingFrames--;
+    }
 
     this.streaming.transportMode = this.settings.transportMode;
     this.streaming.netSim = this.settings.netSim;
@@ -1018,9 +1026,16 @@ export class VirtualMeshRenderer {
     }
 
     // 6. Throttled non-blocking GPU->CPU residency feedback copy
+    //    Poll every frame during active streaming/motion for minimal convergence latency,
+    //    then throttle to every 16 frames once converged & stationary!
+    const latestFb = this.feedback.getLatest();
+    const hasFallbacks = latestFb !== null && latestFb.stats.fallbackClusters > 0 && !this.streaming.isConverged();
     const activeStreaming =
-      this.cameraMovingFrames > 0 || !this.streaming.isConverged() || uploadStats.pagesInstalled > 0;
-    const feedbackInterval = activeStreaming ? 2 : 12;
+      this.cameraMovingFrames > 0 ||
+      !this.streaming.isConverged() ||
+      uploadStats.pagesInstalled > 0 ||
+      hasFallbacks;
+    const feedbackInterval = activeStreaming ? 1 : 16;
     const fbSlot = this.feedback.encodeIfReady(
       encoder,
       this.controlBuffer,
@@ -1048,7 +1063,7 @@ export class VirtualMeshRenderer {
     if (fbSlot >= 0) {
       const submittedFrame = this.frameIndex;
       this.feedback.beginAsyncReadback(fbSlot, (snap) => {
-        this.streaming?.onGpuFeedback(snap.pageRequests, snap.pageLastUsed, submittedFrame);
+        this.streaming?.onGpuFeedback(snap.groupRequests, snap.pageLastUsed, submittedFrame);
       });
     }
     if (recordTs) {

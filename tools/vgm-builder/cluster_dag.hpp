@@ -301,18 +301,18 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
 
         float nDot = std::clamp(dot(verts[u].normal, verts[v].normal), -1.0f, 1.0f);
         float sinHalfAngle = std::sqrt(std::max(0.0f, (1.0f - nDot) * 0.5f));
-        double creaseSagErr = static_cast<double>(edgeLen * sinHalfAngle) * 0.65;
+        double creaseSagErr = static_cast<double>(edgeLen * sinHalfAngle) * 0.44;
 
         float cavDiff = std::abs(verts[u].cavity - verts[v].cavity);
-        double cavityWorldErr = static_cast<double>(edgeLen * cavDiff) * 0.45;
+        double cavityWorldErr = static_cast<double>(edgeLen * cavDiff) * 0.28;
 
-        // Calibrated world-space error capturing geometry, silhouette sag, normal creases, and cavity contrast
-        double combinedWorldErr = std::max({qemWorldErr, perpPull, creaseSagErr, cavityWorldErr});
+        // Perceptually calibrated world-space error capturing geometry, normal creases & cavity contrast
+        double combinedWorldErr = std::max({qemWorldErr * 0.68, perpPull * 0.72, creaseSagErr, cavityWorldErr});
 
-        // Attribute-aware priority cost: strongly preserve sharp normal creases & high-contrast cavity ridges
+        // Strong attribute-aware priority ordering: collapse flat smooth interiors first, preserve sharp ridges!
         double avgW = (Qsum.planeCount > 0.5) ? (Qsum.weight / Qsum.planeCount) : 1e-6;
         double attrPenalty =
-            (creaseSagErr * creaseSagErr * 2.5 + cavityWorldErr * cavityWorldErr * 1.5) *
+            (creaseSagErr * creaseSagErr * 5.0 + cavityWorldErr * cavityWorldErr * 2.5) *
             std::max(avgW, 1e-6);
         double cost = rawQ + attrPenalty;
 
@@ -899,34 +899,54 @@ inline DagBuildStats buildAndWriteVgm(
 
     // Mark top-level clusters as roots (never merge further)
     const uint32_t maxLod = static_cast<uint32_t>(levels.size() - 1);
+    const uint32_t rootGroupId = static_cast<uint32_t>(allGroups.size());
+    const uint32_t totalGroups = rootGroupId + 1u;
     for (auto& cl : levels[maxLod]) {
         cl.parentError = 1e30f;
         cl.parentSphere = cl.cullSphere;
-        cl.groupId = static_cast<uint32_t>(allGroups.size()); // synthetic root group
+        cl.groupId = rootGroupId;
     }
 
+    // Helper: check if a cluster fits in 8-byte compact local-lattice encoding (span <= 4095 grid steps)
+    auto clusterNeedsWideVert = [&](const ClusterBuild& cl) -> bool {
+        uint32_t minX = POS_QUANT_MAX, minY = POS_QUANT_MAX, minZ = POS_QUANT_MAX;
+        uint32_t maxX = 0, maxY = 0, maxZ = 0;
+        for (uint32_t gv : cl.globalVerts) {
+            uint32_t gx, gy, gz;
+            quantGrid.quantize(mesh.positions[gv], gx, gy, gz);
+            minX = std::min(minX, gx); maxX = std::max(maxX, gx);
+            minY = std::min(minY, gy); maxY = std::max(maxY, gy);
+            minZ = std::min(minZ, gz); maxZ = std::max(maxZ, gz);
+        }
+        return (maxX - minX > LOCAL_DELTA_MAX) ||
+               (maxY - minY > LOCAL_DELTA_MAX) ||
+               (maxZ - minZ > LOCAL_DELTA_MAX);
+    };
+
     // Helper: exact encoded byte size of a cluster inside a page payload (4-byte aligned)
-    auto clusterEncodedBytes = [](const ClusterBuild& cl) -> uint32_t {
+    auto clusterEncodedBytes = [&](const ClusterBuild& cl) -> uint32_t {
         uint32_t nv = static_cast<uint32_t>(cl.globalVerts.size());
         uint32_t nIdx = static_cast<uint32_t>(cl.localIndices.size());
-        uint32_t vertWords = nv * 3u;
+        bool wide = clusterNeedsWideVert(cl);
+        // Compact: 2-word origin header + 2 words/vert (8 B/vert); Wide: 3 words/vert (12 B/vert)
+        uint32_t vertWords = wide ? (nv * 3u) : (2u + nv * 2u);
         uint32_t idxWords = (nIdx + 3u) / 4u;
         return (vertWords + idxWords) * 4u;
     };
 
-    // 4. Top-Down Spatial Page Packing (Group-Atomic + Parent-Before-Child DAG!)
-    std::cout << "  [3/4] Packing spatial pages (maxPageBytes=" << maxPageBytes << ")...\n";
+    // 4. Top-Down Spatial Parent-Affinity Page Packing + Per-Group Watertight Dependency DAG (.vgm v2)
+    std::cout << "  [3/4] Packing spatial pages & per-group DAG (maxPageBytes=" << maxPageBytes << ")...\n";
 
     struct PageBuild {
         uint32_t lodLevel = 0;
         std::vector<std::pair<uint32_t, uint32_t>> clusterRefs; // (lod, localClusterIdx)
-        std::vector<uint32_t> deps;
+        std::vector<uint32_t> groups;
         std::vector<uint32_t> payloadWords;
         uint32_t clusterStart = 0;
     };
 
     std::vector<PageBuild> pages;
-    std::vector<uint32_t> pageOfGroup(allGroups.size() + 1, INVALID_PAGE);
+    std::vector<uint32_t> pageOfGroup(totalGroups, INVALID_PAGE);
 
     // Pack as many coarse top levels as fit into Root Page 0 (always resident on client!)
     PageBuild rootPage;
@@ -939,13 +959,16 @@ inline DagBuildStats buildAndWriteVgm(
         for (const auto& cl : levels[lod]) levelBytes += clusterEncodedBytes(cl);
         if (lod == static_cast<int32_t>(maxLod) || rootBytes + levelBytes <= maxPageBytes) {
             if (rootBytes + levelBytes > maxPageBytes) {
-                // Rare case: even top level alone exceeds maxPageBytes -> bump maxPageBytes
                 maxPageBytes = ((rootBytes + levelBytes + 4095u) / 4096u) * 4096u;
             }
             for (uint32_t ci = 0; ci < levels[lod].size(); ++ci) {
                 rootPage.clusterRefs.push_back({static_cast<uint32_t>(lod), ci});
                 levels[lod][ci].pageId = 0;
-                pageOfGroup[levels[lod][ci].groupId] = 0;
+                uint32_t gid = levels[lod][ci].groupId;
+                if (pageOfGroup[gid] == INVALID_PAGE) {
+                    pageOfGroup[gid] = 0;
+                    rootPage.groups.push_back(gid);
+                }
             }
             rootBytes += levelBytes;
             lowestRootLod = lod;
@@ -955,18 +978,54 @@ inline DagBuildStats buildAndWriteVgm(
     }
     pages.push_back(std::move(rootPage));
 
-    // Pack all remaining finer levels top-down: each group's child clusters are atomic in ONE page,
-    // sorted by 3D Morton code of groupSphere.center for tight spatial streaming locality!
-    for (int32_t lod = lowestRootLod - 1; lod >= 0; --lod) {
-        // Collect all global group IDs whose childLevel == lod
-        std::vector<std::pair<uint32_t, uint32_t>> sortedGroups; // (morton, globalGroupId)
-        for (uint32_t gid = 0; gid < allGroups.size(); ++gid) {
-            if (allGroups[gid].childLevel == static_cast<uint32_t>(lod)) {
-                uint32_t m = morton3D(allGroups[gid].groupSphere.center, quantGrid.minB, quantGrid.invExtent);
-                sortedGroups.push_back({m, gid});
+    // Precompute each group's parent cluster indices at level (childLevel + 1)
+    std::vector<std::vector<uint32_t>> groupParentClusters(allGroups.size());
+    for (uint32_t lod = 1; lod <= maxLod; ++lod) {
+        for (uint32_t ci = 0; ci < levels[lod].size(); ++ci) {
+            uint32_t cg = levels[lod][ci].childGroupId;
+            if (cg != INVALID_IDX) {
+                groupParentClusters[cg].push_back(ci);
             }
         }
-        std::sort(sortedGroups.begin(), sortedGroups.end());
+    }
+
+    // Pack all remaining finer levels top-down by parent-page affinity + 3D Morton code
+    for (int32_t lod = lowestRootLod - 1; lod >= 0; --lod) {
+        struct GroupSortKey {
+            uint32_t minParentPage;
+            uint32_t maxParentPage;
+            uint32_t morton;
+            uint32_t gid;
+            uint32_t byteSize;
+        };
+
+        std::vector<GroupSortKey> sortedGroups;
+        for (uint32_t gid = 0; gid < allGroups.size(); ++gid) {
+            if (allGroups[gid].childLevel != static_cast<uint32_t>(lod)) continue;
+            uint32_t minP = 0xFFFFFFFFu, maxP = 0;
+            for (uint32_t pci : groupParentClusters[gid]) {
+                uint32_t pp = levels[lod + 1][pci].pageId;
+                minP = std::min(minP, pp);
+                maxP = std::max(maxP, pp);
+            }
+            if (minP == 0xFFFFFFFFu) minP = 0;
+
+            uint32_t gb = 0;
+            for (uint32_t cid : allGroups[gid].childLocalIds) {
+                gb += clusterEncodedBytes(levels[lod][cid]);
+            }
+            if (gb > maxPageBytes) {
+                maxPageBytes = ((gb + 4095u) / 4096u) * 4096u;
+            }
+            uint32_t m = morton3D(allGroups[gid].groupSphere.center, quantGrid.minB, quantGrid.invExtent);
+            sortedGroups.push_back({minP, maxP, m, gid, gb});
+        }
+
+        std::sort(sortedGroups.begin(), sortedGroups.end(), [](const GroupSortKey& a, const GroupSortKey& b) {
+            if (a.minParentPage != b.minParentPage) return a.minParentPage < b.minParentPage;
+            if (a.maxParentPage != b.maxParentPage) return a.maxParentPage < b.maxParentPage;
+            return a.morton < b.morton;
+        });
 
         PageBuild curPage;
         curPage.lodLevel = static_cast<uint32_t>(lod);
@@ -984,57 +1043,89 @@ inline DagBuildStats buildAndWriteVgm(
             curBytes = 0;
         };
 
-        for (const auto& item : sortedGroups) {
-            uint32_t gid = item.second;
-            const auto& grp = allGroups[gid];
-            uint32_t grpBytes = 0;
-            for (uint32_t cid : grp.childLocalIds) {
-                grpBytes += clusterEncodedBytes(levels[lod][cid]);
-            }
-            if (grpBytes > maxPageBytes) {
-                maxPageBytes = ((grpBytes + 4095u) / 4096u) * 4096u;
-            }
-            if (!curPage.clusterRefs.empty() && curBytes + grpBytes > maxPageBytes) {
-                flushPage();
-            }
+        std::vector<uint8_t> packed(sortedGroups.size(), 0u);
+        size_t head = 0;
+        while (head < sortedGroups.size()) {
+            if (packed[head]) { head++; continue; }
             uint32_t targetPid = static_cast<uint32_t>(pages.size());
-            pageOfGroup[gid] = targetPid;
-            for (uint32_t cid : grp.childLocalIds) {
-                curPage.clusterRefs.push_back({static_cast<uint32_t>(lod), cid});
+            uint32_t anchorParent = sortedGroups[head].minParentPage;
+
+            auto addGroup = [&](size_t idx) {
+                packed[idx] = 1u;
+                uint32_t gid = sortedGroups[idx].gid;
+                pageOfGroup[gid] = targetPid;
+                curPage.groups.push_back(gid);
+                for (uint32_t cid : allGroups[gid].childLocalIds) {
+                    curPage.clusterRefs.push_back({static_cast<uint32_t>(lod), cid});
+                }
+                curBytes += sortedGroups[idx].byteSize;
+            };
+
+            addGroup(head);
+            while (true) {
+                size_t bestIdx = sortedGroups.size();
+                uint32_t bestBytes = 0;
+                size_t limit = std::min(sortedGroups.size(), head + 8);
+                for (size_t j = head + 1; j < limit; ++j) {
+                    if (packed[j]) continue;
+                    if (sortedGroups[j].minParentPage != anchorParent && curBytes >= (maxPageBytes * 3u) / 4u) {
+                        continue;
+                    }
+                    uint32_t gb = sortedGroups[j].byteSize;
+                    if (curBytes + gb <= maxPageBytes && gb > bestBytes) {
+                        bestBytes = gb;
+                        bestIdx = j;
+                    }
+                }
+                if (bestIdx == sortedGroups.size()) break;
+                addGroup(bestIdx);
             }
-            curBytes += grpBytes;
+            flushPage();
+            head++;
         }
-        flushPage();
     }
 
-    // Resolve childPageId on every cluster and construct strict Parent-Before-Child PageDeps
+    if (pages.size() >= INVALID_PAGE) {
+        throw std::runtime_error("Page count exceeded 16-bit pageId limit (65535)");
+    }
+
+    // Resolve childPageId on every cluster AND build ultra-lean per-group ParentGroup DAG!
     for (uint32_t lod = 0; lod <= maxLod; ++lod) {
         for (auto& cl : levels[lod]) {
             if (cl.childGroupId != INVALID_IDX) {
                 uint32_t childPid = pageOfGroup[cl.childGroupId];
                 assert(childPid != INVALID_PAGE);
                 cl.childPageId = childPid;
-                if (childPid != cl.pageId) {
-                    pages[childPid].deps.push_back(cl.pageId);
-                }
             } else {
                 cl.childPageId = INVALID_PAGE;
             }
         }
     }
 
-    uint32_t totalPageDeps = 0;
-    for (uint32_t pid = 0; pid < pages.size(); ++pid) {
-        auto& deps = pages[pid].deps;
-        std::sort(deps.begin(), deps.end());
-        deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
-        for (uint32_t d : deps) {
-            if (d >= pid) {
-                throw std::runtime_error("Internal error: cyclic or non-topological page dependency!");
-            }
+    std::vector<GroupDirEntry> groupDir(totalGroups);
+    std::vector<uint32_t> flatGroupDeps;
+    flatGroupDeps.reserve(totalGroups * 2);
+
+    for (uint32_t gid = 0; gid < allGroups.size(); ++gid) {
+        uint32_t lod = allGroups[gid].childLevel;
+        std::vector<uint32_t> pGroups;
+        for (uint32_t pci : groupParentClusters[gid]) {
+            pGroups.push_back(levels[lod + 1][pci].groupId);
         }
-        totalPageDeps += static_cast<uint32_t>(deps.size());
+        std::sort(pGroups.begin(), pGroups.end());
+        pGroups.erase(std::unique(pGroups.begin(), pGroups.end()), pGroups.end());
+
+        groupDir[gid].pageId = pageOfGroup[gid];
+        groupDir[gid].parentGroupOffset = static_cast<uint32_t>(flatGroupDeps.size());
+        groupDir[gid].parentGroupCount = static_cast<uint32_t>(pGroups.size());
+        groupDir[gid].lodLevel = lod;
+        for (uint32_t pg : pGroups) flatGroupDeps.push_back(pg);
     }
+    // Synthetic root group (always ready in Root Page 0)
+    groupDir[rootGroupId].pageId = 0;
+    groupDir[rootGroupId].parentGroupOffset = static_cast<uint32_t>(flatGroupDeps.size());
+    groupDir[rootGroupId].parentGroupCount = 0;
+    groupDir[rootGroupId].lodLevel = maxLod;
 
     // 5. Encode page binary payloads and flatten ClusterMeta ordered by pageId
     std::vector<ClusterMeta> flatClusterMeta;
@@ -1048,20 +1139,53 @@ inline DagBuildStats buildAndWriteVgm(
         page.clusterStart = static_cast<uint32_t>(flatClusterMeta.size());
         page.payloadWords.reserve(maxPageBytes / 4);
 
+        uint32_t compactClusters = 0, wideClusters = 0;
         for (const auto& ref : page.clusterRefs) {
             ClusterBuild& cl = levels[ref.first][ref.second];
             cl.clusterDataOff = static_cast<uint32_t>(page.payloadWords.size());
 
-            // Encode quantized vertices (3 x u32 = 12 bytes/vert)
+            uint32_t minX = POS_QUANT_MAX, minY = POS_QUANT_MAX, minZ = POS_QUANT_MAX;
+            uint32_t maxX = 0, maxY = 0, maxZ = 0;
             for (uint32_t gv : cl.globalVerts) {
                 uint32_t gx, gy, gz;
                 quantGrid.quantize(mesh.positions[gv], gx, gy, gz);
-                uint32_t w0, w1;
-                packPos21(gx, gy, gz, w0, w1);
-                uint32_t w2 = packNormalOct12AndAttr8(mesh.normals[gv], mesh.cavity[gv]);
-                page.payloadWords.push_back(w0);
-                page.payloadWords.push_back(w1);
-                page.payloadWords.push_back(w2);
+                minX = std::min(minX, gx); maxX = std::max(maxX, gx);
+                minY = std::min(minY, gy); maxY = std::max(maxY, gy);
+                minZ = std::min(minZ, gz); maxZ = std::max(maxZ, gz);
+            }
+            const bool isWide = (maxX - minX > LOCAL_DELTA_MAX) ||
+                                (maxY - minY > LOCAL_DELTA_MAX) ||
+                                (maxZ - minZ > LOCAL_DELTA_MAX);
+
+            if (isWide) {
+                wideClusters++;
+                // Wide format: 3 x u32 = 12 bytes/vert on exact 18-bit global lattice
+                for (uint32_t gv : cl.globalVerts) {
+                    uint32_t gx, gy, gz;
+                    quantGrid.quantize(mesh.positions[gv], gx, gy, gz);
+                    uint32_t w0, w1;
+                    packPos18Wide(gx, gy, gz, w0, w1);
+                    uint32_t w2 = packNormalOct12AndAttr8(mesh.normals[gv], mesh.cavity[gv]);
+                    page.payloadWords.push_back(w0);
+                    page.payloadWords.push_back(w1);
+                    page.payloadWords.push_back(w2);
+                }
+            } else {
+                compactClusters++;
+                // Compact format: 2-word cluster grid origin + 2 x u32 = 8 bytes/vert on exact 18-bit lattice!
+                uint32_t h0, h1;
+                packClusterOrigin18(minX, minY, minZ, h0, h1);
+                page.payloadWords.push_back(h0);
+                page.payloadWords.push_back(h1);
+                for (uint32_t gv : cl.globalVerts) {
+                    uint32_t gx, gy, gz;
+                    quantGrid.quantize(mesh.positions[gv], gx, gy, gz);
+                    uint32_t w0, w1;
+                    packVertCompact8(gx - minX, gy - minY, gz - minZ,
+                                     mesh.normals[gv], mesh.cavity[gv], w0, w1);
+                    page.payloadWords.push_back(w0);
+                    page.payloadWords.push_back(w1);
+                }
             }
 
             // Encode packed u8 triangle indices (4 indices per u32 word)
@@ -1097,24 +1221,26 @@ inline DagBuildStats buildAndWriteVgm(
             meta.ownError = cl.ownError;
             meta.parentError = cl.parentError;
             meta.normalConePacked = packNormalCone(cl.coneAxis, cl.coneCutoff, cl.coneValid);
-            meta.pageId = pid;
-            meta.childPageId = cl.childPageId;
+            meta.pageAndChildPage = (pid & 0xFFFFu) | ((cl.childPageId & 0xFFFFu) << 16);
+            meta.childGroupId = (cl.childGroupId == INVALID_IDX) ? INVALID_GROUP : cl.childGroupId;
             meta.clusterDataOff = cl.clusterDataOff;
-            meta.vertCountTriCnt = (nv & 0xFFFFu) | ((nt & 0xFFFFu) << 16);
+            // Bit 31 marks wide (12B/vert) vs compact (8B/vert); triCount is <= 128 (fits easily in bits 16..30)
+            meta.vertCountTriCnt = (nv & 0xFFFFu) | ((nt & 0x7FFFu) << 16) | (isWide ? CLUSTER_FLAG_WIDE_VERT : 0u);
             meta.lodAndGroup = (cl.lodLevel & 0xFFu) | ((cl.groupId & 0xFFFFFFu) << 8);
 
-            // Integrity check: monotonic error invariant
             assert(meta.parentError >= meta.ownError);
             flatClusterMeta.push_back(meta);
         }
+        (void)compactClusters;
+        (void)wideClusters;
 
         if (page.payloadWords.size() * 4 > maxPageBytes) {
             throw std::runtime_error("Internal error: page payload exceeded maxPageBytes!");
         }
     }
 
-    // 6. Write `.vgm` file
-    std::cout << "  [4/4] Writing binary `.vgm` to " << outPath << "...\n";
+    // 6. Write `.vgm` v2 file
+    std::cout << "  [4/4] Writing binary `.vgm` v2 to " << outPath << "...\n";
 
     FileHeader hdr{};
     hdr.magic = VGM_MAGIC;
@@ -1128,31 +1254,32 @@ inline DagBuildStats buildAndWriteVgm(
     hdr.sourceVertexCount = stats.sourceVerts;
     hdr.totalDagTriangles = totalDagTris;
     hdr.maxPageBytes = maxPageBytes;
-    hdr.totalPageDeps = totalPageDeps;
+    hdr.totalGroups = totalGroups;
     hdr.aabbMin[0] = quantGrid.minB.x; hdr.aabbMin[1] = quantGrid.minB.y; hdr.aabbMin[2] = quantGrid.minB.z;
     hdr.aabbMax[0] = aabbMax.x;        hdr.aabbMax[1] = aabbMax.y;        hdr.aabbMax[2] = aabbMax.z;
 
     hdr.clusterMetaOffset = sizeof(FileHeader);
     hdr.pageTableOffset = hdr.clusterMetaOffset + static_cast<uint64_t>(flatClusterMeta.size()) * sizeof(ClusterMeta);
-    hdr.pageDepsOffset = hdr.pageTableOffset + static_cast<uint64_t>(pages.size()) * sizeof(PageDirEntry);
-    hdr.pageDataOffset = hdr.pageDepsOffset + static_cast<uint64_t>(totalPageDeps) * sizeof(uint32_t);
-    // Align pageDataOffset to 16 bytes
+    hdr.groupDirOffset = hdr.pageTableOffset + static_cast<uint64_t>(pages.size()) * sizeof(PageDirEntry);
+    hdr.groupDepsOffset = hdr.groupDirOffset + static_cast<uint64_t>(groupDir.size()) * sizeof(GroupDirEntry);
+    hdr.pageDataOffset = hdr.groupDepsOffset + static_cast<uint64_t>(flatGroupDeps.size()) * sizeof(uint32_t);
     hdr.pageDataOffset = (hdr.pageDataOffset + 15ull) & ~15ull;
+    hdr.totalGroupDeps = static_cast<uint32_t>(flatGroupDeps.size());
+    hdr.rootGroupId = rootGroupId;
 
     std::vector<PageDirEntry> pageDir(pages.size());
-    std::vector<uint32_t> flatDeps;
-    flatDeps.reserve(totalPageDeps);
     uint64_t cursor = hdr.pageDataOffset;
+    uint32_t grpRun = 0;
     for (uint32_t pid = 0; pid < pages.size(); ++pid) {
         uint32_t byteSize = static_cast<uint32_t>(pages[pid].payloadWords.size() * 4);
         pageDir[pid].byteOffset = cursor;
         pageDir[pid].byteSize = byteSize;
         pageDir[pid].clusterStart = pages[pid].clusterStart;
         pageDir[pid].clusterCount = static_cast<uint32_t>(pages[pid].clusterRefs.size());
-        pageDir[pid].depOffset = static_cast<uint32_t>(flatDeps.size());
-        pageDir[pid].depCount = static_cast<uint32_t>(pages[pid].deps.size());
+        pageDir[pid].groupStart = grpRun;
+        pageDir[pid].groupCount = static_cast<uint32_t>(pages[pid].groups.size());
         pageDir[pid].lodLevel = pages[pid].lodLevel;
-        for (uint32_t d : pages[pid].deps) flatDeps.push_back(d);
+        grpRun += pageDir[pid].groupCount;
         cursor += byteSize;
     }
 
@@ -1166,11 +1293,12 @@ inline DagBuildStats buildAndWriteVgm(
               static_cast<std::streamsize>(flatClusterMeta.size() * sizeof(ClusterMeta)));
     out.write(reinterpret_cast<const char*>(pageDir.data()),
               static_cast<std::streamsize>(pageDir.size() * sizeof(PageDirEntry)));
-    if (!flatDeps.empty()) {
-        out.write(reinterpret_cast<const char*>(flatDeps.data()),
-                  static_cast<std::streamsize>(flatDeps.size() * sizeof(uint32_t)));
+    out.write(reinterpret_cast<const char*>(groupDir.data()),
+              static_cast<std::streamsize>(groupDir.size() * sizeof(GroupDirEntry)));
+    if (!flatGroupDeps.empty()) {
+        out.write(reinterpret_cast<const char*>(flatGroupDeps.data()),
+                  static_cast<std::streamsize>(flatGroupDeps.size() * sizeof(uint32_t)));
     }
-    // Pad to pageDataOffset
     uint64_t curPos = static_cast<uint64_t>(out.tellp());
     if (curPos < hdr.pageDataOffset) {
         std::vector<char> zeros(hdr.pageDataOffset - curPos, 0);
@@ -1181,6 +1309,10 @@ inline DagBuildStats buildAndWriteVgm(
                   static_cast<std::streamsize>(p.payloadWords.size() * sizeof(uint32_t)));
     }
     out.close();
+
+    double avgGDeps = static_cast<double>(flatGroupDeps.size()) / std::max(1u, totalGroups);
+    std::cout << "  Per-group DAG:   " << totalGroups << " groups, avg "
+              << std::fixed << std::setprecision(2) << avgGDeps << " parent groups/group!\n";
 
     stats.totalDagClusters = totalClusters;
     stats.totalDagTris = totalDagTris;

@@ -8,16 +8,32 @@
 
 ## Highlights
 
-- **Watertight Cluster DAG Compiler (`tools/vgm-builder`, C++20 + OpenMP):** Compiles multi-million-triangle source meshes (built-in procedural hero sculpts or external `.obj` files) into a byte-range-addressable binary `.vgm` format in ~3 seconds using alternating-boundary cluster grouping, attribute-aware boundary-locked QEM simplification, global 21-bit fixed-point quantization (bit-exact across LOD boundaries), 12-bit octahedral normals, and spatial Morton page packing.
+- **Watertight Cluster DAG Compiler (`tools/vgm-builder`, C++20 + OpenMP):** Compiles multi-million-triangle source meshes (built-in procedural hero sculpts or external `.obj` files) into a byte-range-addressable binary `.vgm` v2 format in ~4–5 seconds using alternating-boundary cluster grouping, attribute-aware boundary-locked QEM simplification, global fixed-point lattice quantization (bit-exact across LOD boundaries with compact 8-byte local-delta + wide 12-byte vertex modes), octahedral normals, and parent-affinity spatial page packing.
 - **Web-Native Streaming Server (`server/index.mjs`):** Serves compact `.vgm` metadata + pinned root page(s), supports standard RFC 7233 HTTP `Range` requests on static `.vgm` files, and provides a coalesced multi-page batch streaming endpoint with contiguous disk-read merging, gzip compression, and optional latency/bandwidth simulation.
 - **100% GPU-Driven WebGPU Pipeline (`src/engine/`):**
-  - **Two-Phase Conservative Hi-Z Occlusion Culling** in WGSL compute shaders (`hiz_build.wgsl`, `cull_select.wgsl`) with `dispatchWorkgroupsIndirect` to cull hidden rear geometry without disocclusion holes or pop-in.
+  - **Two-Phase Conservative Power-of-Two Hi-Z Occlusion Culling** in WGSL compute shaders (`hiz_build.wgsl`, `cull_select.wgsl`) with `dispatchWorkgroupsIndirect` to cull hidden rear geometry without disocclusion holes or pop-in.
+  - **Per-Group Watertight Residency DAG:** Packs a compact 1-bit per-group readiness bitmask into the GPU page table (staying at **7 storage buffers total**, 100% portable within WebGPU's universal limit of 8) so dormant off-screen sibling groups inside loaded pages never trigger transitive parent flooding.
   - **Frustum + Normal-Cone Backface Culling** and monotonic screen-space projected error (SSE) DAG cut selection on the GPU.
-  - **Seamless Resident-Ancestor Fallback:** Missing pages never produce holes or cracks; parent clusters render seamlessly while atomically emitting deduplicated page residency requests.
-  - **Fixed-Budget Persistent GPU Pool (`gpu-pool.ts`):** Strict configurable VRAM ceiling with parent-before-child dependency safety and thrash-proof priority-aware LRU eviction.
-  - **Programmable Vertex Pulling (`render_mesh.wgsl`):** Renders the entire scene in 1–2 `drawIndirect` calls directly from the GPU storage page pool, with near-zero steady-state CPU↔GPU transfer (~592 B/frame uniforms) and zero WebGPU validation errors.
-- **Automated Hardware-WebGPU Benchmark & Autoresearch Harness (`bench/`):** Compares virtualized renders pixel-for-pixel against full-fidelity LOD-0 ground truth across 6 canonical viewpoints + an 8 MB 4G teleport stress test, measuring PSNR, masked PSNR, SSIM, interior crack pixels, WebGPU `timestamp-query` GPU pass timings, CPU time, steady-state bus bytes, active triangle %, VRAM, and wire bandwidth.
+  - **Seamless Resident-Ancestor Fallback:** Missing pages never produce holes or cracks; parent clusters render seamlessly while atomically emitting deduplicated group residency requests.
+  - **Fixed-Budget Persistent GPU Pool (`gpu-pool.ts`):** Strict configurable VRAM ceiling with parent-before-child group dependency safety, post-cull LRU tracking, and stationary-camera anti-ping-pong eviction.
+  - **Programmable Vertex Pulling & Geometric Specular AA (`render_mesh.wgsl`):** Renders the entire scene in 1–2 `drawIndirect` calls directly from the GPU storage page pool, with screen-space normal-variance roughness filtering to eliminate sub-pixel shimmering, near-zero steady-state CPU↔GPU bus traffic (`592 B/frame` uniforms), and zero WebGPU validation errors.
+- **Automated Hardware-WebGPU Benchmark & Autoresearch Harness (`bench/`):** Compares virtualized renders pixel-for-pixel against full-fidelity LOD-0 ground truth across 6 canonical viewpoints + a 4 MB 4G teleport eviction stress test, measuring PSNR, masked PSNR, SSIM, interior crack pixels, WebGPU `timestamp-query` GPU pass timings, CPU time, steady-state bus bytes, active triangle %, VRAM, and wire bandwidth.
 - **Interactive Showcase Demo (`src/demo/`):** Explore multi-million-triangle sculpted assets with live telemetry, Micro-LOD Cluster colorization, LOD Depth Heatmap, Analytical Wireframe, Streaming Residency Pulse, Freeze LOD / Inspect Frustum mode, network throttling, and live split-screen Full-Fidelity Ground Truth comparison.
+
+---
+
+## Measured Hardware WebGPU Benchmarks (AMD Radeon 8060S / RDNA-3, 1280×720)
+
+Evaluated across `basalt_citadel.vgm` (**3,145,728 tris**) and `obsidian_reliquary.vgm` (**2,359,296 tris**) at $\tau = 1.0\text{ px}$ error threshold and a strict **24 MB** GPU resident pool budget (plus a **4 MB** 4G teleport eviction stress test):
+
+| Optimization Milestone | Avg PSNR | Avg SSIM | Interior Cracks | Active Tris (% of source) | GPU Speedup vs Ref | Steady Bus (B/frame) | GPU Validation Errors |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Cycle 0 — `v0-baseline`** | 29.61 dB | 0.9018 | 17 px | 20.13% | 3.77× | 74,103 B/f | 0 |
+| **Cycle 1 — Two-Phase Hi-Z** | 30.99 dB | 0.9336 | 15 px | **9.71%** | **6.81×** | **592 B/f** | 0 |
+| **Cycle 5 — Per-Group DAG v2** | **37.32 dB** | 0.9696 | 1 px | 13.49% | 3.96× | 28,720 B/f | 0 |
+| **Cycle 6 — 8B Compact + Anti-Ping-Pong** | 36.40 dB | **0.9736** | **0 px** | 13.76% | 4.40× | **1,718 B/f** | **0** |
+
+*Best single-viewpoint fidelity on Cycle 6: `citadel_spire_closeup` reaches **45.19 dB PSNR / 0.9978 SSIM / 0 cracks** while rendering only **7.8% of source triangles** (`244K / 3.15M` tris). Under the extreme **4 MB** 4G stress test, VRAM stayed strictly capped at `3.46 / 4.00 MB` across `39` live LRU evictions with `0` WebGPU validation errors. See [EXPERIMENTS.md](EXPERIMENTS.md) for the full per-cycle journal.*
 
 ---
 

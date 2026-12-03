@@ -1,7 +1,9 @@
 import type { CameraPose, Vec3 } from './math.ts';
 
-export const VGM_MAGIC = 0x314d4756; // "VGM1"
-export const INVALID_PAGE = 0xffffffff;
+export const VGM_MAGIC = 0x324d4756; // "VGM2"
+export const INVALID_PAGE = 0xffff;
+export const INVALID_GROUP = 0xffffffff;
+export const PAGE_NOT_RESIDENT = 0xffffffff;
 export const CLUSTER_META_BYTES = 80;
 export const MAX_CLUSTER_TRIS = 128;
 
@@ -34,14 +36,17 @@ export interface VgmHeader {
   sourceVertexCount: number;
   totalDagTriangles: number;
   maxPageBytes: number;
-  totalPageDeps: number;
+  totalGroups: number;
   aabbMin: Vec3;
   aabbMax: Vec3;
   aabbExtent: Vec3;
   clusterMetaOffset: number;
   pageTableOffset: number;
-  pageDepsOffset: number;
+  groupDirOffset: number;
+  groupDepsOffset: number;
   pageDataOffset: number;
+  totalGroupDeps: number;
+  rootGroupId: number;
 }
 
 export interface PageDirEntry {
@@ -50,17 +55,24 @@ export interface PageDirEntry {
   byteSize: number;
   clusterStart: number;
   clusterCount: number;
-  depOffset: number;
-  depCount: number;
   lodLevel: number;
-  deps: number[];
+  groups: number[]; // groups whose clusters live in this page
+}
+
+export interface GroupDirEntry {
+  groupId: number;
+  pageId: number;
+  parentGroups: number[]; // typically 1-2 parent groups!
+  childGroups: number[]; // reverse adjacency for instant O(1) activation propagation
+  lodLevel: number;
 }
 
 export interface VgmMetadata {
   assetId: string;
   header: VgmHeader;
-  clusterMetaBytes: Uint8Array; // Exact 80-byte-stride GPU-ready buffer
+  clusterMetaBytes: Uint8Array;
   pages: PageDirEntry[];
+  groups: GroupDirEntry[];
   rootPagesData: Map<number, Uint8Array>;
   lod0PageIds: number[];
   initialBytesDownloaded: number;
@@ -70,7 +82,7 @@ export function parseVgmMetaPrefix(assetId: string, buffer: ArrayBuffer): VgmMet
   const dv = new DataView(buffer);
   const magic = dv.getUint32(0, true);
   if (magic !== VGM_MAGIC) {
-    throw new Error(`Invalid .vgm magic: 0x${magic.toString(16)}`);
+    throw new Error(`Invalid .vgm v2 magic: 0x${magic.toString(16)}`);
   }
 
   const aabbMin: Vec3 = [
@@ -95,7 +107,7 @@ export function parseVgmMetaPrefix(assetId: string, buffer: ArrayBuffer): VgmMet
     sourceVertexCount: dv.getUint32(32, true),
     totalDagTriangles: dv.getUint32(36, true),
     maxPageBytes: dv.getUint32(40, true),
-    totalPageDeps: dv.getUint32(44, true),
+    totalGroups: dv.getUint32(44, true),
     aabbMin,
     aabbMax,
     aabbExtent: [
@@ -105,56 +117,70 @@ export function parseVgmMetaPrefix(assetId: string, buffer: ArrayBuffer): VgmMet
     ],
     clusterMetaOffset: Number(dv.getBigUint64(80, true)),
     pageTableOffset: Number(dv.getBigUint64(88, true)),
-    pageDepsOffset: Number(dv.getBigUint64(96, true)),
-    pageDataOffset: Number(dv.getBigUint64(104, true)),
+    groupDirOffset: Number(dv.getBigUint64(96, true)),
+    groupDepsOffset: Number(dv.getBigUint64(104, true)),
+    pageDataOffset: Number(dv.getBigUint64(112, true)),
+    totalGroupDeps: dv.getUint32(120, true),
+    rootGroupId: dv.getUint32(124, true),
   };
 
-  // Slice GPU-ready ClusterMeta table directly without CPU unpacking
   const clusterMetaByteLen = header.totalClusters * CLUSTER_META_BYTES;
   const clusterMetaBytes = new Uint8Array(buffer, header.clusterMetaOffset, clusterMetaByteLen);
 
-  // Read flat PageDeps u32 array
-  const flatDeps = new Uint32Array(
-    buffer,
-    header.pageDepsOffset,
-    header.totalPageDeps
-  );
-
-  // Parse PageDirectory entries
+  // Parse PageDirectory
   const pages: PageDirEntry[] = new Array(header.totalPages);
   const lod0PageIds: number[] = [];
-
   for (let i = 0; i < header.totalPages; i++) {
     const off = header.pageTableOffset + i * 32;
-    const depOffset = dv.getUint32(off + 20, true);
-    const depCount = dv.getUint32(off + 24, true);
     const lodLevel = dv.getUint32(off + 28, true);
-    const deps: number[] = new Array(depCount);
-    for (let d = 0; d < depCount; d++) {
-      deps[d] = flatDeps[depOffset + d];
-    }
     pages[i] = {
       pageId: i,
       byteOffset: Number(dv.getBigUint64(off, true)),
       byteSize: dv.getUint32(off + 8, true),
       clusterStart: dv.getUint32(off + 12, true),
       clusterCount: dv.getUint32(off + 16, true),
-      depOffset,
-      depCount,
       lodLevel,
-      deps,
+      groups: [],
     };
-    if (lodLevel === 0) {
-      lod0PageIds.push(i);
+    if (lodLevel === 0) lod0PageIds.push(i);
+  }
+
+  // Parse Per-Group Dependency DAG
+  const flatGroupDeps = new Uint32Array(buffer, header.groupDepsOffset, header.totalGroupDeps);
+  const groups: GroupDirEntry[] = new Array(header.totalGroups);
+  for (let g = 0; g < header.totalGroups; g++) {
+    const off = header.groupDirOffset + g * 16;
+    const pageId = dv.getUint32(off, true);
+    const depOff = dv.getUint32(off + 4, true);
+    const depCnt = dv.getUint32(off + 8, true);
+    const lodLevel = dv.getUint32(off + 12, true);
+    const parentGroups: number[] = new Array(depCnt);
+    for (let k = 0; k < depCnt; k++) {
+      parentGroups[k] = flatGroupDeps[depOff + k];
+    }
+    groups[g] = {
+      groupId: g,
+      pageId,
+      parentGroups,
+      childGroups: [],
+      lodLevel,
+    };
+    if (pageId < header.totalPages) {
+      pages[pageId].groups.push(g);
+    }
+  }
+  // Populate reverse parent -> child group links
+  for (let g = 0; g < header.totalGroups; g++) {
+    for (const pg of groups[g].parentGroups) {
+      groups[pg].childGroups.push(g);
     }
   }
 
-  // Extract root page(s) included in the prefix
+  // Extract root page(s) included in metadata prefix
   const rootPagesData = new Map<number, Uint8Array>();
   for (let r = 0; r < header.rootPageCount; r++) {
     const p = pages[r];
     if (p.byteOffset + p.byteSize <= buffer.byteLength) {
-      // Copy into standalone 4-byte-aligned buffer so the prefix buffer can be GC'd after GPU upload
       const copy = new Uint8Array(p.byteSize);
       copy.set(new Uint8Array(buffer, p.byteOffset, p.byteSize));
       rootPagesData.set(r, copy);
@@ -166,6 +192,7 @@ export function parseVgmMetaPrefix(assetId: string, buffer: ArrayBuffer): VgmMet
     header,
     clusterMetaBytes,
     pages,
+    groups,
     rootPagesData,
     lod0PageIds,
     initialBytesDownloaded: buffer.byteLength,
