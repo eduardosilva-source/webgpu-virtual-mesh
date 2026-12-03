@@ -85,7 +85,9 @@ interface SceneAssetGroup {
   lodCutoffsWgX: Uint32Array;
   lodCutoffsMaxErr: Float32Array;
   lodCutoffsMinLodBefore: Uint8Array;
+  maxParentErrBelowLod: Float32Array;
   maxWgForLod: Uint32Array;
+  shadowBucketOffsets: number[];
   totalClusterWgX: number;
   // GPU feedback buffers (written only by Main camera cull pass)
   groupReqBuf: GPUBuffer;
@@ -1332,6 +1334,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const blockMinLod = new Uint8Array(totalClusterWgX);
         blockMinLod.fill(31);
         const maxWgForLod = new Uint32Array(32);
+        const lodMaxParentErr = new Float32Array(32);
         const cmDv = new DataView(
           meta.clusterMetaBytes.buffer,
           meta.clusterMetaBytes.byteOffset,
@@ -1355,9 +1358,22 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (dR > localParentRad) localParentRad = dR;
           const b = ci >>> 6;
           if (pErr > blockMaxParentErr[b]) blockMaxParentErr[b] = pErr;
+          if (pErr < 1e20 && pErr > lodMaxParentErr[clLod]) lodMaxParentErr[clLod] = pErr;
           if (clLod < blockMinLod[b]) blockMinLod[b] = clLod;
           if (b + 1 > maxWgForLod[clLod]) maxWgForLod[clLod] = b + 1;
         }
+        // Exact per-LOD max parentError strictly below LOD L (immune to mixed-LOD workgroup blocks!)
+        const maxParentErrBelowLod = new Float32Array(32);
+        for (let l = 0; l < 31; l++) {
+          const prev = maxParentErrBelowLod[l];
+          const cur = lodMaxParentErr[l];
+          maxParentErrBelowLod[l + 1] = cur > prev ? cur : prev;
+        }
+        const shadowBucketOffsets: number[] = [];
+        if (cnt128 > 0) shadowBucketOffsets.push(48);
+        if (cnt112 > 0) shadowBucketOffsets.push(32);
+        if (cnt84 > 0) shadowBucketOffsets.push(16);
+        if (cnt48 > 0) shadowBucketOffsets.push(0);
         // Prefix min LOD: prefixMinLod[b] = min clLod across ALL clusters at cid < b*64!
         const prefixMinLod = new Uint8Array(totalClusterWgX + 1);
         prefixMinLod[0] = 31;
@@ -1474,7 +1490,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           lodCutoffsWgX,
           lodCutoffsMaxErr,
           lodCutoffsMinLodBefore,
+          maxParentErrBelowLod,
           maxWgForLod,
+          shadowBucketOffsets,
           totalClusterWgX,
           groupReqBuf,
           pageUseBuf,
@@ -2253,16 +2271,29 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     u32[55] = g.meta.header.totalClusters;
 
     const hasBypass = g.pool.hasBypassGroups();
+    const maxBypassedLod = hasBypass ? g.pool.dag.getMaxBypassedLod() : -1;
+    // Watertight non-bypassed shadow LOD cap: stop directional shadow refinement at `maxBypassedLod + 1`
+    // (always <= lowestRootLod, 100% physically resident/non-bypassed, ~2k-15k tris/asset — sharper than
+    // a dedicated shadow proxy!) so ghost-bypass never forces 24 shadow instances down to LOD 0!
+    const shadowStopLod =
+      isShadow && hasBypass && maxBypassedLod >= 0 && maxBypassedLod < g.meta.header.maxLodLevel && maxBypassedLod + 1 < 32
+        ? maxBypassedLod + 1
+        : 0;
+    const activeHasBypass = shadowStopLod > 0 ? false : hasBypass;
     u32[56] = frameIndex;
     u32[57] = visMode;
-    u32[58] = flags | (hasBypass ? 256 : 0);
+    u32[58] = flags | (activeHasBypass ? 256 : 0);
     u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
 
     u32[60] = g.instanceCount;
     u32[61] = g.pool.groupBitsWordOffset;
     u32[62] = g.meta.header.totalClusters;
     const isPos15 = ((g.meta.header.flags >>> 8) & 0x1f) === 15 ? 2 : 0;
-    u32[63] = (g.spec.hasUvs ? 1 : 0) | isPos15 | ((g.spec.materialClass & 0xff) << 8);
+    u32[63] =
+      (g.spec.hasUvs ? 1 : 0) |
+      isPos15 |
+      ((g.spec.materialClass & 0xff) << 8) |
+      ((shadowStopLod & 31) << 16);
 
     f[64] = g.spec.albedoTint[0];
     f[65] = g.spec.albedoTint[1];
@@ -2285,13 +2316,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Skips off-screen instances AND mathematically unreachable fine-LOD workgroups (zero false culls!).
     const doFrust = (flags & 1) !== 0;
     const fullWgX = g.totalClusterWgX;
+    const effectiveFullWgX = shadowStopLod > 0 ? Math.min(fullWgX, g.maxWgForLod[shadowStopLod]) : fullWgX;
     const useCompact = g.instanceCount <= 128 && fullWgX <= 0x7fff ? 1 : 0;
-    const forceMinWgX = hasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
-    const maxBypassedLod = hasBypass ? g.pool.dag.getMaxBypassedLod() : -1;
+    const forceMinWgX = activeHasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
     const canPackBypassBit = useCompact === 1;
     const cutWg = g.lodCutoffsWgX;
     const cutErr = g.lodCutoffsMaxErr;
     const cutMinLod = g.lodCutoffsMinLodBefore;
+    const maxErrBelowBypass =
+      activeHasBypass && maxBypassedLod + 1 < 32 ? g.maxParentErrBelowLod[maxBypassedLod + 1] : 1e30;
     const nCuts = cutWg.length;
     const sp = g.instanceWorldSpheres;
     const pRads = g.instanceParentRadii;
@@ -2299,31 +2332,43 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
     const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
 
-    // Per-instance cut-level bypass isolation: when an instance's exact coarse cutoff stays strictly
-    // above maxBypassedLod (cutMinLod[k] > maxBypassedLod), EVERY group it can reach is 100% resident
-    // (non-bypassed), so bit 15 = 0 disables forceMinWgX & isForceRefine for that distant/shadow instance!
+    // Exact per-instance LOD-level bypass isolation (immune to mixed-LOD workgroup blocks!):
+    // When maxParentErrBelowLod[maxBypassedLod + 1] * errFactor <= 0.995, NO bypassed group (lod <= maxBypassedLod)
+    // is mathematically reachable by this instance -> bit 15 = 0 disables forceMinWgX & isForceRefine cleanly!
     const computeInstWgXPacked = (i: number): number => {
-      const o = i * 4;
-      const dist = Math.hypot(sp[o] - ceX, sp[o + 1] - ceY, sp[o + 2] - ceZ) - pRads[i];
-      const minDist = dist > 0.08 ? dist : 0.08;
-      const errFactor = (mScales[i] * invThresh) / minDist;
+      let errFactor: number;
+      if (isShadow) {
+        // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale
+        errFactor = mScales[i] * invThresh;
+      } else {
+        const o = i * 4;
+        const dist = Math.hypot(sp[o] - ceX, sp[o + 1] - ceY, sp[o + 2] - ceZ) - pRads[i];
+        const minDist = dist > 0.08 ? dist : 0.08;
+        errFactor = (mScales[i] * invThresh) / minDist;
+      }
+      const bypassUnreachable =
+        !activeHasBypass || (canPackBypassBit && maxErrBelowBypass * errFactor <= 0.995);
       for (let k = 0; k < nCuts; k++) {
         if (cutErr[k] * errFactor <= 0.995) {
-          if (!hasBypass || (canPackBypassBit && cutMinLod[k] > maxBypassedLod)) {
-            return cutWg[k];
+          if (bypassUnreachable || (canPackBypassBit && cutMinLod[k] > maxBypassedLod)) {
+            return cutWg[k] < effectiveFullWgX ? cutWg[k] : effectiveFullWgX;
           }
           const w = cutWg[k] > forceMinWgX ? cutWg[k] : forceMinWgX;
           return canPackBypassBit ? w | 0x8000 : w;
         }
       }
-      return hasBypass && canPackBypassBit ? fullWgX | 0x8000 : fullWgX;
+      if (bypassUnreachable) {
+        const w = !activeHasBypass ? effectiveFullWgX : Math.min(effectiveFullWgX, g.maxWgForLod[maxBypassedLod + 1]);
+        return w;
+      }
+      return activeHasBypass && canPackBypassBit ? effectiveFullWgX | 0x8000 : effectiveFullWgX;
     };
 
     let visCount = 0;
     let maxWgX = 0;
     if (useCompact === 0) {
       visCount = g.instanceCount;
-      maxWgX = fullWgX;
+      maxWgX = effectiveFullWgX;
     } else if (!doFrust) {
       visCount = g.instanceCount;
       for (let i = 0; i < visCount; i++) {
@@ -2382,7 +2427,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     u32[108] = visCount;
     u32[109] = useCompact;
-    u32[110] = fullWgX;
+    u32[110] = effectiveFullWgX;
     u32[111] = isShadow ? 0 : g.globalInstOffset;
     return { visCount, maxWgX };
   }
@@ -2555,7 +2600,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         shadowFocus[1] + sunDir[1] * (shadowDepthRange * 0.5),
         shadowFocus[2] + sunDir[2] * (shadowDepthRange * 0.5),
       ];
-      shadowProjScale = (SHADOW_MAP_SIZE / (2.0 * shadowHalfExt)) * (shadowDepthRange * 0.5);
+      shadowProjScale = SHADOW_MAP_SIZE / (2.0 * shadowHalfExt); // exact orthographic shadow texels/meter!
     }
 
     // Determine whether this frame will read back telemetry BEFORE cullPass so non-feedback frames
@@ -2875,10 +2920,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (shadVisCounts[g.groupIndex] === 0) continue;
         const ctrlBase = CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES;
         shadowPass.setBindGroup(0, g.shadowDepthBG);
-        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + 48);
-        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + 32);
-        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + 16);
-        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase);
+        const buckets = g.shadowBucketOffsets;
+        for (let bi = 0; bi < buckets.length; bi++) {
+          shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + buckets[bi]);
+        }
       }
       shadowPass.end();
     }

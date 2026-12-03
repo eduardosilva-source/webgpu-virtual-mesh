@@ -20,7 +20,7 @@ struct SceneInstUniforms {
   aabbMinAndPageStride: vec4<f32>,       // xyz = local aabbMin, w = bitcast<f32>(pageStrideWords)
   aabbExtentAndTotalClusters: vec4<f32>, // xyz = local aabbExtent, w = bitcast<f32>(totalClusters)
   params0: vec4<u32>,                    // x = frameIndex, y = visMode, z = flags, w = maxVisible
-  params1: vec4<u32>,                    // x = instanceCount, y = groupBitsWordOffset, z = totalClusters, w = hasUvs | (pos15<<1) | (matClass<<8)
+  params1: vec4<u32>,                    // x = instanceCount, y = groupBitsWordOffset, z = totalClusters, w = hasUvs | (pos15<<1) | (matClass<<8) | (shadowStopLod<<16)
   matTintAndScale: vec4<f32>,            // xyz = albedoTint, w = triplanarScale
   matExtra: vec4<f32>,                   // x = roughnessScale, y = isShadowCull (1 or 0), z = nearPlane, w = bitcast<f32>(groupIndex)
   prevView: mat4x4<f32>,                 // previous-frame view matrix for GPU Hi-Z occlusion culling
@@ -487,33 +487,43 @@ fn cull_scene(
 
   // Hot 24B ClusterMeta read (parentSphere + parentError + lodAndGroup) + wave-uniform localCam!
   let hotBase = cid * 6u;
-  let psX = bitcast<f32>(clustersRaw[hotBase + 0u]);
-  let psY = bitcast<f32>(clustersRaw[hotBase + 1u]);
-  let psZ = bitcast<f32>(clustersRaw[hotBase + 2u]);
-  let psW = bitcast<f32>(clustersRaw[hotBase + 3u]);
   let parentErrRaw = bitcast<f32>(clustersRaw[hotBase + 4u]);
   let lodAndGroup = clustersRaw[hotBase + 5u];
   let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
   let ownLod = lodAndGroup & 0xFFu;
+  let shadowStopLod = (u.params1.w >> 16u) & 31u;
+  if (shadowStopLod > 0u && ownLod < shadowStopLod) { return; }
   let hasBypass = ((flags & 256u) != 0u) && (u.visInstMeta.y == 0u || (rawMaxWgX & 0x8000u) != 0u);
-  let isUniformScale = instances[instIdx].instInfo.z > 0.5;
+  let isUniformScale = !isShadow && (instances[instIdx].instInfo.z > 0.5);
   var lCam = vec3<f32>(0.0);
   if (isUniformScale) {
     let invSc2 = 1.0 / (sc * sc);
     let camD = cullCamPos - model[3].xyz;
     lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
   }
-  let parentSphere = vec4<f32>(psX, psY, psZ, psW);
   var parentErrPx: f32;
   if (parentErrRaw > 1e20) {
     parentErrPx = 1e20;
   } else if (parentErrRaw < 0.0) {
     parentErrPx = 0.0;
+  } else if (isShadow) {
+    // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale (0 sphere loads!)
+    parentErrPx = parentErrRaw * sc * projScale;
   } else if (isUniformScale) {
+    let psX = bitcast<f32>(clustersRaw[hotBase + 0u]);
+    let psY = bitcast<f32>(clustersRaw[hotBase + 1u]);
+    let psZ = bitcast<f32>(clustersRaw[hotBase + 2u]);
+    let psW = bitcast<f32>(clustersRaw[hotBase + 3u]);
     // Exact similarity transform (uniform scale, including reflections): ||M*p - E|| == sc * ||p - M^-1*E|| -> 0 mat4x4 muls!
-    let dist = max(length(parentSphere.xyz - lCam) - psW, 0.08 / sc);
+    let dist = max(length(vec3<f32>(psX, psY, psZ) - lCam) - psW, 0.08 / sc);
     parentErrPx = (parentErrRaw * projScale) / dist;
   } else {
+    let parentSphere = vec4<f32>(
+      bitcast<f32>(clustersRaw[hotBase + 0u]),
+      bitcast<f32>(clustersRaw[hotBase + 1u]),
+      bitcast<f32>(clustersRaw[hotBase + 2u]),
+      bitcast<f32>(clustersRaw[hotBase + 3u])
+    );
     let wParentSphere = transformSphereMat(parentSphere, model, sc);
     parentErrPx = projectError(parentErrRaw * sc, wParentSphere, cullCamPos, projScale);
   }
@@ -544,6 +554,8 @@ fn cull_scene(
     ownErrPx = 0.0;
   } else if (ownErrRaw > 1e20) {
     ownErrPx = 1e20;
+  } else if (isShadow) {
+    ownErrPx = ownErrRaw * sc * projScale;
   } else {
     let ownSphere = vec4<f32>(
       bitcast<f32>(clustersRaw[coldBase + 4u]),
@@ -559,7 +571,10 @@ fn cull_scene(
       ownErrPx = projectError(ownErrRaw * sc, wOwnSphere, cullCamPos, projScale);
     }
   }
-  let wantsFiner = (childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(childGroupId)));
+  let wantsFiner =
+    (childGroupId != INVALID_GROUP) &&
+    (shadowStopLod == 0u || ownLod > shadowStopLod) &&
+    ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(childGroupId)));
 
   var isFallback = false;
   if (isReady) {
@@ -1297,12 +1312,17 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let sunDir = clight.sunDirAndShadow.xyz;
 
   var surf: SceneSurface;
+  let dq1 = v1.qPos - v0.qPos;
+  let dq2 = v2.qPos - v0.qPos;
   if (hasUvs) {
     let uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
-    let dUvDx = clamp(v0.uv * db_dx.x + v1.uv * db_dx.y + v2.uv * db_dx.z, vec2<f32>(-0.25), vec2<f32>(0.25));
-    let dUvDy = clamp(v0.uv * db_dy.x + v1.uv * db_dy.y + v2.uv * db_dy.z, vec2<f32>(-0.25), vec2<f32>(0.25));
-    let dLpDx = (v0.qPos * db_dx.x + v1.qPos * db_dx.y + v2.qPos * db_dx.z) * aExtQ;
-    let dLpDy = (v0.qPos * db_dy.x + v1.qPos * db_dy.y + v2.qPos * db_dy.z) * aExtQ;
+    // Barycentric derivative identity (db.x + db.y + db.z == 0): cuts 1/3 of derivative FMAs!
+    let duv1 = v1.uv - v0.uv;
+    let duv2 = v2.uv - v0.uv;
+    let dUvDx = clamp(duv1 * db_dx.y + duv2 * db_dx.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+    let dUvDy = clamp(duv1 * db_dy.y + duv2 * db_dy.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+    let dLpDx = (dq1 * db_dx.y + dq2 * db_dx.z) * aExtQ;
+    let dLpDy = (dq1 * db_dy.y + dq2 * db_dy.z) * aExtQ;
     let dWpDx = (inst.model * vec4<f32>(dLpDx, 0.0)).xyz;
     let dWpDy = (inst.model * vec4<f32>(dLpDy, 0.0)).xyz;
 
@@ -1332,8 +1352,8 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let wPruned = select(vec3<f32>(0.0), wRaw, wRaw > vec3<f32>(0.015 * (wRaw.x + wRaw.y + wRaw.z)));
     let wSum = wPruned / max(wPruned.x + wPruned.y + wPruned.z, 1e-4);
     let ts = ru.matTintAndScale.w;
-    let dLpDx = clamp((v0.qPos * db_dx.x + v1.qPos * db_dx.y + v2.qPos * db_dx.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
-    let dLpDy = clamp((v0.qPos * db_dy.x + v1.qPos * db_dy.y + v2.qPos * db_dy.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
+    let dLpDx = clamp((dq1 * db_dx.y + dq2 * db_dx.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
+    let dLpDy = clamp((dq1 * db_dy.y + dq2 * db_dy.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
 
     // Explicit-grad dominant-axis triplanar pruning (skips 2-4 redundant 2K fetches per non-UV pixel!)
     var triDiffSrgb = vec3<f32>(0.0);
@@ -1363,8 +1383,10 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     surf = buildSceneTriplanarSurface(baseN, stoneGrain, triPerturb, cavity, cavPow, ru.matTintAndScale.xyz, ru.matExtra.x);
   }
 
-  let dNDx = v0.localNormal * db_dx.x + v1.localNormal * db_dx.y + v2.localNormal * db_dx.z;
-  let dNDy = v0.localNormal * db_dy.x + v1.localNormal * db_dy.y + v2.localNormal * db_dy.z;
+  let dn1 = v1.localNormal - v0.localNormal;
+  let dn2 = v2.localNormal - v0.localNormal;
+  let dNDx = dn1 * db_dx.y + dn2 * db_dx.z;
+  let dNDy = dn1 * db_dy.y + dn2 * db_dy.z;
   let normVar = 0.24 * (dot(dNDx, dNDx) + dot(dNDy, dNDy));
 
   // Evaluate GTAO & 5-tap PCF shadows AFTER vertex/barycentric temporaries die -> dramatically higher wave occupancy!
@@ -1389,8 +1411,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let val = 0.74 + 0.22 * (f32((h >> 24u) & 0xFFu) / 255.0);
     rgb = hsvToRgb(hue, sat, val) * ndl * mix(0.68, 1.05, cavity);
   } else if (visMode == 2u) {
-    let coldBase = ru.params1.z * 5u + vis.clusterId * 15u;
-    let lodLevel = rClustersRaw[coldBase + 14u] & 0xFFu;
+    let lodLevel = rClustersRaw[vis.clusterId * 6u + 5u] & 0xFFu;
     rgb = lodHeatmapColor(lodLevel) * ndl * mix(0.68, 1.05, cavity);
   } else if (visMode == 3u) {
     let dBary = max(abs(db_dx) + abs(db_dy), vec3<f32>(1e-5));
@@ -1400,7 +1421,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let wireCol = mix(vec3<f32>(0.22, 0.94, 1.0), vec3<f32>(1.0, 0.68, 0.20), derivMag);
     rgb = mix(pbrSrgb * 0.72, wireCol, edgeFactor * 0.78);
   } else if (visMode == 4u) {
-    let coldBase = ru.params1.z * 5u + vis.clusterId * 15u;
+    let coldBase = ru.params1.z * 6u + vis.clusterId * 14u;
     let pageId = rClustersRaw[coldBase + 10u] & 0xFFFFu;
     let loadFrame = rPageLoadFrames[pageId];
     let curFrame = ru.params0.x;
@@ -1457,7 +1478,7 @@ fn fs_scene_floor(in: FloorOut) -> @location(0) vec4<f32> {
   }
   let screenUv = clamp(in.clipPos.xy / max(clight.viewportAndVis.xy, vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
   let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
-  let sunDir = normalize(clight.sunDirAndShadow.xyz);
+  let sunDir = clight.sunDirAndShadow.xyz;
   let col = shadeSceneFloor(in.worldPos, in.clipPos.xy, diffSrgb, norRaw, gtao, sunDir, clight.camPosAndTime.w);
   return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
 }
@@ -1482,7 +1503,7 @@ fn fs_scene_sky(in: SkyOut) -> @location(0) vec4<f32> {
   let pNear = clight.invViewProj * vec4<f32>(in.ndc, 0.0, 1.0);
   let pFar  = clight.invViewProj * vec4<f32>(in.ndc, 1.0, 1.0);
   let dir = normalize((pFar.xyz / pFar.w) - (pNear.xyz / pNear.w));
-  let sunDir = normalize(clight.sunDirAndShadow.xyz);
+  let sunDir = clight.sunDirAndShadow.xyz;
   let skyLin = evalSceneSky(dir, sunDir, clight.camPosAndTime.w);
   if (clight.viewportAndVis.z > 0.5) {
     return vec4<f32>(pow(acesFilm(skyLin * 0.75), vec3<f32>(1.0 / 2.2)), 0.0);

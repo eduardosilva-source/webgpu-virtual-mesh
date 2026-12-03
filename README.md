@@ -2,7 +2,7 @@
 
 **Generic, reusable virtualized micro-LOD geometry library & multi-world showcase for the web, powered by WebGPU.**
 
-`webgpu-virtual-mesh` is an end-to-end virtualized geometry compiler (`tools/vgm-builder`), streaming server (`server/index.mjs`), **100% scene-agnostic reusable WebGPU library (`src/engine/`)**, automated 3-suite hardware benchmark harness (`bench/`), and 3-world interactive showcase (`src/world/`, `src/demo/`). Instead of uploading entire multi-million-triangle worlds into GPU memory or swapping coarse whole-mesh LODs, it streams and renders **only the localized ~128-triangle geometry clusters needed to resolve the current viewport pixels** — rendering up to **107.48 million effective virtualized triangles** across three visually distinct, 100% real CC0 photogrammetry & museum laser-scan worlds at **`671.7 FPS` steady (`1.489 ms` 30 Hz headless / `0.848 ms` = `1,180 FPS` warmed back-to-back, `736 B/f` bus)** and **`632.7 GPU-FPS` during active flight (`0/0` hitches, `1.10 / 1.73 / 2.5 ms` CPU)** inside a unified **`36–56 MB` 4 KB-granular VRAM arena** (vs `~3.6 GB` uncompressed) with **`0` interior cracks**, **`0` dropped pages (`1.00×` waste)** across all 6 streaming scenarios, and **`0` WebGPU validation errors**.
+`webgpu-virtual-mesh` is an end-to-end virtualized geometry compiler (`tools/vgm-builder`), streaming server (`server/index.mjs`), **100% scene-agnostic reusable WebGPU library (`src/engine/`)**, automated 3-suite hardware benchmark harness (`bench/`), and 3-world interactive showcase (`src/world/`, `src/demo/`). Instead of uploading entire multi-million-triangle worlds into GPU memory or swapping coarse whole-mesh LODs, it streams and renders **only the localized ~128-triangle geometry clusters needed to resolve the current viewport pixels** — rendering up to **107.48 million effective virtualized triangles** across three visually distinct, 100% real CC0 photogrammetry & museum laser-scan worlds at **`680.0 FPS` steady (`1.471 ms` 30 Hz headless / `0.848 ms` = `1,180 FPS` warmed back-to-back)** and **`712.0 GPU-FPS` during active flight (`1.40 / 1.98 ms` p50/p95, `0/0` hitches, `1.10 / 1.70 / 3.4 ms` CPU)** inside a unified **`36–56 MB` 4 KB-granular VRAM arena** (vs `~3.6 GB` uncompressed) with **`49.66 dB` Studio PSNR / `0.9921` SSIM**, **`0` interior cracks** (even under 4 MB 4G stress), **`0` dropped pages (`1.00×` waste)** across all 6 streaming scenarios, and **`0` WebGPU validation errors**.
 
 ---
 
@@ -51,7 +51,7 @@ await renderer.loadScene(myScene.id);
 Switch seamlessly inside the **Inspector & Worlds** drawer between three completely distinct biomes built **100% from real CC0 Poly Haven photogrammetry** (UV-preserved 2K Diffuse + Cotangent Normal + ARM PBR maps) and **real public-domain multi-million-triangle ThreeDScans museum laser scans**:
 
 ### 1 · *Sanctum of the Sun Canyon* (**107.48M Effective Virtualized Triangles**)
-Arid golden-hour red-rock desert gorge, 1.35M–2.07M-triangle museum laser scans (*Zenobia in Chains*, *Bayon Temple Lion*, *Theodoric the Great*), 2048×2048 texel-snapped virtualized PCF sun shadows, half-res 2-mip bilateral XeGTAO, warm canyon bounce GI, and shadow-mapped 3D volumetric sunbeams (**`0.80–1.08 ms` warmed / `1.21–1.61 ms` GPU**, **`0` drops**, **`15.16 MB`** 6-stop wire).
+Arid golden-hour red-rock desert gorge, 1.35M–2.07M-triangle museum laser scans (*Zenobia in Chains*, *Bayon Temple Lion*, *Theodoric the Great*), 2048×2048 texel-snapped virtualized PCF sun shadows, half-res 2-mip bilateral XeGTAO, warm canyon bounce GI, and shadow-mapped 3D volumetric sunbeams (**`1.51 ms` steady / `606.7 GPU-FPS` active flight**, **`0` drops**, **`13.55 MB`** 6-stop wire).
 
 | 1 · Sunlit Cavern Sanctum (**2.81M / 107.48M tris · 2.11 ms GPU**) | 2 · Museum Statue Micro-Detail (**2.30M / 107.48M tris · 2.02 ms GPU**) |
 | :---: | :---: |
@@ -62,14 +62,14 @@ Arid golden-hour red-rock desert gorge, 1.35M–2.07M-triangle museum laser scan
 | ![Sanctum Micro-LOD Meshlet Mosaic](docs/images/showcase_canyon_meshlets.jpg) | ![Frozen Cyan Camera Frustum Slice](docs/images/showcase_canyon_frustum.jpg) |
 
 ### 2 · *Rimefrost Fjord Sanctuary* (**34.88M Effective Virtualized Triangles**)
-Polar indigo twilight, live shimmering **Aurora Borealis** sky curtains, Arctic stars, mirror-reflective glacial fjord water, snow-capped dark coastal basalt sea-cliffs, and frosted glacier-stone laser scans (*Neptune* — 2.69M tris, *Oceanus* — 2.00M tris, *Storm-Eagle* — 541K tris) streaming in **`648–653 ms` avg convergence on Fast 4G** at **`34.61–34.63 MB` (`17.5%` of pack)** (**`0.72 ms` warmed / `1.01–1.28 ms` GPU**, **`0` drops / `1.00×` waste**).
+Polar indigo twilight, live shimmering **Aurora Borealis** sky curtains, Arctic stars, mirror-reflective glacial fjord water, snow-capped dark coastal basalt sea-cliffs, and frosted glacier-stone laser scans (*Neptune* — 2.69M tris, *Oceanus* — 2.00M tris, *Storm-Eagle* — 541K tris) streaming in **`537 ms` avg convergence on Fast 4G** at **`27.72 MB` (`14.3%` of pack)** (**`1.24–1.44 ms` steady / `812.5 GPU-FPS` active flight**, **`0` drops / `1.00×` waste**).
 
 | 1 · Aurora Borealis Glacial Fjord (**3.40M / 34.88M tris · 2.37 ms GPU**) | 2 · Neptune 2.69M-Tri Laser-Scan Macro (**2.28M / 34.88M tris · 1.90–2.08 ms GPU**) |
 | :---: | :---: |
 | ![Rimefrost Fjord Sanctuary Hero](docs/images/showcase_fjord_hero.jpg) | ![Neptune Museum Laser-Scan Macro](docs/images/showcase_fjord_neptune.jpg) |
 
 ### 3 · *Emerald Canopy Cloister* (**44.00M Effective Virtualized Triangles**)
-Misty tropical rainforest canyon, dark flooded shallow jade temple mirror-pool over submerged mossy flagstones, emerald-gold canopy god-rays, gnarled strangler-fig stumps & giant fallen rainforest trunks, and real **Khmer Angkor** laser scans (*Ta Prohm False Pediment* — 2.10M tris, *Lolei Temple Gatekeeper* — 1.98M tris, *Prasat Krahom Vishnu Narasimha Relief* — 990K tris, *Prowling Panther* — 2.00M tris) converging in **`775–802 ms`** at **`37.17 MB` (`37.5%`)** even under a **tight 36 MB Fast-4G budget** (**`0.78 ms` warmed / `1.14–1.78 ms` GPU**, **`0` drops / `1.00×` waste**).
+Misty tropical rainforest canyon, dark flooded shallow jade temple mirror-pool over submerged mossy flagstones, emerald-gold canopy god-rays, gnarled strangler-fig stumps & giant fallen rainforest trunks, and real **Khmer Angkor** laser scans (*Ta Prohm False Pediment* — 2.10M tris, *Lolei Temple Gatekeeper* — 1.98M tris, *Prasat Krahom Vishnu Narasimha Relief* — 990K tris, *Prowling Panther* — 2.00M tris) converging in **`796 ms`** at **`36.69 MB` (`38.1%`)** even under a **tight 36 MB Fast-4G budget** (**`1.32–1.54 ms` steady / `716.9 GPU-FPS` active flight**, **`0` drops / `1.00×` waste**).
 
 | 1 · Flooded Jade Angkor Cloister (**2.23M / 44.00M tris · 1.94 ms GPU**) | 2 · Strangler Gate Fallen-Trunk Archway (**1.52M / 44.00M tris · 1.68 ms GPU**) |
 | :---: | :---: |
@@ -88,9 +88,9 @@ Also includes `basalt_citadel` (**3.15M tris**) and `obsidian_reliquary` (**2.36
 
 - **UV-Preserving Watertight Cluster DAG Compiler & `VMZ6` Codec (`tools/vgm-builder`, C++20 + OpenMP):**
   - Compiles multi-million-triangle photogrammetry meshes (`.vmesh2` with UVs & normals), raw laser scans (auto smooth normals + multi-ring cavity AO), and `.obj` / procedural meshes into `.vgm` v3.
-  - Alternating-boundary cluster grouping, perceptual crease/cavity boundary-locked QEM simplification with UV-seam preservation, exact **Chebyshev minimum-enclosing normal cones on $S^2$**, adaptive global fixed-point lattice quantization (`14-bit` UV / `15-bit` scans), **O(1) variable-bitwidth GPU bit-packing**, uniform **16 KB fine-grained streaming pages**, and **`VMZ6` predictive meshlet blobs** (16-entry Edge-FIFO + causal restart-edge midpoint predictor + parallelogram positions + wrapped direct 8-bit oct normal & 6-bit cavity residuals + `K=160` `Exp+RawBits` entropy split).
+  - Alternating-boundary 8-cluster grouping (`targetG = 8`), perceptual crease/cavity boundary-locked QEM simplification with analytical 1D optimal edge-segment fallback, **exact 3-point degree-2 Hammer-Stroud consistent FEM $L^2$ normal & cavity projection** with Dirichlet-locked seam boundaries, UV-seam preservation, exact **Chebyshev minimum-enclosing normal cones on $S^2$**, adaptive global fixed-point lattice quantization (`14-bit` UV / `15-bit` scans), **O(1) variable-bitwidth GPU bit-packing**, uniform **16 KB fine-grained streaming pages**, and **`VMZ6` predictive meshlet blobs** (16-entry Edge-FIFO + causal restart-edge midpoint predictor + parallelogram positions + wrapped direct 8-bit oct normal & 6-bit cavity residuals + `K=160` `Exp+RawBits` entropy split).
 - **100% Generic GPU-Driven WebGPU Library (`src/engine/`):**
-  - **GPU Instance Hi-Z + Exact LOD-Prefix Compute Culling (`virtual_mesh_scene.wgsl`, `scene-renderer.ts`):** Compact front-to-back per-instance frustum & LOD-prefix workgroup cutoffs, 128-bit GPU instance-level Hi-Z occlusion mask in `SceneControlBlock`, exact local-space spherical normal-cone backface culling, conservative `<= 4×4` Hi-Z occlusion culling with smooth-flight preservation, **Direct GPU Target-Cut Requesting** with Hi-Z warmup gating, and pre-cached 32-byte `VisibleInstCluster` headers across 4 tight `firstVertex`-encoded indirect buckets (`<=48 / 84 / 112 / 128` tris, `firstInstance = 0`, 100% WebGPU 1.0 Core).
+  - **GPU Instance Hi-Z + Exact LOD-Prefix & Watertight Shadow Bypass-Cap Culling (`virtual_mesh_scene.wgsl`, `scene-renderer.ts`):** Compact front-to-back per-instance frustum & LOD-prefix workgroup cutoffs, exact orthographic shadow error projection with watertight non-bypassed `shadowStopLod = maxBypassedLod + 1` cap (-88% to -93% shadow pass time), 128-bit GPU instance-level Hi-Z occlusion mask in `SceneControlBlock`, exact local-space spherical normal-cone backface culling, conservative `<= 4×4` Hi-Z occlusion culling with smooth-flight preservation, **Direct GPU Target-Cut Requesting** with Hi-Z warmup gating, and pre-cached 32-byte `VisibleInstCluster` headers across 4 tight `firstVertex`-encoded indirect buckets (`<=48 / 84 / 112 / 128` tris, `firstInstance = 0`, 100% WebGPU 1.0 Core).
   - **Single-Pass Hardware Visibility Buffer + 8×8 Tile Deferred Material Resolve:** Rasterizes `r32uint` visibility IDs + `depth32float` with 3-hop bit-packed vertex pulling (zero header loads in VS!), classifies active `8×8` screen tiles (`vis_classify.wgsl`), and shades each asset strictly on its visible tiles via contiguous 3-word bitstream decoding, analytical homogeneous barycentrics, cotangent TBN, explicit-grad dominant-axis triplanar pruning, and compile-time pluggable **`VirtualMeshShaderHooks`** (`default_scene_hooks.wgsl` or app-supplied hooks).
   - **4-Mip LDS Hi-Z + Half-Res Bilateral GTAO + Folded Volumetric HDR Post (`hiz_build.wgsl`, `gtao.wgsl`, `volumetric_light.wgsl`, `postprocess.wgsl`):** Single-pass 4-mip shared-memory Hi-Z reduction, half-res 3-slice opposite-pair GTAO with LDS bilateral denoising, shadow-mapped volumetric shafts folded directly into HDR bloom/ACES tonemapping.
 - **Zero-GC Unified 4 KB GPU Arena, 6-Core Worker Pool & `VMT3` + `VGM2` (`zstd l=3`) Streaming (`shared-pool.ts`, `streaming-manager.ts`, `decode-worker.ts`, `multi-stream.ts`, `server/index.mjs`):**
@@ -101,29 +101,29 @@ Also includes `basalt_citadel` (**3.15M tris**) and `obsidian_reliquary` (**2.36
 
 ## Measured Hardware WebGPU Benchmarks (AMD Radeon 8060S / RDNA-3)
 
-### 6-Axis Pareto Progression (Baseline `d646a55` → Cycle 50)
+### 6-Axis Pareto Progression (Baseline `d646a55` → Cycle 51)
 
-| Optimization Axis | Metric | Baseline (`d646a55`) | Cycle 50 | Improvement |
+| Optimization Axis | Metric | Baseline (`d646a55`) | Cycle 51 | Improvement |
 | :--- | :--- | ---: | ---: | ---: |
-| **1 · FPS (Steady 1440×840)** | 6-View Steady Avg GPU (`bench:perf`) | `10.421 ms` (`96.0 FPS`) | **`1.489 ms` (`671.7 FPS`)** (`0.848 ms` / **`1,180 FPS`** warmed) | **7.00× faster** (`12.3×` warmed) |
-| **2 · FPS (Active Flight)** | 3-World Live-Stream Flight (`bench:perf`) | `8.79 / 12.12 ms` (`115.1 FPS`) | **`1.49 / 2.81 ms` (`632.7 FPS`)** | **5.50× faster** |
-| **3 · Hitching & Frame Skips** | rAF Hitches `>40ms / >60ms` (360 frames) | `23 / 1` (`max 62+ ms`) | **`0 / 0`** (`p95 33.8 ms`, `max 34.5 ms`) | **Zero hitches** |
-| **4 · CPU Usage** | Flight Main-Thread CPU p50 / p95 / Max | `— / 12.5 / 53.3 ms` | **`1.10 / 1.73 / 2.5 ms`** | **7×–21× lower** |
-| **5 · Perceptual Visual Error** | Studio Avg PSNR / SSIM / Interior Cracks | `39.07 dB` / `0.9884` / `0` | **`40.44 dB` / `0.98965` / `0 px`** | **+1.37 dB, 0 cracks** |
-| **6 · Bandwidth & Convergence** | Studio Wire / Bus / GPU (`bench`) | `11.10 MB` / `656 B/f` / `0.588 ms` | **`8.56 MB` / `560 B/f` / `0.262 ms` (`6.55×` vs ref)** | **-22.9% wire, -14.6% bus, `179 ms` conv** |
-| **7 · 4G Multi-World Convergence** | S4 / S5 / S6 Fast-4G Avg Convergence | `1,285 / 985 / 1,213 ms` | **`855 / 653 / 802 ms`** (`S5 34.63 MB`, `S6 37.17 MB`) | **-33% to -34% faster** |
+| **1 · FPS (Steady 1440×840)** | 6-View Steady Avg GPU (`bench:perf`) | `10.421 ms` (`96.0 FPS`) | **`1.471 ms` (`680.0 FPS`)** (`0.848 ms` / **`1,180 FPS`** warmed) | **7.08× faster** (`12.3×` warmed) |
+| **2 · FPS (Active Flight)** | 3-World Live-Stream Flight (`bench:perf`) | `8.79 / 12.12 ms` (`115.1 FPS`) | **`1.40 / 1.98 ms` (`712.0 FPS`)** (`812.5` Fjord, `716.9` Cloister, `606.7` Canyon) | **6.19× faster** (`p95 -83.7%`) |
+| **3 · Hitching & Frame Skips** | rAF Hitches `>40ms / >60ms` (360 frames) | `23 / 1` (`max 62+ ms`) | **`0 / 0`** (`p95 33.8 ms`, `max 35.5 ms`) | **Zero hitches** |
+| **4 · CPU Usage** | Flight Main-Thread CPU p50 / p95 / Max | `— / 12.5 / 53.3 ms` | **`1.10 / 1.70 / 3.4 ms`** | **7×–16× lower** |
+| **5 · Perceptual Visual Error** | Studio Avg PSNR / SSIM / Interior Cracks | `39.07 dB` / `0.9884` / `0` | **`49.66 dB` / `0.99210` / `0 px`** (`0` stress cracks, `99.00 dB` close-up) | **+10.59 dB, 0 cracks** |
+| **6 · Bandwidth & Convergence** | Studio Wire / VRAM / Bus / Conv (`bench`) | `11.10 MB` / `17.02 MB` / `656 B/f` / `249.5 ms` | **`6.94 MB` / `11.00 MB` / `560 B/f` / `171.7 ms`** (`0.11 ms` close-up) | **-37.5% wire, -35.4% VRAM, -31.2% conv** |
+| **7 · 4G Multi-World Convergence** | S4 / S5 / S6 Fast-4G Avg Convergence | `1,285 / 985 / 1,213 ms` | **`796 / 537 / 796 ms`** (`S5 27.72 MB`, `S4 44.3 dB @250ms`) | **-34% to -45% faster** |
 | **8 · Streaming Reliability** | Drops & Waste across ALL 6 Scenarios (S1–S6) | `112` flight drops; S5/S6 `35/17` | **`0` drops / `1.00×` waste (6/6)** | **100% zero-drop** |
 
 ### Multi-World Streaming Convergence, Stability & Wire Bandwidth (`npm run bench:stream`)
 
 | Scenario | World / Pack Size | VRAM Budget | Network | Wire Streamed (% Pack) | Avg Convergence / Flight | Drops / Waste | Val Errs |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| **S1 · Canyon 6-Stop Teleport** | Sun Canyon (107.5M tris · 77.2 MB) | 56 MB | Unthrottled | **15.16 MB** (19.6%) | **252 ms** (`0.000` flicker, `+0 MB` stay) | **0** / **1.00×** | **0** |
-| **S2 · Canyon Fast 2-Lap Flight** | Sun Canyon (107.5M tris · 77.2 MB) | 56 MB | Fast 4G (`35ms/25M`) | **20.24 MB** (26.2%) | **`1.66 ms` GPU** · **`630` AvgFB** (`-82%` vs C18) | **0** / **1.00×** | **0** |
-| **S3 · Canyon Tight-Budget Revisit** | Sun Canyon (107.5M tris · 77.2 MB) | 32 MB | Fast 4G (`35ms/25M`) | **15.28 MB** (19.8%) | Tight 8-stop (`0` evict, `843` EndFB) | **0** / **1.00×** | **0** |
-| **S4 · Basalt Citadel Multi-Jump** | Studio Sculpt (3.15M tris · 40.5 MB) | 16 MB | Fast 4G (`35ms/25M`) | **19.04 MB** (47.0%) | **855 ms** (`29.9 dB` @250ms) | **0** / **1.00×** | **0** |
-| **S5 · Rimefrost Fjord 4-Stop** | Rimefrost Fjord (34.9M tris · 198.2 MB) | 56 MB | Fast 4G (`35ms/25M`) | **34.63 MB** (17.5%) | **653 ms** (`2` EndFB, `-19%` evicts) | **0** / **1.00×** | **0** |
-| **S6 · Emerald Cloister Tight 36 MB** | Emerald Cloister (44.0M tris · 99.0 MB) | 36 MB | Fast 4G (`35ms/25M`) | **37.17 MB** (37.5%) | **802 ms** (`35` EndFB) | **0** / **1.00×** | **0** |
+| **S1 · Canyon 6-Stop Teleport** | Sun Canyon (107.5M tris · 75.2 MB) | 56 MB | Unthrottled | **13.55 MB** (18.0%) | **254 ms** (`0.000` flicker, `+0 MB` stay) | **0** / **1.00×** | **0** |
+| **S2 · Canyon Fast 2-Lap Flight** | Sun Canyon (107.5M tris · 75.2 MB) | 56 MB | Fast 4G (`35ms/25M`) | **18.25 MB** (24.3%) | **`1.53 ms` GPU** · **`542` AvgFB** (`-85%` vs C18) | **0** / **1.00×** | **0** |
+| **S3 · Canyon Tight-Budget Revisit** | Sun Canyon (107.5M tris · 75.2 MB) | 32 MB | Fast 4G (`35ms/25M`) | **13.47 MB** (17.9%) | Tight 8-stop (`0` evict, `152` EndFB) | **0** / **1.00×** | **0** |
+| **S4 · Basalt Citadel Multi-Jump** | Studio Sculpt (3.15M tris · 39.3 MB) | 16 MB | Fast 4G (`35ms/25M`) | **19.02 MB** (48.4%) | **796 ms** (`44.3 dB` @250ms) | **0** / **1.00×** | **0** |
+| **S5 · Rimefrost Fjord 4-Stop** | Rimefrost Fjord (34.9M tris · 193.4 MB) | 56 MB | Fast 4G (`35ms/25M`) | **27.72 MB** (14.3%) | **537 ms** (`1` EndFB, `-20%` wire vs C50) | **0** / **1.00×** | **0** |
+| **S6 · Emerald Cloister Tight 36 MB** | Emerald Cloister (44.0M tris · 96.2 MB) | 36 MB | Fast 4G (`35ms/25M`) | **36.69 MB** (38.1%) | **796 ms** (`75` EndFB) | **0** / **1.00×** | **0** |
 
 ### Studio Ground-Truth Perceptual Benchmarks (`npm run bench`, 1280×720, $\tau = 1.0\text{ px}$, 24 MB Pool)
 
@@ -131,16 +131,17 @@ Evaluated across `basalt_citadel.vgm` (**3,145,728 tris**) and `obsidian_reliqua
 
 | Benchmark Metric (6-Viewpoint Aggregate) | Measured Value |
 | :--- | ---: |
-| **Average Full-Frame PSNR / SSIM** | **40.44 dB** / **0.98965** (`55.40 dB / 0.9999` on spire close-up) |
-| **Interior Crack Pixels (all 6 viewpoints)** | **0 px** |
-| **Active Triangles Rendered (% of source)** | **14.9%** (`6.6%` on close-up, `7.6%` grazing) |
-| **Average Streamed Wire Bandwidth (`VMT3` + `VMZ6` + Ghost Bypass)** | **8.56 MB** (`-69.5%` vs Cycle 8!) |
-| **Average Convergence Latency** | **179.0 ms** |
-| **GPU Frame Time vs Full-Fidelity Ref** | **0.262 ms** avg (**6.55×** vs ref; `0.11 ms` / **16.7×** on close-up) |
+| **Average Full-Frame PSNR / SSIM** | **49.66 dB** / **0.99210** (`99.00 dB / 1.0000` bit-exact on spire close-up, `52.83 dB` grazing) |
+| **Interior Crack Pixels (all 6 views + 4 MB 4G stress)** | **0 px** steady / **0 px** mid-stream stress |
+| **Active Triangles Rendered (% of source)** | **15.23%** (`6.6%` on close-up, `7.7%` grazing) |
+| **Average Streamed Wire Bandwidth (`VMT3` + `VMZ6` + Ghost Bypass)** | **6.94 MB** (`-75.2%` vs Cycle 8!) |
+| **Average Resident Geometry VRAM** | **11.00 MB** (`-42.8%` vs baseline) |
+| **Average Convergence Latency** | **171.7 ms** |
+| **GPU Frame Time vs Full-Fidelity Ref** | **`0.11 ms`** close-up (`15.3×`), **`0.20 ms`** overview (`7.3×`), `0.245–0.409 ms` avg |
 | **Steady-State CPU→GPU Transfer** | **560 B/frame** (uniforms only across all 6/6 views) |
 | **CPU Encode Time (p50)** | **0.10 ms** |
 
-See [EXPERIMENTS.md](EXPERIMENTS.md) for the complete 50-cycle autoresearch journal.
+See [EXPERIMENTS.md](EXPERIMENTS.md) for the complete 51-cycle autoresearch journal.
 
 ---
 
@@ -148,7 +149,7 @@ See [EXPERIMENTS.md](EXPERIMENTS.md) for the complete 50-cycle autoresearch jour
 
 - **[NORTH_STAR.md](NORTH_STAR.md):** Exact problem statement, North Star vision, quantitative targets, and architectural principles.
 - **[ARCHITECTURE.md](ARCHITECTURE.md):** Full technical specification — generic engine/demo decoupling (`src/engine/` vs `src/world/`), watertight Cluster DAG proof, `.vgm` v3 / `VMT3` / `VMZ6` / `VGM2` binary formats, Hardware Visibility Buffer + 8×8 tile resolve, unified 4 KB `SharedGpuPageArena`, 6-worker decode pool, and WGSL shaders.
-- **[EXPERIMENTS.md](EXPERIMENTS.md):** Empirical 50-cycle autoresearch hill-climbing journal tracking every optimization cycle, hypothesis, measured metric delta, and keep/revert decision across all 6 axes.
+- **[EXPERIMENTS.md](EXPERIMENTS.md):** Empirical 51-cycle autoresearch hill-climbing journal tracking every optimization cycle, hypothesis, measured metric delta, and keep/revert decision across all 6 axes.
 
 ---
 

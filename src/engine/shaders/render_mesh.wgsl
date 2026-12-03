@@ -103,44 +103,68 @@ fn decodeClusterVertex(vis: VisibleCluster, triIdx: u32, corner: u32) -> Decoded
   let dMask = (1u << triDeltaBits) - 1u;
   let localVert = v0 + select(0u, (tRaw >> dShift) & dMask, corner != 0u);
 
-  // O(1) per-cluster variable-bitwidth vertex decode on exact global lattice (3-word max load)
+  // Single-burst contiguous 2/3-word vertex decode (eliminates redundant pagePool loads for normal+cavity
+  // and eliminates both per-vertex FP divisions on standard 8-bit oct normal / 6-bit cavity!)
   let bxy = bx + by;
   let posBits = bxy + bz;
   let ncBits = 2u * norBits + cavBits;
   let vertBits = posBits + ncBits;
-  var vBitPos = localVert * vertBits;
+  let vBitPos = localVert * vertBits;
 
-  // bx <= 15, by <= 15 -> bx + by <= 30 <= 32 ALWAYS: single 64-bit load unpacks gx & gy unconditionally,
-  // and +1 tail word unpacks gz ONLY when posBits > 32.
   let pWIdx = dataBaseWord + (vBitPos >> 5u);
   let pBitOff = vBitPos & 31u;
   let pw0 = pagePool[pWIdx];
   let pw1 = pagePool[pWIdx + 1u];
+  let totalSpan = pBitOff + vertBits;
+  var pw2 = 0u;
+  if (totalSpan > 64u) {
+    pw2 = pagePool[pWIdx + 2u];
+  }
+  var pw3 = 0u;
+  if (totalSpan > 96u) {
+    pw3 = pagePool[pWIdx + 3u];
+  }
   let pRShift = (32u - pBitOff) & 31u;
-  let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
-  let gx = minX + (pLo & ((1u << bx) - 1u));
-  let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
-  var gzRaw = pLo >> bxy;
+  let nzOff = pBitOff != 0u;
+  let q0 = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, nzOff);
+  let q1 = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, nzOff);
+  let q2 = (pw2 >> pBitOff) | select(0u, pw3 << pRShift, nzOff);
+
+  let gx = minX + (q0 & ((1u << bx) - 1u));
+  let gy = minY + ((q0 >> bx) & ((1u << by) - 1u));
+  var gzRaw = q0 >> bxy;
   if (posBits > 32u) {
-    let pw2 = pagePool[pWIdx + 2u];
-    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
-    gzRaw = gzRaw | (pHi << (32u - bxy));
+    gzRaw = gzRaw | (q1 << (32u - bxy));
   }
   let gz = minZ + (gzRaw & ((1u << bz) - 1u));
-  vBitPos += posBits;
 
-  let ncRaw = readPoolU32(dataBaseWord, vBitPos);
+  var ncRaw: u32;
+  if (posBits < 32u) {
+    ncRaw = (q0 >> posBits) | select(0u, q1 << ((32u - posBits) & 31u), posBits != 0u);
+  } else {
+    let ps = posBits - 32u;
+    ncRaw = (q1 >> ps) | select(0u, q2 << ((32u - ps) & 31u), ps != 0u);
+  }
   let nMask = (1u << norBits) - 1u;
   let nxQ = ncRaw & nMask;
   let nyQ = (ncRaw >> norBits) & nMask;
-  let nBias = f32(1u << (norBits - 1u));
-  let invNScale = 1.0 / (nBias - 1.0);
-  let ox = (f32(nxQ) - nBias) * invNScale;
-  let oy = (f32(nyQ) - nBias) * invNScale;
+  var ox: f32;
+  var oy: f32;
+  if (norBits == 8u) {
+    ox = f32(nxQ) * (1.0 / 127.0) - (128.0 / 127.0);
+    oy = f32(nyQ) * (1.0 / 127.0) - (128.0 / 127.0);
+  } else {
+    let nBias = f32(1u << (norBits - 1u));
+    let invNScale = 1.0 / (nBias - 1.0);
+    ox = (f32(nxQ) - nBias) * invNScale;
+    oy = (f32(nyQ) - nBias) * invNScale;
+  }
   let worldNormal = decodeOctNormal(ox, oy);
 
   var cavity = 1.0;
-  if (cavBits > 0u) {
+  if (cavBits == 6u) {
+    cavity = f32((ncRaw >> (2u * norBits)) & 63u) * (1.0 / 63.0);
+  } else if (cavBits > 0u) {
     let cavMax = f32((1u << cavBits) - 1u);
     cavity = f32((ncRaw >> (2u * norBits)) & ((1u << cavBits) - 1u)) / cavMax;
   }
@@ -254,11 +278,11 @@ fn evalStudioLight(
   F0: vec3<f32>,
   oneMinusF0: vec3<f32>,
   diffColor: vec3<f32>,
-  a2: f32,
+  a2OverPi: f32,
   a2Minus1: f32,
   k: f32,
   oneMinusK: f32,
-  invDenomV: f32
+  quarterInvDenomV: f32
 ) -> vec3<f32> {
   let NdotL = dot(N, L);
   if (NdotL <= 0.0) {
@@ -268,8 +292,8 @@ fn evalStudioLight(
   let NdotH = max(dot(N, H), 0.0);
   let VdotH = max(dot(V, H), 0.0);
   let denomD = NdotH * NdotH * a2Minus1 + 1.0;
-  let D = a2 / (3.14159265 * denomD * denomD + 1e-5);
-  let vis = (0.25 * invDenomV) / (NdotL * oneMinusK + k);
+  let D = a2OverPi / (denomD * denomD + 3.1830989e-6);
+  let vis = quarterInvDenomV / (NdotL * oneMinusK + k);
   let f1 = 1.0 - VdotH;
   let f2 = f1 * f1;
   let F = F0 + oneMinusF0 * (f2 * f2 * f1);
@@ -309,11 +333,12 @@ fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
   let NdotV = max(dot(N, V), 0.001);
   let a = roughness * roughness;
   let a2 = a * a;
+  let a2OverPi = a2 * 0.318309886;
   let a2Minus1 = a2 - 1.0;
   let rPlus1 = roughness + 1.0;
   let k = (rPlus1 * rPlus1) * 0.125;
   let oneMinusK = 1.0 - k;
-  let invDenomV = 1.0 / (NdotV * oneMinusK + k);
+  let quarterInvDenomV = 0.25 / (NdotV * oneMinusK + k);
 
   // Pre-normalized 3-point studio light directions
   let L1 = vec3<f32>(0.74342767, 0.56259391, 0.36166751);
@@ -324,9 +349,9 @@ fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
   let C3 = vec3<f32>(0.48, 0.32, 0.24);
 
   let lo =
-    evalStudioLight(N, V, L1, C1, F0, oneMinusF0, diffColor, a2, a2Minus1, k, oneMinusK, invDenomV) +
-    evalStudioLight(N, V, L2, C2, F0, oneMinusF0, diffColor, a2, a2Minus1, k, oneMinusK, invDenomV) +
-    evalStudioLight(N, V, L3, C3, F0, oneMinusF0, diffColor, a2, a2Minus1, k, oneMinusK, invDenomV);
+    evalStudioLight(N, V, L1, C1, F0, oneMinusF0, diffColor, a2OverPi, a2Minus1, k, oneMinusK, quarterInvDenomV) +
+    evalStudioLight(N, V, L2, C2, F0, oneMinusF0, diffColor, a2OverPi, a2Minus1, k, oneMinusK, quarterInvDenomV) +
+    evalStudioLight(N, V, L3, C3, F0, oneMinusF0, diffColor, a2OverPi, a2Minus1, k, oneMinusK, quarterInvDenomV);
 
   let skyMix = 0.5 + 0.5 * N.y;
   let hemiCol = mix(vec3<f32>(0.035, 0.042, 0.058), vec3<f32>(0.14, 0.22, 0.36), skyMix);

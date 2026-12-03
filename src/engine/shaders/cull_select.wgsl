@@ -237,8 +237,12 @@ fn isOccludedByHiZ(sphere: vec4<f32>, viewMat: mat4x4<f32>, projMat: mat4x4<f32>
 
   let rectW = (uvMaxX - uvMinX) * f32(hizW0);
   let rectH = (uvMaxY - uvMinY) * f32(hizH0);
-  // ceil(log2(R/3)) guarantees (x1-x0) <= 3 and (y1-y0) <= 3: 1 full mip sharper than 2x2/3x3 on 50% of sizes!
-  let mip = u32(clamp(ceil(log2(max(max(rectW, rectH) * (1.0 / 3.0), 1.0))), 0.0, f32(maxMip)));
+  // ceil(log2(R/3)) guarantees (x1-x0) <= 3 and (y1-y0) <= 3; skip log2 SFU when <= 3px!
+  let maxRect = max(rectW, rectH);
+  var mip = 0u;
+  if (maxRect > 3.0) {
+    mip = u32(clamp(ceil(log2(maxRect * (1.0 / 3.0))), 1.0, f32(maxMip)));
+  }
 
   let mipW = max(1u, hizW0 >> mip);
   let mipH = max(1u, hizH0 >> mip);
@@ -247,22 +251,28 @@ fn isOccludedByHiZ(sphere: vec4<f32>, viewMat: mat4x4<f32>, projMat: mat4x4<f32>
   let y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
   let y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
 
-  // 4-corner monotone early-out + full bounded <=4x4 interior verification!
-  let d00 = textureLoad(hizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
-  let d10 = textureLoad(hizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
-  let d01 = textureLoad(hizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
-  let d11 = textureLoad(hizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
-  let maxCornerDepth = max(max(d00, d10), max(d01, d11));
-  if (ndcZMin <= (maxCornerDepth + 0.00003)) {
+  // Monotone 1-tap early-out + parallel 3-corner + bounded <=4x4 interior verification!
+  let mipI = i32(mip);
+  let d00 = textureLoad(hizTex, vec2<i32>(i32(x0), i32(y0)), mipI).r;
+  if (ndcZMin <= (d00 + 0.00003)) {
     return false;
   }
-  if ((x1 - x0) > 1u || (y1 - y0) > 1u) {
-    for (var y = y0; y <= y1; y = y + 1u) {
-      for (var x = x0; x <= x1; x = x + 1u) {
-        if ((x == x0 || x == x1) && (y == y0 || y == y1)) { continue; }
-        let d = textureLoad(hizTex, vec2<i32>(i32(x), i32(y)), i32(mip)).r;
-        if (ndcZMin <= (d + 0.00003)) {
-          return false;
+  if (x0 != x1 || y0 != y1) {
+    let d10 = textureLoad(hizTex, vec2<i32>(i32(x1), i32(y0)), mipI).r;
+    let d01 = textureLoad(hizTex, vec2<i32>(i32(x0), i32(y1)), mipI).r;
+    let d11 = textureLoad(hizTex, vec2<i32>(i32(x1), i32(y1)), mipI).r;
+    let maxCornerDepth = max(max(d10, d01), d11);
+    if (ndcZMin <= (maxCornerDepth + 0.00003)) {
+      return false;
+    }
+    if ((x1 - x0) > 1u || (y1 - y0) > 1u) {
+      for (var y = y0; y <= y1; y = y + 1u) {
+        for (var x = x0; x <= x1; x = x + 1u) {
+          if ((x == x0 || x == x1) && (y == y0 || y == y1)) { continue; }
+          let d = textureLoad(hizTex, vec2<i32>(i32(x), i32(y)), mipI).r;
+          if (ndcZMin <= (d + 0.00003)) {
+            return false;
+          }
         }
       }
     }
