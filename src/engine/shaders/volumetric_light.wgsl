@@ -40,7 +40,8 @@ fn ign(p: vec2<f32>) -> f32 {
 
 fn henyeyGreenstein(cosTheta: f32, g: f32) -> f32 {
   let g2 = g * g;
-  return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.05), 1.5));
+  let denom = max(1.0 + g2 - 2.0 * g * cosTheta, 0.05);
+  return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
 }
 
 @fragment
@@ -49,17 +50,15 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let fc = clamp(vec2<i32>(in.uv * vec2<f32>(fullSize)), vec2<i32>(0), fullSize - vec2<i32>(1));
   let depth = textureLoad(depthTex, fc, 0);
 
-  let pNear = vp.invViewProj * vec4<f32>(in.ndc, 0.0, 1.0);
-  let pHit  = vp.invViewProj * vec4<f32>(in.ndc, min(depth, 0.99995), 1.0);
-  let worldNear = pNear.xyz / pNear.w;
-  let worldHit  = pHit.xyz / pHit.w;
+  let pHit = vp.invViewProj * vec4<f32>(in.ndc, min(depth, 0.99995), 1.0);
+  let worldHit = pHit.xyz / pHit.w;
 
   let rayVec = worldHit - vp.camPosAndTime.xyz;
   let hitDist = length(rayVec);
   let rayDir = rayVec / max(hitDist, 1e-4);
   let marchDist = min(hitDist, vp.resInfo.z);
 
-  let sunDir = normalize(vp.sunDirAndStrength.xyz);
+  let sunDir = vp.sunDirAndStrength.xyz;
   let cosTheta = dot(rayDir, sunDir);
   // Crisp anisotropic desert dust forward scattering (zero uniform milky veil over shadowed cavern rock!)
   let phase = henyeyGreenstein(cosTheta, 0.68) * 1.55 + 0.07;
@@ -74,33 +73,56 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let sDir = (vp.shadowViewProj * vec4<f32>(rayDir * dt, 0.0)).xyz;
   let uvCam = vec3<f32>(sCam.x * 0.5 + 0.5, 0.5 - sCam.y * 0.5, sCam.z - 0.0008);
   let uvDir = vec3<f32>(sDir.x * 0.5, -sDir.y * 0.5, sDir.z);
-  var suvPos = uvCam + uvDir * jitter;
+  let suv0 = uvCam + uvDir * jitter;
   let wStep = rayDir * dt;
-  var wp = vp.camPosAndTime.xyz + wStep * jitter;
+  let wp0 = vp.camPosAndTime.xyz + wStep * jitter;
 
-  var accum = 0.0;
-  for (var i: i32 = 0; i < numSteps; i = i + 1) {
-    if (
-      suvPos.x >= 0.005 && suvPos.x <= 0.995 &&
-      suvPos.y >= 0.005 && suvPos.y <= 0.995 &&
-      suvPos.z >= 0.0 && suvPos.z <= 1.0
-    ) {
-      let lit = textureSampleCompareLevel(
-        shadowMapTex,
-        shadowCmpSampler,
-        suvPos.xy,
-        suvPos.z
-      );
-      if (lit > 0.001) {
-        let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
-        var zoneBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
-        if (themeId == 1) {
-          zoneBoost = 0.58 + 0.65 * exp(-max(wp.y, 0.0) * 0.08);
-        } else if (themeId == 2) {
-          zoneBoost = 0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z);
-        }
-        accum += lit * hDens * zoneBoost;
+  // Analytically clip step interval [0..numSteps-1] to the shadow box [0.005..0.995]x[0.005..0.995]x[0..1]
+  // -> skips out-of-box iterations with ZERO per-step bounds checks inside the loop!
+  let bMin = vec3<f32>(0.005, 0.005, 0.0);
+  let bMax = vec3<f32>(0.995, 0.995, 1.0);
+  var tLo = 0.0;
+  var tHi = f32(numSteps - 1);
+  for (var ax = 0; ax < 3; ax = ax + 1) {
+    let d = uvDir[ax];
+    let o = suv0[ax];
+    if (abs(d) < 1e-7) {
+      if (o < bMin[ax] || o > bMax[ax]) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
       }
+    } else {
+      let invD = 1.0 / d;
+      let t0 = (bMin[ax] - o) * invD;
+      let t1 = (bMax[ax] - o) * invD;
+      tLo = max(tLo, min(t0, t1));
+      tHi = min(tHi, max(t0, t1));
+    }
+  }
+  let iStart = max(0, i32(ceil(tLo)));
+  let iEnd = min(numSteps - 1, i32(floor(tHi)));
+  if (iStart > iEnd) {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  }
+
+  var suvPos = suv0 + uvDir * f32(iStart);
+  var wp = wp0 + wStep * f32(iStart);
+  var accum = 0.0;
+  for (var i: i32 = iStart; i <= iEnd; i = i + 1) {
+    let lit = textureSampleCompareLevel(
+      shadowMapTex,
+      shadowCmpSampler,
+      suvPos.xy,
+      suvPos.z
+    );
+    if (lit > 0.001) {
+      let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
+      var zoneBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
+      if (themeId == 1) {
+        zoneBoost = 0.58 + 0.65 * exp(-max(wp.y, 0.0) * 0.08);
+      } else if (themeId == 2) {
+        zoneBoost = 0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z);
+      }
+      accum += lit * hDens * zoneBoost;
     }
     suvPos += uvDir;
     wp += wStep;

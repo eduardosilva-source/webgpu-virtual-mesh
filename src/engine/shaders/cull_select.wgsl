@@ -399,7 +399,9 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Confirmed visible! Keep owning page hot in LRU & request missing child group if needed
-    pageLastUsed[pageId] = frameIndex;
+    if (pageLastUsed[pageId] != frameIndex) {
+      pageLastUsed[pageId] = frameIndex;
+    }
     if (isFallback && cl.childGroupId != INVALID_GROUP && !waitingHizWarmup) {
       let prio = packStreamPriority(ownErrPx);
       let prev = atomicMax(&groupRequests[cl.childGroupId], prio);
@@ -446,7 +448,9 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let pageId = cl.pageAndChildPage & 0xFFFFu;
   let frameIndex = uniforms.params0.x;
-  pageLastUsed[pageId] = frameIndex;
+  if (pageLastUsed[pageId] != frameIndex) {
+    pageLastUsed[pageId] = frameIndex;
+  }
 
   if (cand.isFallback != 0u && cl.childGroupId != INVALID_GROUP) {
     let prio = packStreamPriority(bitcast<f32>(cand.ownErrBits));

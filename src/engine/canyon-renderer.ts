@@ -39,7 +39,6 @@ const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
 const GTAO_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced gtaoAllUBuf!
 const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
-const VOL_COMP_PARAM_BYTES = 16; // 4 floats exact
 
 interface CanyonAssetGroup {
   groupIndex: number;
@@ -119,7 +118,6 @@ interface ScreenTargets {
   gtaoBlurHBG: GPUBindGroup;
   gtaoBlurVBG: GPUBindGroup;
   volMarchBG: GPUBindGroup;
-  volCompBG: GPUBindGroup;
   lightBG: GPUBindGroup;
 }
 
@@ -261,8 +259,6 @@ export class CanyonSanctumRenderer {
   private gtaoAllF32 = new Float32Array((GTAO_PARAM_STRIDE * 3) / 4);
   private volParamBuf!: GPUBuffer;
   private volParamF32 = new Float32Array(VOL_PARAM_BYTES / 4);
-  private volCompParamBuf!: GPUBuffer;
-  private volCompParamF32 = new Float32Array(VOL_COMP_PARAM_BYTES / 4);
   private frustumVertBuf!: GPUBuffer;
 
   // Bind Group Layouts
@@ -281,7 +277,6 @@ export class CanyonSanctumRenderer {
   private floorDepthBG!: GPUBindGroup;
   private gtaoBGL!: GPUBindGroupLayout;
   private volMarchBGL!: GPUBindGroupLayout;
-  private volCompBGL!: GPUBindGroupLayout;
   private visClassifyBGL!: GPUBindGroupLayout;
 
   // Pipelines
@@ -307,8 +302,6 @@ export class CanyonSanctumRenderer {
   private skyPipeline!: GPURenderPipeline;
   private frustumPipeline!: GPURenderPipeline;
   private volMarchPipeline!: GPURenderPipeline;
-  private volCompPipeline!: GPURenderPipeline;
-
   // Resolution-dependent screen targets
   private targets: ScreenTargets | null = null;
   private dummyAoTex!: GPUTexture;
@@ -440,7 +433,6 @@ export class CanyonSanctumRenderer {
     this.lightUniformBuf = mkU('canyon-light-u', LIGHT_UNIFORM_BYTES);
     this.gtaoAllUBuf = mkU('canyon-gtao-all-u', GTAO_PARAM_STRIDE * 3);
     this.volParamBuf = mkU('canyon-vol-u', VOL_PARAM_BYTES);
-    this.volCompParamBuf = mkU('canyon-vol-comp-u', VOL_COMP_PARAM_BYTES);
 
     this.frustumVertBuf = device.createBuffer({
       label: 'canyon-frustum-lines',
@@ -665,15 +657,6 @@ export class CanyonSanctumRenderer {
       ],
     });
 
-    this.volCompBGL = device.createBindGroupLayout({
-      label: 'canyon-vol-comp-bgl',
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      ],
-    });
-
     // --- Compute Pipelines ---
     const resetLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.resetBGL],
@@ -890,26 +873,6 @@ export class CanyonSanctumRenderer {
         module: volMod,
         entryPoint: 'fs_vol',
         targets: [{ format: 'rgba16float' }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-    });
-
-    this.volCompPipeline = device.createRenderPipeline({
-      label: 'canyon-vol-composite',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.volCompBGL] }),
-      vertex: { module: volMod, entryPoint: 'vs_vol' },
-      fragment: {
-        module: volMod,
-        entryPoint: 'fs_vol_composite',
-        targets: [
-          {
-            format: 'rgba16float',
-            blend: {
-              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-              alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
-            },
-          },
-        ],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
@@ -1503,16 +1466,6 @@ export class CanyonSanctumRenderer {
         { binding: 3, resource: this.shadowCmpSampler },
       ],
     });
-    const volCompBG = this.device.createBindGroup({
-      label: 'canyon-vol-comp-bg',
-      layout: this.volCompBGL,
-      entries: [
-        { binding: 0, resource: volHalfView },
-        { binding: 1, resource: this.clampSampler },
-        { binding: 2, resource: { buffer: this.volCompParamBuf } },
-      ],
-    });
-
     const lightBG = this.device.createBindGroup({
       label: 'canyon-light-bg',
       layout: this.lightBGL,
@@ -1563,7 +1516,6 @@ export class CanyonSanctumRenderer {
       gtaoBlurHBG,
       gtaoBlurVBG,
       volMarchBG,
-      volCompBG,
       lightBG,
     };
     return this.targets;
@@ -1896,7 +1848,7 @@ export class CanyonSanctumRenderer {
 
     this.frameIndex++;
     const targets = this.ensureScreenTargets(width, height);
-    const hdrView = postProcessor.ensureHdrTarget(width, height);
+    const hdrView = postProcessor.ensureHdrTarget(width, height, targets.volHalfView);
 
     const sunDir = this.scene.sunDir;
     const useFrozen = settings.freezeLodCamera;
@@ -1905,7 +1857,7 @@ export class CanyonSanctumRenderer {
     const projScale = useFrozen ? this.frozenProjScale : camera.getProjScale(height);
 
     // Flush ready page installs with a global cross-asset CPU/page budget + single coalesced staging upload!
-    let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES + VOL_COMP_PARAM_BYTES;
+    let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES;
     let totalPagesInstalled = 0;
     this.streamCoord.transportMode = settings.transportMode;
     this.streamCoord.netSim = settings.netSim;
@@ -2028,6 +1980,23 @@ export class CanyonSanctumRenderer {
       shadowProjScale = (SHADOW_MAP_SIZE / (2.0 * shadowHalfExt)) * (shadowDepthRange * 0.5);
     }
 
+    // Determine whether this frame will read back telemetry BEFORE cullPass so non-feedback frames
+    // skip 150K+ unused debug-counter L2 atomics while feedback frames report 100% exact stats!
+    const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
+    let anyActiveFb = this.cameraMovingFrames > 0 || this.frameIndex < 35 || moved;
+    if (!anyActiveFb) {
+      for (let gi = 0; gi < this.groups.length; gi++) {
+        const g = this.groups[gi];
+        const fb = this.feedbackRing?.getLatest(gi) ?? null;
+        if (!g.streaming.isConverged() || (fb !== null && fb.stats.fallbackClusters > 0 && !arenaAtCap)) {
+          anyActiveFb = true;
+          break;
+        }
+      }
+    }
+    const fbInterval = anyActiveFb ? 1 : 16;
+    const willReadFeedback = this.feedbackRing?.canEncode(this.frameIndex, fbInterval) ?? false;
+
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
     const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
     const cullFlags =
@@ -2035,7 +2004,8 @@ export class CanyonSanctumRenderer {
       (settings.enableBackfaceCulling ? 2 : 0) |
       (useHiZ ? 16 : 0) |
       (waitingHizWarmup ? 32 : 0) |
-      (cameraInMotion ? 64 : 0);
+      (cameraInMotion ? 64 : 0) |
+      (willReadFeedback ? 128 : 0);
 
     // Update shared lighting uniform buffer (always uses activeShadowVP matching cached shadowMapTex!)
     const lf = this.lightUniformF32;
@@ -2078,12 +2048,6 @@ export class CanyonSanctumRenderer {
     vf[46] = this.scene.volBeamColor[2];
     vf[47] = this.scene.themeId;
     this.device.queue.writeBuffer(this.volParamBuf, 0, vf);
-
-    this.volCompParamF32[0] = 1.0 / targets.halfW;
-    this.volCompParamF32[1] = 1.0 / targets.halfH;
-    this.volCompParamF32[2] = settings.visMode === 0 ? 1.0 : 0.0;
-    this.volCompParamF32[3] = 0.0;
-    this.device.queue.writeBuffer(this.volCompParamBuf, 0, this.volCompParamF32);
 
     // Clear per-frame group request buffers BEFORE culling so ctrl.requestedGroups is 100% exact every frame
     // (never desynced when readback slots are busy or throttled!).
@@ -2399,7 +2363,7 @@ export class CanyonSanctumRenderer {
     mainPass.end();
 
     // =========================================================================
-    // PASS 6: SHADOW-MAPPED 3D VOLUMETRIC SUNBEAMS (HALF-RES -> 9-TAP ADDITIVE!)
+    // PASS 6: SHADOW-MAPPED 3D VOLUMETRIC SUNBEAMS (HALF-RES; UPSAMPLE FOLDED INTO POST!)
     // =========================================================================
     if (recordTs && querySet) tsMask |= 4 | 2; // bit 2: gtao/hiz [4..5], bit 1: main [2..3]
     if (settings.visMode === 0) {
@@ -2414,36 +2378,24 @@ export class CanyonSanctumRenderer {
           },
         ],
         ...(recordTs && querySet
-          ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 10 } }
+          ? {
+              timestampWrites: {
+                querySet,
+                beginningOfPassWriteIndex: 10,
+                endOfPassWriteIndex: 11,
+              },
+            }
           : {}),
       });
+      if (recordTs && querySet) tsMask |= 32; // bit 5: volumetric [10..11]
       volMarchPass.setPipeline(this.volMarchPipeline);
       volMarchPass.setBindGroup(0, targets.volMarchBG);
       volMarchPass.draw(3);
       volMarchPass.end();
-
-      const volCompPass = encoder.beginRenderPass({
-        label: 'canyon-vol-comp-pass',
-        colorAttachments: [
-          {
-            view: hdrView,
-            loadOp: 'load',
-            storeOp: 'store',
-          },
-        ],
-        ...(recordTs && querySet
-          ? { timestampWrites: { querySet, endOfPassWriteIndex: 11 } }
-          : {}),
-      });
-      if (recordTs && querySet) tsMask |= 32; // bit 5: volumetric [10..11]
-      volCompPass.setPipeline(this.volCompPipeline);
-      volCompPass.setBindGroup(0, targets.volCompBG);
-      volCompPass.draw(3);
-      volCompPass.end();
     }
 
     // =========================================================================
-    // PASS 7: CINEMATIC HDR BLOOM + FILMIC ACES TONE MAP -> SWAPCHAIN CANVAS
+    // PASS 7: FOLDED VOLUMETRIC UPSAMPLE + HDR BLOOM + FILMIC ACES -> CANVAS
     // =========================================================================
     postProcessor.encodePostProcess(
       encoder,
@@ -2453,28 +2405,14 @@ export class CanyonSanctumRenderer {
       0.16, // Clean subtle golden skylight & portal bloom halo without washing out highlights!
       recordTs ? querySet : null,
       12,
-      13
+      13,
+      settings.visMode === 0 ? 1.0 : 0.0
     );
     if (recordTs && querySet) tsMask |= 64; // bit 6: postprocess [12..13]
 
     // Encode ONE single coalesced GPU->CPU feedback readback for ALL asset pools:
-    // Poll every 1 frame during camera motion or active streaming for minimal convergence latency,
-    // then back off to every 16 frames once stationary & converged!
-    const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
-    let anyActive = this.cameraMovingFrames > 0 || this.frameIndex < 35 || moved;
-    if (!anyActive) {
-      for (let gi = 0; gi < this.groups.length; gi++) {
-        const g = this.groups[gi];
-        const fb = this.feedbackRing?.getLatest(gi) ?? null;
-        if (!g.streaming.isConverged() || (fb !== null && fb.stats.fallbackClusters > 0 && !arenaAtCap)) {
-          anyActive = true;
-          break;
-        }
-      }
-    }
-    const interval = anyActive ? 1 : 16;
     const pendingFeedbackSlot = this.feedbackRing
-      ? this.feedbackRing.encodeIfReady(encoder, this.feedbackSources, this.frameIndex, interval)
+      ? this.feedbackRing.encodeIfReady(encoder, this.feedbackSources, this.frameIndex, fbInterval)
       : -1;
 
     return { uploadedBytes, pendingFeedbackSlot, frameIndex: this.frameIndex, tsMask };
@@ -2674,7 +2612,6 @@ export class CanyonSanctumRenderer {
     this.lightUniformBuf.destroy();
     this.gtaoAllUBuf.destroy();
     this.volParamBuf.destroy();
-    this.volCompParamBuf.destroy();
     this.frustumVertBuf.destroy();
     this.loaded = false;
   }

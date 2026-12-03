@@ -70,6 +70,17 @@ export class GpuFeedbackRing {
     }));
   }
 
+  canEncode(frameIndex: number, minIntervalFrames: number): boolean {
+    if (this.destroyed) return false;
+    if (frameIndex - this.lastCopyFrame < minIntervalFrames) return false;
+    for (let k = 0; k < this.slots.length; k++) {
+      if (this.slots[(this.nextSlotIdx + k) % this.slots.length].state === 'idle') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   encodeIfReady(
     encoder: GPUCommandEncoder,
     statsBuffer: GPUBuffer,
@@ -261,6 +272,17 @@ export class CoalescedFeedbackRing {
       state: 'idle',
       frameIndex: 0,
     }));
+  }
+
+  canEncode(frameIndex: number, minIntervalFrames: number): boolean {
+    if (this.destroyed || this.slices.length === 0) return false;
+    if (frameIndex - this.lastCopyFrame < minIntervalFrames) return false;
+    for (let k = 0; k < this.slots.length; k++) {
+      if (this.slots[(this.nextSlotIdx + k) % this.slots.length].state === 'idle') {
+        return true;
+      }
+    }
+    return false;
   }
 
   encodeIfReady(

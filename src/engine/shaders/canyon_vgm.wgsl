@@ -245,8 +245,6 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
   let y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
   let y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
 
-  // 4-corner fast check first: f(z) = z + (1-z)*0.008 + 1e-5 is strictly increasing, so any visible
-  // corner exits immediately after 4 taps; only corner-occluded 3x3 straddlers fetch the 5 remaining taps (0 loops)!
   let d00 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
   let d10 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
   let d01 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
@@ -259,12 +257,11 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
   if ((x1 - x0) > 1u || (y1 - y0) > 1u) {
     let xm = (x0 + x1) >> 1u;
     let ym = (y0 + y1) >> 1u;
-    let m0 = textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y0)), i32(mip)).r;
-    let m1 = textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y1)), i32(mip)).r;
-    let m2 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(ym)), i32(mip)).r;
-    let m3 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(ym)), i32(mip)).r;
-    let m4 = textureLoad(cHizTex, vec2<i32>(i32(xm), i32(ym)), i32(mip)).r;
-    maxOcclZ = max(maxOcclZ, max(max(max(m0, m1), max(m2, m3)), m4));
+    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y0)), i32(mip)).r);
+    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y1)), i32(mip)).r);
+    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(x0), i32(ym)), i32(mip)).r);
+    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(x1), i32(ym)), i32(mip)).r);
+    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(xm), i32(ym)), i32(mip)).r);
     let relBias = (1.0 - maxOcclZ) * 0.008 + 0.00001;
     return ndcZMin > (maxOcclZ + relBias);
   }
@@ -330,10 +327,8 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let inst = instances[instIdx];
   let flags = u.params0.z;
   let isShadow = u.matExtra.y > 0.5;
-  // Whole-wavefront uniform early-out: all 64 lanes share instIdx -> off-screen OR Hi-Z occluded
-  // instances exit on cycle 1 BEFORE reading 80B ClusterMeta or pageTable (zero barrier overhead)!
+  // Whole-wavefront uniform early-out: off-screen instances exit on cycle 1 (only 1 Hi-Z inline in kernel -> max RDNA3 occupancy!)
   if ((flags & 1u) != 0u && !sphereInFrustum(inst.worldSphere)) { return; }
-  if (!isShadow && (flags & 16u) != 0u && isOccludedByHiZ(inst.worldSphere)) { return; }
 
   let sc = inst.instInfo.x;
   let cullCamPos = u.cullCamPosAndThresh.xyz;
@@ -361,13 +356,33 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ownErrPx = projectError(ownErr, wOwnSphere, cullCamPos, projScale);
   let wantsFiner = (cl.childGroupId != INVALID_GROUP) && (ownErrPx > errorThreshold);
 
-  if (!isReady) {
+  var isFallback = false;
+  if (isReady) {
+    if (wantsFiner) {
+      if (isGroupReady(cl.childGroupId)) { return; }
+      isFallback = true;
+    }
+  } else {
     if (wantsFiner) { return; }
-    let wCullSphere = transformSphereMat(cl.cullSphere, inst);
-    if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) { return; }
-    if ((flags & 2u) != 0u && isBackfaceCulledMat(wCullSphere, cl.normalConePacked, inst, cullCamPos)) { return; }
-    if ((flags & 16u) != 0u && isOccludedByHiZ(wCullSphere)) { return; }
+  }
 
+  // Unified Frustum -> Backface -> Hi-Z cull path (ONE inlined copy -> half VGPRs, higher CU occupancy!)
+  let recordStats = isReady && !isShadow && ((flags & 128u) != 0u);
+  let wCullSphere = transformSphereMat(cl.cullSphere, inst);
+  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
+    if (recordStats) { atomicAdd(&ctrl.frustumCulled, 1u); }
+    return;
+  }
+  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledMat(wCullSphere, cl.normalConePacked, inst, cullCamPos)) {
+    if (recordStats) { atomicAdd(&ctrl.backfaceCulled, 1u); }
+    return;
+  }
+  if (!isShadow && (flags & 16u) != 0u && isOccludedByHiZ(wCullSphere)) {
+    if (recordStats) { atomicAdd(&ctrl.occludedCulled, 1u); }
+    return;
+  }
+
+  if (!isReady) {
     let prio = u32(clamp(parentErrPx * 1024.0, 1.0, 268435455.0));
     let prev = atomicMax(&groupRequests[ownGroupId], prio);
     if (prev == 0u) {
@@ -376,28 +391,11 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  var isFallback = false;
-  if (wantsFiner) {
-    if (isGroupReady(cl.childGroupId)) { return; }
-    isFallback = true;
-  }
-
-  let wCullSphere = transformSphereMat(cl.cullSphere, inst);
-  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
-    atomicAdd(&ctrl.frustumCulled, 1u);
-    return;
-  }
-  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledMat(wCullSphere, cl.normalConePacked, inst, cullCamPos)) {
-    atomicAdd(&ctrl.backfaceCulled, 1u);
-    return;
-  }
-  if (!isShadow && (flags & 16u) != 0u && isOccludedByHiZ(wCullSphere)) {
-    atomicAdd(&ctrl.occludedCulled, 1u);
-    return;
-  }
-
   if (!isShadow) {
-    pageLastUsed[pageId] = u.params0.x;
+    let curF = u.params0.x;
+    if (pageLastUsed[pageId] != curF) {
+      pageLastUsed[pageId] = curF;
+    }
     if (isFallback && cl.childGroupId != INVALID_GROUP) {
       let prio = u32(clamp(ownErrPx * 1024.0, 1.0, 268435455.0));
       let prev = atomicMax(&groupRequests[cl.childGroupId], prio);
@@ -431,10 +429,12 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pageStrideWords = bitcast<u32>(u.aabbMinAndPageStride.w);
     let clusterBaseWord = slot * pageStrideWords + cl.clusterDataOff;
     visibleList[visIdx] = VisibleInstCluster(cid, slot, (triCnt << 16u) | (instIdx & 0xFFFFu), clusterBaseWord);
-    atomicAdd(&ctrl.visibleClusters, 1u);
-    atomicAdd(&ctrl.visibleTriangles, triCnt);
-    if (isFallback) {
-      atomicAdd(&ctrl.fallbackClusters, 1u);
+    if (recordStats) {
+      atomicAdd(&ctrl.visibleClusters, 1u);
+      atomicAdd(&ctrl.visibleTriangles, triCnt);
+      if (isFallback) {
+        atomicAdd(&ctrl.fallbackClusters, 1u);
+      }
     }
   }
 }

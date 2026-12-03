@@ -1,5 +1,8 @@
 import postprocessWgsl from './shaders/postprocess.wgsl?raw';
 
+const POST_PARAM_BYTES = 48; // 12 floats exact
+const POST_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced uniform buffer!
+
 interface PostTargets {
   width: number;
   height: number;
@@ -15,6 +18,7 @@ interface PostTargets {
   bloomQtrAView: GPUTextureView;
   bloomQtrBTex: GPUTexture;
   bloomQtrBView: GPUTextureView;
+  boundVolView: GPUTextureView;
   extractBG: GPUBindGroup;
   blurHBG: GPUBindGroup;
   blurVBG: GPUBindGroup;
@@ -22,21 +26,21 @@ interface PostTargets {
 }
 
 /**
- * Lightweight 4-pass HDR Bloom & Cinematic Filmic ACES Post-Process Renderer (~0.15 ms GPU).
+ * Lightweight 4-pass HDR Bloom + Folded Volumetric Upsample + Filmic ACES Post-Process Renderer (~0.07 ms GPU).
  */
 export class HdrPostProcessor {
   private readonly device: GPUDevice;
   private readonly bgl: GPUBindGroupLayout;
   private readonly sampler: GPUSampler;
+  private readonly dummyVolTex: GPUTexture;
+  private readonly dummyVolView: GPUTextureView;
   private readonly extractPipe: GPURenderPipeline;
   private readonly blurPipe: GPURenderPipeline;
   private readonly compositePipe: GPURenderPipeline;
 
-  private readonly extractU: GPUBuffer;
-  private readonly blurHU: GPUBuffer;
-  private readonly blurVU: GPUBuffer;
-  private readonly compositeU: GPUBuffer;
-  private readonly paramF32 = new Float32Array(8);
+  // Coalesced single-IPC uniform buffer covering all 4 post-process passes (1 writeBuffer/frame vs 4!)
+  private readonly allU: GPUBuffer;
+  private readonly allF32 = new Float32Array((POST_PARAM_STRIDE * 4) / 4);
 
   private targets: PostTargets | null = null;
 
@@ -55,6 +59,20 @@ export class HdrPostProcessor {
       addressModeV: 'clamp-to-edge',
     });
 
+    this.dummyVolTex = device.createTexture({
+      label: 'vgm-post-dummy-vol',
+      size: { width: 1, height: 1 },
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: this.dummyVolTex },
+      new Uint8Array([0, 0, 0, 255]),
+      { bytesPerRow: 4 },
+      { width: 1, height: 1 }
+    );
+    this.dummyVolView = this.dummyVolTex.createView();
+
     this.bgl = device.createBindGroupLayout({
       label: 'vgm-post-bgl',
       entries: [
@@ -62,6 +80,7 @@ export class HdrPostProcessor {
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [this.bgl] });
@@ -88,16 +107,37 @@ export class HdrPostProcessor {
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
 
-    const mkU = (label: string) =>
-      device.createBuffer({ label, size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.extractU = mkU('vgm-post-extract-u');
-    this.blurHU = mkU('vgm-post-blurh-u');
-    this.blurVU = mkU('vgm-post-blurv-u');
-    this.compositeU = mkU('vgm-post-comp-u');
+    this.allU = device.createBuffer({
+      label: 'vgm-post-all-u',
+      size: POST_PARAM_STRIDE * 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
   }
 
-  ensureHdrTarget(width: number, height: number): GPUTextureView {
+  private buildVolBindGroups(t: PostTargets, volView: GPUTextureView): void {
+    const mkBG = (label: string, slot: number, texA: GPUTextureView, texB: GPUTextureView, vol: GPUTextureView) =>
+      this.device.createBindGroup({
+        label,
+        layout: this.bgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.allU, offset: slot * POST_PARAM_STRIDE, size: POST_PARAM_BYTES } },
+          { binding: 1, resource: texA },
+          { binding: 2, resource: texB },
+          { binding: 3, resource: this.sampler },
+          { binding: 4, resource: vol },
+        ],
+      });
+    t.boundVolView = volView;
+    t.extractBG = mkBG('vgm-post-ext-bg', 0, t.hdrView, t.hdrView, volView);
+    t.compositeBG = mkBG('vgm-post-comp-bg', 3, t.hdrView, t.bloomQtrBView, volView);
+  }
+
+  ensureHdrTarget(width: number, height: number, volView?: GPUTextureView | null): GPUTextureView {
+    const activeVol = volView ?? this.dummyVolView;
     if (this.targets && this.targets.width === width && this.targets.height === height) {
+      if (this.targets.boundVolView !== activeVol) {
+        this.buildVolBindGroups(this.targets, activeVol);
+      }
       return this.targets.hdrView;
     }
     this.destroyTargets();
@@ -125,15 +165,16 @@ export class HdrPostProcessor {
     const bloomQtrAView = bloomQtrATex.createView();
     const bloomQtrBView = bloomQtrBTex.createView();
 
-    const mkBG = (label: string, uBuf: GPUBuffer, texA: GPUTextureView, texB: GPUTextureView) =>
+    const mkBG = (label: string, slot: number, texA: GPUTextureView, texB: GPUTextureView, vol: GPUTextureView) =>
       this.device.createBindGroup({
         label,
         layout: this.bgl,
         entries: [
-          { binding: 0, resource: { buffer: uBuf } },
+          { binding: 0, resource: { buffer: this.allU, offset: slot * POST_PARAM_STRIDE, size: POST_PARAM_BYTES } },
           { binding: 1, resource: texA },
           { binding: 2, resource: texB },
           { binding: 3, resource: this.sampler },
+          { binding: 4, resource: vol },
         ],
       });
 
@@ -152,10 +193,11 @@ export class HdrPostProcessor {
       bloomQtrAView,
       bloomQtrBTex,
       bloomQtrBView,
-      extractBG: mkBG('vgm-post-ext-bg', this.extractU, hdrView, hdrView),
-      blurHBG: mkBG('vgm-post-bh-bg', this.blurHU, bloomHalfView, bloomHalfView),
-      blurVBG: mkBG('vgm-post-bv-bg', this.blurVU, bloomQtrAView, bloomQtrAView),
-      compositeBG: mkBG('vgm-post-comp-bg', this.compositeU, hdrView, bloomQtrBView),
+      boundVolView: activeVol,
+      extractBG: mkBG('vgm-post-ext-bg', 0, hdrView, hdrView, activeVol),
+      blurHBG: mkBG('vgm-post-bh-bg', 1, bloomHalfView, bloomHalfView, this.dummyVolView),
+      blurVBG: mkBG('vgm-post-bv-bg', 2, bloomQtrAView, bloomQtrAView, this.dummyVolView),
+      compositeBG: mkBG('vgm-post-comp-bg', 3, hdrView, bloomQtrBView, activeVol),
     };
 
     return hdrView;
@@ -169,29 +211,52 @@ export class HdrPostProcessor {
     bloomIntensity = 0.24,
     querySet: GPUQuerySet | null = null,
     tsBeginIdx = -1,
-    tsEndIdx = -1
+    tsEndIdx = -1,
+    volStrength = 0.0
   ): void {
     const t = this.targets;
     if (!t) return;
     const recordTs = querySet !== null && tsBeginIdx >= 0 && tsEndIdx >= 0;
+    const invHalfW = 1 / t.halfW;
+    const invHalfH = 1 / t.halfH;
+    const effVol = visMode === 0 ? volStrength : 0.0;
 
-    const writeU = (buf: GPUBuffer, ix: number, iy: number, thresh: number, inten: number, exp: number, vis: number, dx: number, dy: number) => {
-      this.paramF32[0] = ix;
-      this.paramF32[1] = iy;
-      this.paramF32[2] = thresh;
-      this.paramF32[3] = inten;
-      this.paramF32[4] = exp;
-      this.paramF32[5] = vis;
-      this.paramF32[6] = dx;
-      this.paramF32[7] = dy;
-      this.device.queue.writeBuffer(buf, 0, this.paramF32);
+    const f = this.allF32;
+    const stride = POST_PARAM_STRIDE >>> 2;
+    const fill = (
+      slot: number,
+      ix: number,
+      iy: number,
+      thresh: number,
+      inten: number,
+      exp: number,
+      vis: number,
+      dx: number,
+      dy: number,
+      vStr: number
+    ) => {
+      const o = slot * stride;
+      f[o + 0] = ix;
+      f[o + 1] = iy;
+      f[o + 2] = thresh;
+      f[o + 3] = inten;
+      f[o + 4] = exp;
+      f[o + 5] = vis;
+      f[o + 6] = dx;
+      f[o + 7] = dy;
+      f[o + 8] = invHalfW;
+      f[o + 9] = invHalfH;
+      f[o + 10] = vStr;
+      f[o + 11] = 0;
     };
 
-    if (visMode === 0) {
-      writeU(this.extractU, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, 0, 0, 0);
-      writeU(this.blurHU, 1 / t.halfW, 1 / t.halfH, 1.05, bloomIntensity, exposure, 0, 1.0, 0.0);
-      writeU(this.blurVU, 1 / t.qtrW, 1 / t.qtrH, 1.05, bloomIntensity, exposure, 0, 0.0, 1.0);
+    fill(0, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, 0, 0, 0, effVol);
+    fill(1, invHalfW, invHalfH, 1.05, bloomIntensity, exposure, 0, 1.0, 0.0, 0);
+    fill(2, 1 / t.qtrW, 1 / t.qtrH, 1.05, bloomIntensity, exposure, 0, 0.0, 1.0, 0);
+    fill(3, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, visMode > 0 ? 1.0 : 0.0, 0, 0, effVol);
+    this.device.queue.writeBuffer(this.allU, 0, f);
 
+    if (visMode === 0) {
       // Pass 1: HDR bright-pass extract -> half-res
       const p1 = encoder.beginRenderPass({
         label: 'vgm-bloom-extract-pass',
@@ -226,9 +291,7 @@ export class HdrPostProcessor {
       p3.end();
     }
 
-    writeU(this.compositeU, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, visMode > 0 ? 1.0 : 0.0, 0, 0);
-
-    // Pass 4: Composite + Filmic ACES Tone Map -> Canvas!
+    // Pass 4: Folded Volumetric Upsample + Bloom Composite + Filmic ACES Tone Map -> Canvas!
     const p4 = encoder.beginRenderPass({
       label: 'vgm-tonemap-composite-pass',
       colorAttachments: [{ view: outputCanvasView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
@@ -262,9 +325,7 @@ export class HdrPostProcessor {
 
   destroy(): void {
     this.destroyTargets();
-    this.extractU.destroy();
-    this.blurHU.destroy();
-    this.blurVU.destroy();
-    this.compositeU.destroy();
+    this.dummyVolTex.destroy();
+    this.allU.destroy();
   }
 }

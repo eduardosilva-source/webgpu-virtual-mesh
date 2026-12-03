@@ -9,12 +9,16 @@ struct PostParams {
   visMode: f32, // 0.0 = HDR Filmic + Bloom, > 0.5 = Passthrough X-Ray Diagnostic!
   dirX: f32,
   dirY: f32,
+  volInvHalfSize: vec2<f32>,
+  volStrength: f32,
+  pad0: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: PostParams;
 @group(0) @binding(1) var srcTex: texture_2d<f32>;
 @group(0) @binding(2) var bloomTex: texture_2d<f32>;
 @group(0) @binding(3) var linSampler: sampler;
+@group(0) @binding(4) var volTex: texture_2d<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -39,8 +43,12 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
   let c1 = textureSample(srcTex, linSampler, in.uv + vec2<f32>( d.x, -d.y)).rgb;
   let c2 = textureSample(srcTex, linSampler, in.uv + vec2<f32>(-d.x,  d.y)).rgb;
   let c3 = textureSample(srcTex, linSampler, in.uv + vec2<f32>( d.x,  d.y)).rgb;
-  // Clamp extreme fireflies so bloom stays silky smooth
-  let avg = min((c0 + c1 + c2 + c3) * 0.25, vec3<f32>(12.0));
+  // Clamp extreme fireflies so bloom stays silky smooth (folds half-res volumetric beams with 0 extra RMW pass!)
+  var avg = (c0 + c1 + c2 + c3) * 0.25;
+  if (params.volStrength > 0.0) {
+    avg += textureSample(volTex, linSampler, in.uv).rgb * params.volStrength;
+  }
+  avg = min(avg, vec3<f32>(12.0));
 
   let luma = max(avg.r, max(avg.g, avg.b));
   let thresh = params.bloomThreshold;
@@ -84,7 +92,18 @@ fn fs_tonemap_composite(in: VsOut) -> @location(0) vec4<f32> {
   }
 
   let bloom = textureSample(bloomTex, linSampler, in.uv).rgb;
-  var col = max(hdr.rgb, vec3<f32>(0.0)) + bloom * params.bloomIntensity;
+  var vol = vec3<f32>(0.0);
+  if (params.volStrength > 0.0) {
+    // 4-tap hardware-bilinear rotated tent upsample folded directly into tonemap (saves 19.4MB fullscreen rgba16f RMW pass!)
+    let vdx = params.volInvHalfSize.x * 0.72;
+    let vdy = params.volInvHalfSize.y * 0.72;
+    let s0 = textureSample(volTex, linSampler, in.uv + vec2<f32>( vdx,  vdy)).rgb;
+    let s1 = textureSample(volTex, linSampler, in.uv + vec2<f32>(-vdx,  vdy)).rgb;
+    let s2 = textureSample(volTex, linSampler, in.uv + vec2<f32>( vdx, -vdy)).rgb;
+    let s3 = textureSample(volTex, linSampler, in.uv + vec2<f32>(-vdx, -vdy)).rgb;
+    vol = (s0 + s1 + s2 + s3) * (0.25 * params.volStrength);
+  }
+  var col = max(hdr.rgb, vec3<f32>(0.0)) + vol + bloom * params.bloomIntensity;
 
   // Exposure + Filmic ACES tone curve
   col *= params.exposure;

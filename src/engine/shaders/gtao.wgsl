@@ -69,19 +69,18 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let P = reconstructViewPos(uv, d0);
   let viewDist = max(-P.z, 0.1);
 
-  // Reconstruct crisp view-space normal using minimum-depth-difference cross neighbors (zero silhouette halos!)
+  // Pick minimum-depth-difference neighbor FIRST -> unproject 2 neighbors instead of 4!
   let dL = loadDepthClamped(fc + vec2<i32>(-1, 0), fullSize);
   let dR = loadDepthClamped(fc + vec2<i32>( 1, 0), fullSize);
   let dU = loadDepthClamped(fc + vec2<i32>( 0,-1), fullSize);
   let dD = loadDepthClamped(fc + vec2<i32>( 0, 1), fullSize);
 
-  let pL = reconstructViewPos(uv + vec2<f32>(-1.0 / params.sizeInfo.x, 0.0), dL);
-  let pR = reconstructViewPos(uv + vec2<f32>( 1.0 / params.sizeInfo.x, 0.0), dR);
-  let pU = reconstructViewPos(uv + vec2<f32>(0.0, -1.0 / params.sizeInfo.y), dU);
-  let pD = reconstructViewPos(uv + vec2<f32>(0.0,  1.0 / params.sizeInfo.y), dD);
-
-  let dPx = select(pR - P, P - pL, abs(dL - d0) < abs(dR - d0));
-  let dPy = select(pD - P, P - pU, abs(dU - d0) < abs(dD - d0));
+  let useL = abs(dL - d0) < abs(dR - d0);
+  let useU = abs(dU - d0) < abs(dD - d0);
+  let pX = reconstructViewPos(uv + vec2<f32>(select(1.0, -1.0, useL) / params.sizeInfo.x, 0.0), select(dR, dL, useL));
+  let pY = reconstructViewPos(uv + vec2<f32>(0.0, select(1.0, -1.0, useU) / params.sizeInfo.y), select(dD, dU, useU));
+  let dPx = select(pX - P, P - pX, useL);
+  let dPy = select(pY - P, P - pY, useU);
   // Screen Y goes down -> dPy points down, dPx points right -> cross(dPy, dPx) points toward camera (+Z in view space)!
   let N = normalize(cross(dPy, dPx));
 
@@ -132,7 +131,7 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let rawAo = clamp(1.0 - (occSum / f32(numDirs)) * params.aoConfig.y, 0.08, 1.0);
-  let ao = pow(rawAo, 1.35);
+  let ao = rawAo * mix(sqrt(rawAo), rawAo, 0.30);
   let lz = packDepth16(viewDist);
   textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(ao, lz.x, lz.y, 1.0));
 }
