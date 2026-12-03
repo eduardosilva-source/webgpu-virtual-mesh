@@ -418,5 +418,35 @@
     "flightTotalDrops": 2,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "cycle27-relhiz-gpu",
+    "timestamp": "2026-12-03T13:02:46.292Z",
+    "steadyAvgGpuMs": 2.92,
+    "steadyAvgFps": 342.5,
+    "steadyPassAvg": {
+      "cullMs": 0.363,
+      "shadowMs": 0,
+      "prezMs": 1.686,
+      "gtaoMs": 0.214,
+      "mainMs": 0.466,
+      "volMs": 0.106,
+      "postMs": 0.072
+    },
+    "flightAvgGpuP50Ms": 3.41,
+    "flightAvgGpuP95Ms": 4.34,
+    "flightAvgGpuFps": 305,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 34.17,
+    "flightMaxRafMs": 35.6,
+    "flightAvgCpuP50Ms": 1.3,
+    "flightAvgCpuP95Ms": 2.73,
+    "flightMaxCpuMs": 4.5,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 112.11,
+    "flightTotalDrops": 9,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

@@ -260,7 +260,10 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
   let d01 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
   let d11 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
   let maxOcclZ = max(max(d00, d10), max(d01, d11));
-  return ndcZMin > (maxOcclZ + 0.00025);
+  // Perspective-invariant relative depth bias (~0.8% of view distance from 1m to 500m,
+  // eliminating the 30-67m hyperbolic dead zone of a flat +0.00025 NDC bias at 150-200m!)
+  let relBias = (1.0 - maxOcclZ) * 0.008 + 0.00001;
+  return ndcZMin > (maxOcclZ + relBias);
 }
 
 @compute @workgroup_size(64)

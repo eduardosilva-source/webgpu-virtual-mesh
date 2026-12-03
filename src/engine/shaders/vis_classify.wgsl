@@ -61,20 +61,16 @@ fn classify_vis_tiles(
   }
   workgroupBarrier();
 
-  if (lidx == 0u) {
-    var mask = atomicLoad(&wgAssetMask);
-    if (mask != 0u) {
+  // Parallel 32-lane tile emission: lanes 0..31 each test their own asset bit in 1 cycle!
+  if (lidx < 32u) {
+    let mask = atomicLoad(&wgAssetMask);
+    if (((mask >> lidx) & 1u) != 0u) {
       let tilesX = (dims.x + 15u) >> 4u;
       let tilesY = (dims.y + 15u) >> 4u;
       let tileStride = tilesX * tilesY;
-      let packedTile = (wid.x << 16u) | wid.y;
-      while (mask != 0u) {
-        let g = countTrailingZeros(mask);
-        mask &= (mask - 1u);
-        let slot = atomicAdd(&tileIndirect[g].instanceCount, 1u);
-        if (slot < tileStride) {
-          tileList[g * tileStride + slot] = packedTile;
-        }
+      let slot = atomicAdd(&tileIndirect[lidx].instanceCount, 1u);
+      if (slot < tileStride) {
+        tileList[lidx * tileStride + slot] = (wid.x << 16u) | wid.y;
       }
     }
   }

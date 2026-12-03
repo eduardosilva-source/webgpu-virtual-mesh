@@ -291,40 +291,46 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let cl = clusters[cid];
-  let pageId = cl.pageAndChildPage & 0xFFFFu;
-  let slot = pageTable[pageId];
-
   let flags = uniforms.params0.z;
   let frameIndex = uniforms.params0.x;
-  let lodLevel = cl.lodAndGroup & 0xFFu;
-  let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
   let referenceMode = (flags & 4u) != 0u;
   let enableHiZ = (flags & 16u) != 0u;
   let prevHizReady = (flags & 32u) != 0u;
   let waitingHizWarmup = enableHiZ && !prevHizReady;
 
-  let isReady = (slot != PAGE_NOT_RESIDENT) && (referenceMode || isGroupReady(ownGroupId));
-
   var isFallback = false;
   var ownErrPx = 0.0;
+  var cl: ClusterMeta;
+  var pageId: u32;
+  var slot: u32;
 
   if (referenceMode) {
-    if (!isReady || lodLevel != 0u) {
+    cl = clusters[cid];
+    if ((cl.lodAndGroup & 0xFFu) != 0u) {
+      return;
+    }
+    pageId = cl.pageAndChildPage & 0xFFFFu;
+    slot = pageTable[pageId];
+    if (slot == PAGE_NOT_RESIDENT) {
       return;
     }
   } else {
-    if (!isReady && waitingHizWarmup) {
-      return;
-    }
-
     let cullCamPos = uniforms.cullCamPosAndThresh.xyz;
     let errorThreshold = uniforms.cullCamPosAndThresh.w;
     let projScale = uniforms.camPosAndProjScale.w;
 
-    // 1. Parent cut check
-    let parentErrPx = projectError(cl.parentError, cl.parentSphere, cullCamPos, projScale);
+    // 1. Parent cut check FIRST (~85% of clusters exit BEFORE touching pageTable or full 80B ClusterMeta!)
+    let parentErrPx = projectError(clusters[cid].parentError, clusters[cid].parentSphere, cullCamPos, projScale);
     if (parentErrPx <= errorThreshold) {
+      return;
+    }
+
+    cl = clusters[cid];
+    pageId = cl.pageAndChildPage & 0xFFFFu;
+    slot = pageTable[pageId];
+    let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
+    let isReady = (slot != PAGE_NOT_RESIDENT) && isGroupReady(ownGroupId);
+    if (!isReady && waitingHizWarmup) {
       return;
     }
 

@@ -69,41 +69,44 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let dt = marchDist / f32(numSteps);
   let themeId = i32(round(vp.beamColorAndTheme.w));
 
-  // Linearized orthographic shadow-space ray marching: 2 mat4 multiplies outside the loop instead of 44 inside!
+  // Pre-bake orthographic shadow UV + depth step ONCE outside the 28-step march loop!
   let sCam = (vp.shadowViewProj * vec4<f32>(vp.camPosAndTime.xyz, 1.0)).xyz;
   let sDir = (vp.shadowViewProj * vec4<f32>(rayDir * dt, 0.0)).xyz;
-  var sPos = sCam + sDir * jitter;
+  let uvCam = vec3<f32>(sCam.x * 0.5 + 0.5, 0.5 - sCam.y * 0.5, sCam.z - 0.0008);
+  let uvDir = vec3<f32>(sDir.x * 0.5, -sDir.y * 0.5, sDir.z);
+  var suvPos = uvCam + uvDir * jitter;
   let wStep = rayDir * dt;
   var wp = vp.camPosAndTime.xyz + wStep * jitter;
 
   var accum = 0.0;
   for (var i: i32 = 0; i < numSteps; i = i + 1) {
-    let suv = vec2<f32>(sPos.x * 0.5 + 0.5, 0.5 - sPos.y * 0.5);
-    let inBox = step(0.005, suv.x) * step(suv.x, 0.995) *
-                step(0.005, suv.y) * step(suv.y, 0.995) *
-                step(0.0, sPos.z) * step(sPos.z, 1.0);
-    let lit = textureSampleCompareLevel(
-      shadowMapTex,
-      shadowCmpSampler,
-      clamp(suv, vec2<f32>(0.002), vec2<f32>(0.998)),
-      clamp(sPos.z - 0.0008, 0.0, 1.0)
-    );
-
-    let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
-    var zoneBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
-    if (themeId == 1) {
-      // Polar mist shafts slicing cleanly through the glacial fjord sea-stacks
-      zoneBoost = 0.58 + 0.65 * exp(-max(wp.y, 0.0) * 0.08);
-    } else if (themeId == 2) {
-      // Lush misty rainforest canopy shafts throughout the sunken Khmer temple courtyard
-      zoneBoost = 0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z);
+    if (
+      suvPos.x >= 0.005 && suvPos.x <= 0.995 &&
+      suvPos.y >= 0.005 && suvPos.y <= 0.995 &&
+      suvPos.z >= 0.0 && suvPos.z <= 1.0
+    ) {
+      let lit = textureSampleCompareLevel(
+        shadowMapTex,
+        shadowCmpSampler,
+        suvPos.xy,
+        suvPos.z
+      );
+      if (lit > 0.001) {
+        let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
+        var zoneBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
+        if (themeId == 1) {
+          zoneBoost = 0.58 + 0.65 * exp(-max(wp.y, 0.0) * 0.08);
+        } else if (themeId == 2) {
+          zoneBoost = 0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z);
+        }
+        accum += lit * hDens * zoneBoost;
+      }
     }
-    accum += lit * inBox * hDens * zoneBoost * dt;
-    sPos += sDir;
+    suvPos += uvDir;
     wp += wStep;
   }
 
-  let beamStrength = accum * phase * vp.sunDirAndStrength.w * select(1.0, 0.0, vp.resInfo.w > 0.5);
+  let beamStrength = accum * dt * phase * vp.sunDirAndStrength.w * select(1.0, 0.0, vp.resInfo.w > 0.5);
   let beamCol = vp.beamColorAndTheme.xyz * min(beamStrength, 1.15);
   return vec4<f32>(beamCol, 1.0);
 }

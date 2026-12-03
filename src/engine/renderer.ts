@@ -98,8 +98,7 @@ interface HizPyramidResources {
   hizFullView: GPUTextureView;
   mipParamBuffers: GPUBuffer[];
   mip0BindGroup: GPUBindGroup;
-  reduceBindGroups: GPUBindGroup[];
-  mipSizes: Array<{ w: number; h: number }>;
+  hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>;
 }
 
 export class VirtualMeshRenderer {
@@ -158,6 +157,7 @@ export class VirtualMeshRenderer {
   private cullPhase2Pipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
+  private hizReduce4Pipeline!: GPUComputePipeline;
 
   private renderPipelineCanvas!: GPURenderPipeline;
   private skyPipelineCanvas!: GPURenderPipeline;
@@ -171,6 +171,7 @@ export class VirtualMeshRenderer {
   private computeBGL1!: GPUBindGroupLayout;
   private hizMip0BGL!: GPUBindGroupLayout;
   private hizReduceBGL!: GPUBindGroupLayout;
+  private hizReduce4BGL!: GPUBindGroupLayout;
   private renderBGL!: GPUBindGroupLayout;
 
   private computeBG0: GPUBindGroup | null = null;
@@ -413,6 +414,36 @@ export class VirtualMeshRenderer {
         },
       ],
     });
+    this.hizReduce4BGL = this.device.createBindGroupLayout({
+      label: 'vgm-hiz-reduce4-bgl',
+      entries: [
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
 
     this.hizMip0Pipeline = this.device.createComputePipeline({
       label: 'vgm-hiz-mip0',
@@ -423,6 +454,11 @@ export class VirtualMeshRenderer {
       label: 'vgm-hiz-reduce',
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
       compute: { module: hizModule, entryPoint: 'reduce_mip' },
+    });
+    this.hizReduce4Pipeline = this.device.createComputePipeline({
+      label: 'vgm-hiz-reduce4',
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizReduce4BGL] }),
+      compute: { module: hizModule, entryPoint: 'reduce_mip4' },
     });
 
     // Render Pipelines (includes road SDF lookup texture & sampler for Open-World racing circuit)
@@ -654,25 +690,45 @@ export class VirtualMeshRenderer {
       ],
     });
 
-    const reduceBindGroups: GPUBindGroup[] = [];
-    for (let m = 1; m < mipCount; m++) {
-      const pm = makeParamBuf(
-        mipSizes[m - 1].w,
-        mipSizes[m - 1].h,
-        mipSizes[m].w,
-        mipSizes[m].h
-      );
-      reduceBindGroups.push(
-        this.device.createBindGroup({
-          label: `vgm-hiz-reduce-${m}`,
-          layout: this.hizReduceBGL,
-          entries: [
-            { binding: 0, resource: { buffer: pm } },
-            { binding: 2, resource: mipViews[m] },
-            { binding: 3, resource: mipViews[m - 1] },
-          ],
-        })
-      );
+    const hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
+    for (let m = 1; m < mipCount; ) {
+      const dst1 = mipSizes[m];
+      if (m + 3 < mipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
+        hizSteps.push({
+          is4Mip: true,
+          bg: this.device.createBindGroup({
+            label: `vgm-hiz-reduce4-${m}`,
+            layout: this.hizReduce4BGL,
+            entries: [
+              { binding: 2, resource: mipViews[m] },
+              { binding: 3, resource: mipViews[m - 1] },
+              { binding: 4, resource: mipViews[m + 1] },
+              { binding: 5, resource: mipViews[m + 2] },
+              { binding: 6, resource: mipViews[m + 3] },
+            ],
+          }),
+          wgX: dst1.w >>> 3,
+          wgY: dst1.h >>> 3,
+        });
+        m += 4;
+      } else {
+        const pm = makeParamBuf(mipSizes[m - 1].w, mipSizes[m - 1].h, dst1.w, dst1.h);
+        hizSteps.push({
+          is4Mip: false,
+          bg: this.device.createBindGroup({
+            label: `vgm-hiz-reduce-${m}`,
+            layout: this.hizReduceBGL,
+            entries: [
+              { binding: 0, resource: { buffer: pm } },
+              { binding: 2, resource: mipViews[m] },
+              { binding: 3, resource: mipViews[m - 1] },
+            ],
+          }),
+          wgX: Math.ceil(dst1.w / 8),
+          wgY: Math.ceil(dst1.h / 8),
+        });
+        m += 1;
+      }
     }
 
     this.hizRes = {
@@ -687,8 +743,7 @@ export class VirtualMeshRenderer {
       hizFullView,
       mipParamBuffers,
       mip0BindGroup,
-      reduceBindGroups,
-      mipSizes,
+      hizSteps,
     };
     this.prevHizValid = false;
     this.rebindComputeGroup1();
@@ -709,13 +764,15 @@ export class VirtualMeshRenderer {
     pass.setBindGroup(0, hiz.mip0BindGroup);
     pass.dispatchWorkgroups(Math.ceil(hiz.hizW0 / 8), Math.ceil(hiz.hizH0 / 8));
 
-    pass.setPipeline(this.hizReducePipeline);
-    for (let m = 1; m < hiz.mipCount; m++) {
-      pass.setBindGroup(0, hiz.reduceBindGroups[m - 1]);
-      pass.dispatchWorkgroups(
-        Math.ceil(hiz.mipSizes[m].w / 8),
-        Math.ceil(hiz.mipSizes[m].h / 8)
-      );
+    let curPipe4: boolean | null = null;
+    for (let i = 0; i < hiz.hizSteps.length; i++) {
+      const st = hiz.hizSteps[i];
+      if (curPipe4 !== st.is4Mip) {
+        pass.setPipeline(st.is4Mip ? this.hizReduce4Pipeline : this.hizReducePipeline);
+        curPipe4 = st.is4Mip;
+      }
+      pass.setBindGroup(0, st.bg);
+      pass.dispatchWorkgroups(st.wgX, st.wgY);
     }
   }
 
