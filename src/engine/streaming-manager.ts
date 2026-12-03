@@ -80,16 +80,34 @@ export class StreamingManager {
     this.pool = pool;
     this.totalNetworkBytes = meta.initialBytesDownloaded;
     this.totalWireBytes = meta.initialWireBytes;
-    if ('committedPagesProvider' in pool) {
-      (pool as { committedPagesProvider: (() => number) | null }).committedPagesProvider = () => {
-        // Count ALL inFlight + readyToInstall + approved-queued demand pages without double-counting!
-        let count = this.inFlightPages.size + this.readyToInstall.size;
+    if ('committedBlocksProvider' in pool && 'pageBlocks' in pool) {
+      const p = pool as unknown as {
+        pageBlocks: Uint16Array;
+        committedBlocksProvider: (() => number) | null;
+        inFlightReadyBlocksProvider: (() => number) | null;
+      };
+      const pb = p.pageBlocks;
+      p.inFlightReadyBlocksProvider = () => {
+        let blocks = 0;
+        for (const pid of this.inFlightPages) blocks += pb[pid];
+        for (const pid of this.readyToInstall.keys()) {
+          if (!this.inFlightPages.has(pid)) blocks += pb[pid];
+        }
+        return blocks;
+      };
+      p.committedBlocksProvider = () => {
+        // Exact 4 KB block count across ALL inFlight + readyToInstall + approved-queued demand (no double-count!)
+        let blocks = 0;
+        for (const pid of this.inFlightPages) blocks += pb[pid];
+        for (const pid of this.readyToInstall.keys()) {
+          if (!this.inFlightPages.has(pid)) blocks += pb[pid];
+        }
         for (const pid of this.pageDemandPriorities.keys()) {
           if (!this.inFlightPages.has(pid) && !this.readyToInstall.has(pid) && !this.pool.isResident(pid)) {
-            count++;
+            blocks += pb[pid];
           }
         }
-        return count;
+        return blocks;
       };
     }
   }
@@ -367,8 +385,8 @@ export class StreamingManager {
           continue;
         }
         const defers = this.readyDeferCounts.get(pid) ?? 0;
-        // Defer still-demanded pages briefly when burst flight hits temporary loadAge grace!
-        if (this.pageDemandPriorities.has(pid) && defers < 8) {
+        // Defer still-demanded pages briefly past the 12-frame loadAge + feedback-lag grace window!
+        if (this.pageDemandPriorities.has(pid) && defers < 16) {
           this.readyDeferCounts.set(pid, defers + 1);
         } else {
           this.readyToInstall.delete(pid);

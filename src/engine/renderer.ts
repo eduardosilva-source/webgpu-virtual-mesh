@@ -1140,8 +1140,8 @@ export class VirtualMeshRenderer {
       this.device.queue.submit([encoder.finish()]);
       this.frameIndex = res.frameIndex;
 
-      if (res.pendingFeedback.length > 0) {
-        this.canyon.beginFeedbackReadbacks(res.pendingFeedback, res.frameIndex);
+      if (res.pendingFeedbackSlot >= 0) {
+        this.canyon.beginFeedbackReadbacks(res.pendingFeedbackSlot, res.frameIndex);
       }
       if (recordTs && res.tsMask !== 0) {
         this.readTimestampSlotAsync(querySlotIdx, false, true, res.tsMask);

@@ -652,24 +652,27 @@ export class SharedGpuPageArena {
     if (candidates.length === 0) return allowed;
 
     const admitSettled = currentFrame - this.lastCameraChangeFrame > 52;
-    // Exact conservation of blocks across ALL slices:
-    //  - For OTHER slices (s !== slice): count inFlight + readyToInstall + queued demand!
-    //  - For THIS slice: count only alreadyCommittedPages (inFlight + ready), since its queued demand is being recomputed now!
-    let globalCommittedBlocks = alreadyCommittedPages * slice.avgBlocksPerPage;
+    // Exact conservation of 4 KB blocks across ALL slices:
+    //  - For OTHER slices (s !== slice): exact sum of inFlight + readyToInstall + queued demand blocks!
+    //  - For THIS slice: exact sum of ALL inFlight + readyToInstall blocks (even stale-stop pages still arriving)!
+    let globalCommittedBlocks = slice.inFlightReadyBlocksProvider
+      ? slice.inFlightReadyBlocksProvider()
+      : alreadyCommittedPages * slice.avgBlocksPerPage;
     for (let i = 0; i < this.slices.length; i++) {
       const s = this.slices[i];
       if (s === slice) continue;
-      const liveCommitted = s.committedPagesProvider ? s.committedPagesProvider() : s.lastCommittedPages;
-      globalCommittedBlocks += liveCommitted * s.avgBlocksPerPage;
+      globalCommittedBlocks += s.committedBlocksProvider
+        ? s.committedBlocksProvider()
+        : s.lastCommittedPages * s.avgBlocksPerPage;
     }
 
     // Fast-path ONLY before first eviction (100% contiguous virgin arena -> zero entries/blockOwner scan!)
     // Once evictions occur, ALWAYS run exact contiguous span admission so 1-3 block crumbs are never over-admitted!
     if (this.totalEvictions === 0) {
       let totalCandBlocks = 0;
+      const pBlocks = slice.pageBlocks;
       for (let i = 0; i < candidates.length; i++) {
-        const rawB = Math.max(1, Math.ceil(slice.meta.pages[candidates[i].pageId].decodedByteSize / SHARED_BLOCK_BYTES));
-        totalCandBlocks += rawB <= 4 ? 4 : rawB;
+        totalCandBlocks += pBlocks[candidates[i].pageId];
       }
       if (this.freeBlocks >= Math.round(globalCommittedBlocks) + totalCandBlocks + 512) {
         for (let i = 0; i < candidates.length; i++) {
@@ -796,13 +799,13 @@ export class SharedGpuPageArena {
       return true;
     };
 
+    const pBlocks = slice.pageBlocks;
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i];
       if (slice.evictedAtCameraEpoch[c.pageId] === this.cameraEpoch) {
         continue;
       }
-      const rawB = Math.max(1, Math.ceil(slice.meta.pages[c.pageId].decodedByteSize / SHARED_BLOCK_BYTES));
-      const needB = rawB <= 4 ? 4 : rawB;
+      const needB = pBlocks[c.pageId];
       if (takeSpan(needB)) {
         allowed.add(c.pageId);
       } else if (activeUsedBits) {
@@ -897,6 +900,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   readonly groupBitsWordOffset: number;
   readonly groupBitWordsCount: number;
   readonly avgBlocksPerPage: number;
+  readonly pageBlocks: Uint16Array;
 
   readonly pagePoolBuffer: GPUBuffer;
   readonly pageTableBuffer: GPUBuffer;
@@ -911,23 +915,25 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
   readonly groupReady: Uint8Array;
   readonly groupReadyChildren: Uint32Array;
+  readonly pageTableCombinedCpu: Uint32Array;
   readonly groupBitWords: Uint32Array;
 
   lastFeedbackGpuFrame = 0;
   lastProtectedPages?: Set<number>;
   lastCommittedPages = 0;
-  committedPagesProvider: (() => number) | null = null;
+  committedBlocksProvider: (() => number) | null = null;
+  inFlightReadyBlocksProvider: (() => number) | null = null;
 
   private residentPageCount = 0;
   private residentGeometryBytes = 0;
   private totalEvictions = 0;
   private totalInstalls = 0;
 
-  private dirtyPageIds: number[] = [];
-  private dirtyPageMark: Uint8Array;
-  private dirtyBitWordIds: number[] = [];
-  private dirtyBitWordMark: Uint8Array;
-  private runScratch = new Uint32Array(256);
+  // O(1) dirty range tracking -> 1 single writeBuffer IPC per dirty slice instead of 30+ scattered runs!
+  private dirtyTableMinWord = 0x7fffffff;
+  private dirtyTableMaxWord = -1;
+  private dirtyLoadMin = 0x7fffffff;
+  private dirtyLoadMax = -1;
 
   constructor(arena: SharedGpuPageArena, meta: VgmMetadata) {
     this.arena = arena;
@@ -943,10 +949,13 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.groupBitsWordOffset = totalPages;
     this.groupBitWordsCount = Math.max(1, Math.ceil(totalGroups / 32));
 
+    this.pageBlocks = new Uint16Array(totalPages);
     let sumBlocks = 0;
     for (let p = 0; p < totalPages; p++) {
       const rb = Math.max(1, Math.ceil(meta.pages[p].decodedByteSize / SHARED_BLOCK_BYTES));
-      sumBlocks += rb <= 4 ? 4 : rb;
+      const b = rb <= 4 ? 4 : rb;
+      this.pageBlocks[p] = b;
+      sumBlocks += b;
     }
     this.avgBlocksPerPage = totalPages > 0 ? sumBlocks / totalPages : 4;
 
@@ -959,12 +968,12 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
     this.groupReady = new Uint8Array(totalGroups);
     this.groupReadyChildren = new Uint32Array(totalGroups);
-    this.groupBitWords = new Uint32Array(this.groupBitWordsCount);
-
-    this.dirtyPageMark = new Uint8Array(totalPages);
-    this.dirtyBitWordMark = new Uint8Array(this.groupBitWordsCount);
 
     const combinedTableWords = totalPages + this.groupBitWordsCount;
+    this.pageTableCombinedCpu = new Uint32Array(combinedTableWords);
+    this.pageTableCombinedCpu.fill(PAGE_NOT_RESIDENT, 0, totalPages);
+    this.groupBitWords = this.pageTableCombinedCpu.subarray(this.groupBitsWordOffset);
+
     this.pageTableBuffer = this.device.createBuffer({
       label: `vgm-shared-pt-${meta.assetId}`,
       size: combinedTableWords * 4,
@@ -976,9 +985,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
-    const initCombined = new Uint32Array(combinedTableWords);
-    initCombined.fill(PAGE_NOT_RESIDENT, 0, totalPages);
-    this.device.queue.writeBuffer(this.pageTableBuffer, 0, initCombined);
+    this.device.queue.writeBuffer(this.pageTableBuffer, 0, this.pageTableCombinedCpu.buffer as ArrayBuffer);
 
     // Pin & install root page(s) immediately
     const rootBatch: Array<{ pageId: number; payload: Uint8Array; priority: number }> = [];
@@ -1022,11 +1029,12 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     return this.arena.freeBlocks >= 4;
   }
 
-  private markPageDirty(pid: number): void {
-    if (!this.dirtyPageMark[pid]) {
-      this.dirtyPageMark[pid] = 1;
-      this.dirtyPageIds.push(pid);
-    }
+  private markPageDirty(pid: number, blockWord: number): void {
+    this.pageTableCombinedCpu[pid] = blockWord;
+    if (pid < this.dirtyTableMinWord) this.dirtyTableMinWord = pid;
+    if (pid > this.dirtyTableMaxWord) this.dirtyTableMaxWord = pid;
+    if (pid < this.dirtyLoadMin) this.dirtyLoadMin = pid;
+    if (pid > this.dirtyLoadMax) this.dirtyLoadMax = pid;
   }
 
   private setGroupReadyBit(gid: number, ready: boolean): void {
@@ -1036,10 +1044,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     const next = ready ? (prev | bit) >>> 0 : (prev & ~bit) >>> 0;
     if (next !== prev) {
       this.groupBitWords[wordIdx] = next;
-      if (!this.dirtyBitWordMark[wordIdx]) {
-        this.dirtyBitWordMark[wordIdx] = 1;
-        this.dirtyBitWordIds.push(wordIdx);
-      }
+      const combinedIdx = this.groupBitsWordOffset + wordIdx;
+      if (combinedIdx < this.dirtyTableMinWord) this.dirtyTableMinWord = combinedIdx;
+      if (combinedIdx > this.dirtyTableMaxWord) this.dirtyTableMaxWord = combinedIdx;
     }
   }
 
@@ -1102,7 +1109,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.residentPageCount--;
     this.residentGeometryBytes -= entry.byteSize;
     this.totalEvictions++;
-    this.markPageDirty(pid);
+    this.markPageDirty(pid, PAGE_NOT_RESIDENT);
   }
 
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void {
@@ -1227,7 +1234,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.residentPageCount++;
       this.residentGeometryBytes += byteLen;
       this.totalInstalls++;
-      this.markPageDirty(pid);
+      this.markPageDirty(pid, entry.startBlock);
 
       // Coalesced staging upload (1 writeBuffer/frame via arena.endInstallBatch!)
       const dstByteOff = entry.startBlock * SHARED_BLOCK_BYTES;
@@ -1257,74 +1264,33 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
   flushDirtyTables(): number {
     let bytesUploaded = 0;
-    if (this.dirtyPageIds.length > 0) {
-      this.dirtyPageIds.sort((a, b) => a - b);
-      let i = 0;
-      while (i < this.dirtyPageIds.length) {
-        const startP = this.dirtyPageIds[i];
-        let endP = startP;
-        while (i + 1 < this.dirtyPageIds.length && this.dirtyPageIds[i + 1] === endP + 1) {
-          i++;
-          endP = this.dirtyPageIds[i];
-        }
-        const count = endP - startP + 1;
-        if (this.runScratch.length < count) {
-          this.runScratch = new Uint32Array(Math.max(count * 2, 256));
-        }
-        for (let k = 0; k < count; k++) {
-          const e = this.pageToEntry[startP + k];
-          this.runScratch[k] = e ? e.startBlock : PAGE_NOT_RESIDENT;
-        }
-        this.device.queue.writeBuffer(
-          this.pageTableBuffer,
-          startP * 4,
-          this.runScratch.buffer as ArrayBuffer,
-          0,
-          count * 4
-        );
-        // Coalesce pageLoadFramesBuffer in the exact same contiguous run (zero per-page 4B IPC calls!)
-        this.device.queue.writeBuffer(
-          this.pageLoadFramesBuffer,
-          startP * 4,
-          this.pageLoadFrame.buffer as ArrayBuffer,
-          startP * 4,
-          count * 4
-        );
-        bytesUploaded += count * 8;
-        i++;
-      }
-      for (let i2 = 0; i2 < this.dirtyPageIds.length; i2++) {
-        this.dirtyPageMark[this.dirtyPageIds[i2]] = 0;
-      }
-      this.dirtyPageIds.length = 0;
+    if (this.dirtyTableMinWord <= this.dirtyTableMaxWord) {
+      const startW = this.dirtyTableMinWord;
+      const countW = this.dirtyTableMaxWord - startW + 1;
+      this.device.queue.writeBuffer(
+        this.pageTableBuffer,
+        startW * 4,
+        this.pageTableCombinedCpu.buffer as ArrayBuffer,
+        startW * 4,
+        countW * 4
+      );
+      bytesUploaded += countW * 4;
+      this.dirtyTableMinWord = 0x7fffffff;
+      this.dirtyTableMaxWord = -1;
     }
-
-    if (this.dirtyBitWordIds.length > 0) {
-      this.dirtyBitWordIds.sort((a, b) => a - b);
-      let i = 0;
-      while (i < this.dirtyBitWordIds.length) {
-        const startW = this.dirtyBitWordIds[i];
-        let endW = startW;
-        while (i + 1 < this.dirtyBitWordIds.length && this.dirtyBitWordIds[i + 1] === endW + 1) {
-          i++;
-          endW = this.dirtyBitWordIds[i];
-        }
-        const count = endW - startW + 1;
-        const dstByteOff = (this.groupBitsWordOffset + startW) * 4;
-        this.device.queue.writeBuffer(
-          this.pageTableBuffer,
-          dstByteOff,
-          this.groupBitWords.buffer as ArrayBuffer,
-          startW * 4,
-          count * 4
-        );
-        bytesUploaded += count * 4;
-        i++;
-      }
-      for (let i2 = 0; i2 < this.dirtyBitWordIds.length; i2++) {
-        this.dirtyBitWordMark[this.dirtyBitWordIds[i2]] = 0;
-      }
-      this.dirtyBitWordIds.length = 0;
+    if (this.dirtyLoadMin <= this.dirtyLoadMax) {
+      const startP = this.dirtyLoadMin;
+      const countP = this.dirtyLoadMax - startP + 1;
+      this.device.queue.writeBuffer(
+        this.pageLoadFramesBuffer,
+        startP * 4,
+        this.pageLoadFrame.buffer as ArrayBuffer,
+        startP * 4,
+        countP * 4
+      );
+      bytesUploaded += countP * 4;
+      this.dirtyLoadMin = 0x7fffffff;
+      this.dirtyLoadMax = -1;
     }
     return bytesUploaded;
   }
@@ -1354,10 +1320,6 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.groupReady.fill(0);
     this.groupReadyChildren.fill(0);
     this.groupBitWords.fill(0);
-    this.dirtyPageMark.fill(0);
-    this.dirtyPageIds.length = 0;
-    this.dirtyBitWordMark.fill(0);
-    this.dirtyBitWordIds.length = 0;
 
     const rootSeeds: number[] = [];
     for (let r = 0; r < this.meta.header.rootPageCount; r++) {
@@ -1367,16 +1329,16 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       for (const g of sortedGrps) rootSeeds.push(g);
     }
     this.tryActivateGroupsFrom(rootSeeds);
-    this.dirtyBitWordMark.fill(0);
-    this.dirtyBitWordIds.length = 0;
 
-    const combined = new Uint32Array(totalPages + this.groupBitWordsCount);
     for (let pid = 0; pid < totalPages; pid++) {
       const e = this.pageToEntry[pid];
-      combined[pid] = e ? e.startBlock : PAGE_NOT_RESIDENT;
+      this.pageTableCombinedCpu[pid] = e ? e.startBlock : PAGE_NOT_RESIDENT;
     }
-    combined.set(this.groupBitWords, this.groupBitsWordOffset);
-    this.device.queue.writeBuffer(this.pageTableBuffer, 0, combined);
+    this.dirtyTableMinWord = 0x7fffffff;
+    this.dirtyTableMaxWord = -1;
+    this.dirtyLoadMin = 0x7fffffff;
+    this.dirtyLoadMax = -1;
+    this.device.queue.writeBuffer(this.pageTableBuffer, 0, this.pageTableCombinedCpu.buffer as ArrayBuffer);
   }
 
   getStats() {
