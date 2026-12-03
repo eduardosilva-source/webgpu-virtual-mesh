@@ -333,14 +333,14 @@ export class GpuPagePool implements IPagePool {
       if (!this.isPageEvictable(pid)) continue;
 
       const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
-      // Brief grace period (8 frames) so 3-slot async GPU feedback observes & stamps freshly installed pages
-      if (currentFrame > 16 && loadAge < 8) continue;
+      // Brief grace period (6 frames = 2x feedback ring depth) so GPU feedback observes newly installed pages
+      if (currentFrame > 16 && loadAge < 6) continue;
 
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      if (age >= 5) {
+      if (age >= 3) {
         staleEvictable++;
-      } else if (!cameraSettled && loadAge >= 12) {
+      } else if (!cameraSettled && loadAge >= 10) {
         activeEvictablePrios.push(this.pagePriority[pid]);
       }
     }
@@ -398,7 +398,7 @@ export class GpuPagePool implements IPagePool {
       if (pid < 0 || !this.isPageEvictable(pid)) continue;
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      if (age >= 5) return true;
+      if (age >= 3) return true;
       if (incomingPrio > this.pagePriority[pid] * 3.0) return true;
     }
     return false;
@@ -420,17 +420,17 @@ export class GpuPagePool implements IPagePool {
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
 
-      // Never evict a page before 3-slot async GPU feedback has had a chance to observe it (8 frames)
-      if (currentFrame > 16 && loadAge < 8) {
+      // Never evict a page before 3-slot async GPU feedback has had a chance to observe it (6 frames)
+      if (currentFrame > 16 && loadAge < 6) {
         continue;
       }
-      if (age < 5 && (cameraSettled || loadAge < 12 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
+      if (age < 3 && (cameraSettled || loadAge < 10 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
         continue;
       }
 
       // Strongly evict off-screen/occluded stale pages first (oldest first);
       // only touch active on-screen pages during active motion/settling when incoming error dominates >= 3x!
-      const activePenalty = age < 5 ? 1e11 + this.pagePriority[pid] : 0;
+      const activePenalty = age < 3 ? 1e11 + this.pagePriority[pid] : 0;
       const score = lastUsed + activePenalty;
       if (score < bestScore) {
         bestScore = score;

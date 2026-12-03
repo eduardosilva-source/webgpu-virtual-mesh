@@ -1920,13 +1920,11 @@ export class CanyonSanctumRenderer {
     }
     if (anyPendingInstalls && this.sharedArena) {
       const installT0 = performance.now();
-      const maxGlobalPages = moved ? 80 : 512;
-      const cpuBudgetMs = moved ? 2.0 : 6.0;
-      const minGuaranteedPages = moved ? 16 : 64;
+      const maxGlobalPages = moved ? 64 : 512;
+      const cpuBudgetMs = moved ? 1.5 : 6.0;
+      const minGuaranteedPages = moved ? 12 : 64;
       const numGroups = this.groups.length;
-      const perAssetPass1Cap = moved
-        ? Math.max(8, Math.ceil(maxGlobalPages / Math.max(1, Math.min(numGroups, 4))))
-        : 256;
+      const perAssetPass1Cap = moved ? 12 : 256;
 
       this.sharedArena.beginInstallBatch(this.frameIndex);
       // Pass 1: Fair round-robin slice per asset so coarse pages of ALL visible assets land together

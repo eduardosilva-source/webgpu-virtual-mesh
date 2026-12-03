@@ -885,7 +885,7 @@ async function sendCompressedIfAccepted(req, res, payloadBuf, contentType, extra
   let wireBuf = payloadBuf;
   if (allowCompress && zstdAsync && acceptEnc.includes('zstd')) {
     wireBuf = await zstdAsync(payloadBuf, {
-      params: { [zlib.constants.ZSTD_c_compressionLevel]: 2 },
+      params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 },
     });
     headers['Content-Encoding'] = 'zstd';
   } else if (allowCompress && acceptEnc.includes('br')) {
@@ -1083,7 +1083,7 @@ export function createVgmServer(options = {}) {
           const vmtBuf = buildVmt3MetaBuffer(rawBuf);
           let wireBuf = vmtBuf;
           if (encKey === 'br') {
-            wireBuf = await brotliAsync(vmtBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } });
+            wireBuf = await brotliAsync(vmtBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 10 } });
           } else if (encKey === 'zstd' && zstdAsync) {
             wireBuf = await zstdAsync(vmtBuf, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 9 } });
           } else if (encKey === 'gzip') {

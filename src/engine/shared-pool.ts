@@ -327,10 +327,10 @@ export class SharedGpuPageArena {
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
       const prio = s.pagePriority[e.pageId];
-      const stale = age >= 5;
+      const stale = age >= 3;
 
       if (stale) {
-        if (currentFrame > 16 && loadAge < 8) continue;
+        if (currentFrame > 16 && loadAge < 6) continue;
         const vc: VictimCand = { entry: e, stale: true, age, prio };
         this.victimByEntryId[e.id] = vc;
         this.staleAll.push(vc);
@@ -342,7 +342,7 @@ export class SharedGpuPageArena {
           this.staleSizesSorted.push(e.numBlocks);
         }
         bucket.push(vc);
-      } else if (!this.batchInstallSettled && loadAge >= 12) {
+      } else if (!this.batchInstallSettled && loadAge >= 10) {
         const vc: VictimCand = { entry: e, stale: false, age, prio };
         this.victimByEntryId[e.id] = vc;
         this.activeAll.push(vc);
@@ -725,10 +725,10 @@ export class SharedGpuPageArena {
         const refFrame = s.lastFeedbackGpuFrame;
         const lastUsed = s.pageLastUsedFrame[e.pageId];
         const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-        if (age >= 5) {
-          if (currentFrame > 16 && loadAge < 8) continue;
+        if (age >= 3) {
+          if (currentFrame > 16 && loadAge < 6) continue;
           this.staleMark[e.id] = 1;
-        } else if (!admitSettled && loadAge >= 12) {
+        } else if (!admitSettled && loadAge >= 10) {
           this.admitBaseActive.push({ blocks: e.numBlocks, prio: s.pagePriority[e.pageId] });
         }
       }
@@ -836,7 +836,7 @@ export class SharedGpuPageArena {
       const refFrame = s.lastFeedbackGpuFrame;
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      if (age >= 5 || incomingPrio > s.pagePriority[e.pageId] * 3.0) {
+      if (age >= 3 || incomingPrio > s.pagePriority[e.pageId] * 3.0) {
         avail += e.numBlocks;
         if (avail >= needBlocks) return true;
       }
