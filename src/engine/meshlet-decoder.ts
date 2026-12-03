@@ -1,6 +1,7 @@
 import type { Vec3 } from './math.ts';
 
 export const VMZ5_MAGIC = 0x355a4d56; // "VMZ5" adaptive-precision Exp+RawBits predictive meshlet page
+export const VMZ6_MAGIC = 0x365a4d56; // "VMZ6" K=160 Exp+RawBits + direct wrapped Nor/Cav + restart-edge predictor
 export const VZB5_MAGIC = 0x35425a56; // "VZB5" multi-page SoA coalesced batch
 export const VGM2_MAGIC = 0x324d4756; // "VGM2" global cross-asset SoA coalesced batch
 
@@ -29,6 +30,8 @@ const scGnz = new Float64Array(256);
 const scPredA = new Int16Array(256);
 const scPredB = new Int16Array(256);
 const scPredC = new Int16Array(256);
+const scEdgeA = new Int16Array(256);
+const scEdgeB = new Int16Array(256);
 const scFifoA = new Int16Array(16);
 const scFifoB = new Int16Array(16);
 const scFifoOpp = new Int16Array(16);
@@ -57,6 +60,7 @@ function decodeClustersIntoGpuBitPack(
   decodedByteSize: number,
   hasUvs: boolean,
   isPos15: boolean,
+  isVmz6: boolean,
   sx: number,
   sy: number,
   sz: number,
@@ -119,12 +123,15 @@ function decodeClustersIntoGpuBitPack(
   let rbAcc = rb.bitAcc;
   let rbCnt = rb.bitCnt;
 
+  const directK = isVmz6 ? 160 : 16;
+  const shiftBack = isVmz6 ? 144 : 0;
+
   const readExp = (sym: number): number => {
     let u: number;
-    if (sym < 16) {
+    if (sym < directK) {
       u = sym;
     } else {
-      const adj = sym - 16;
+      const adj = sym - directK;
       const extra = (adj >>> 2) + 2; // 2..14
       const top = 4 | (adj & 3);
       while (rbCnt < extra) {
@@ -134,7 +141,7 @@ function decodeClustersIntoGpuBitPack(
       const low = rbAcc & ((1 << extra) - 1);
       rbAcc >>>= extra;
       rbCnt -= extra;
-      u = (top << extra) | low;
+      u = ((top << extra) | low) + shiftBack;
     }
     return (u >>> 1) ^ -(u & 1);
   };
@@ -144,10 +151,14 @@ function decodeClustersIntoGpuBitPack(
     const nv = bytes[hOff + 0];
     const nt = bytes[hOff + 1];
 
-    // 1. Decode Edge-FIFO triangles & build parallelogram vertex predictors + pre-rotate min-index CCW tris!
+    // 1. Decode Edge-FIFO triangles & build parallelogram + restart-edge predictors & pre-rotate CCW tris!
     scPredA.fill(-1, 0, nv);
     scPredB.fill(-1, 0, nv);
     scPredC.fill(-1, 0, nv);
+    if (isVmz6) {
+      scEdgeA.fill(-1, 0, nv);
+      scEdgeB.fill(-1, 0, nv);
+    }
     scFifoA.fill(-1);
     scFifoB.fill(-1);
     scFifoOpp.fill(-1);
@@ -179,11 +190,31 @@ function decodeClustersIntoGpuBitPack(
       } else {
         isRestart = true;
         const d0 = teBytes[tePos++];
-        n0 = d0 === 0 ? hwm++ : hwm - d0;
+        const n0New = d0 === 0;
+        n0 = n0New ? hwm++ : hwm - d0;
         const d1 = teBytes[tePos++];
-        n1 = d1 === 0 ? hwm++ : hwm - d1;
+        const n1New = d1 === 0;
+        n1 = n1New ? hwm++ : hwm - d1;
         const d2 = teBytes[tePos++];
-        n2 = d2 === 0 ? hwm++ : hwm - d2;
+        const n2New = d2 === 0;
+        n2 = n2New ? hwm++ : hwm - d2;
+        if (isVmz6) {
+          if (n1New && !n0New) {
+            scEdgeA[n1] = n0;
+          }
+          if (n2New) {
+            if (!n0New && !n1New) {
+              scEdgeA[n2] = n0;
+              scEdgeB[n2] = n1;
+            } else if (!n1New) {
+              scEdgeA[n2] = n1;
+            } else if (!n0New) {
+              scEdgeA[n2] = n0;
+            } else {
+              scEdgeA[n2] = n1;
+            }
+          }
+        }
       }
 
       const t3 = ti * 3;
@@ -255,13 +286,33 @@ function decodeClustersIntoGpuBitPack(
         pu = scU16[pa] + scU16[pb] - scU16[pc];
         pv = scV16[pa] + scV16[pb] - scV16[pc];
       } else if (i > 0) {
-        const pa = i - 1;
-        px = scGx[pa];
-        py = scGy[pa];
-        pz = scGz[pa];
-        pcav = scCav[pa];
-        pu = scU16[pa];
-        pv = scV16[pa];
+        if (isVmz6 && scEdgeA[i] >= 0) {
+          const ea = scEdgeA[i];
+          const eb = scEdgeB[i];
+          if (eb >= 0) {
+            px = (scGx[ea] + scGx[eb]) >> 1;
+            py = (scGy[ea] + scGy[eb]) >> 1;
+            pz = (scGz[ea] + scGz[eb]) >> 1;
+            pcav = (scCav[ea] + scCav[eb]) >> 1;
+            pu = (scU16[ea] + scU16[eb]) >> 1;
+            pv = (scV16[ea] + scV16[eb]) >> 1;
+          } else {
+            px = scGx[ea];
+            py = scGy[ea];
+            pz = scGz[ea];
+            pcav = scCav[ea];
+            pu = scU16[ea];
+            pv = scV16[ea];
+          }
+        } else {
+          const pa = i - 1;
+          px = scGx[pa];
+          py = scGy[pa];
+          pz = scGz[pa];
+          pcav = scCav[pa];
+          pu = scU16[pa];
+          pv = scV16[pa];
+        }
       }
 
       const gx = px + readExp(dxBytes[dxPos++]);
@@ -279,7 +330,12 @@ function decodeClustersIntoGpuBitPack(
       if (gz > maxZ) maxZ = gz;
 
       if (!hasUvs) {
-        scCav[i] = (pcav + readExp(cavBytes[cavPos++])) & 0x3f;
+        if (isVmz6) {
+          const cs = cavBytes[cavPos++];
+          scCav[i] = (pcav + ((cs >>> 1) ^ -(cs & 1))) & 0x3f;
+        } else {
+          scCav[i] = (pcav + readExp(cavBytes[cavPos++])) & 0x3f;
+        }
       } else {
         scCav[i] = 63;
         const qu = (pu + readExp(uvUBytes[uvUPos++])) & 0xffff;
@@ -402,8 +458,17 @@ function decodeClustersIntoGpuBitPack(
       if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
       let iy = Math.floor(oy * 127 + 0.5);
       if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
-      const nx = (((ix + 128) & 0xff) + readExp(nxBytes[nxPos++])) & 0xff;
-      const ny = (((iy + 128) & 0xff) + readExp(nyBytes[nyPos++])) & 0xff;
+      let nx: number;
+      let ny: number;
+      if (isVmz6) {
+        const sNx = nxBytes[nxPos++];
+        const sNy = nyBytes[nyPos++];
+        nx = (((ix + 128) & 0xff) + ((sNx >>> 1) ^ -(sNx & 1))) & 0xff;
+        ny = (((iy + 128) & 0xff) + ((sNy >>> 1) ^ -(sNy & 1))) & 0xff;
+      } else {
+        nx = (((ix + 128) & 0xff) + readExp(nxBytes[nxPos++])) & 0xff;
+        ny = (((iy + 128) & 0xff) + readExp(nyBytes[nyPos++])) & 0xff;
+      }
 
       if (bx > 0) {
         const v = (scGx[i] - minX) & bxMask;
@@ -493,14 +558,15 @@ function decodeClustersIntoGpuBitPack(
 export function decodeVmz5SinglePage(bytes: Uint8Array, aabbExtent: Vec3): Uint8Array {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const magic = dv.getUint32(0, true);
-  if (magic !== VMZ5_MAGIC) {
-    throw new Error(`Invalid VMZ5 magic: 0x${magic.toString(16)}`);
+  if (magic !== VMZ5_MAGIC && magic !== VMZ6_MAGIC) {
+    throw new Error(`Invalid VMZ5/VMZ6 magic: 0x${magic.toString(16)}`);
   }
   const decodedByteSize = dv.getUint32(4, true);
   const clCount = dv.getUint32(8, true);
   const flags = dv.getUint32(12, true);
   const hasUvs = (flags & 1) !== 0;
   const isPos15 = (flags & 2) !== 0;
+  const isVmz6 = magic === VMZ6_MAGIC || (flags & 4) !== 0;
   const posMax = isPos15 ? 32767.0 : 16383.0;
 
   const sx = Math.fround(aabbExtent[0]) / posMax;
@@ -525,6 +591,7 @@ export function decodeVmz5SinglePage(bytes: Uint8Array, aabbExtent: Vec3): Uint8
     decodedByteSize,
     hasUvs,
     isPos15,
+    isVmz6,
     sx,
     sy,
     sz,
@@ -590,6 +657,7 @@ export function decodeVzb5BatchInto(
   const flags = dv.getUint32(4, true);
   const hasUvs = (flags & 1) !== 0;
   const isPos15 = (flags & 2) !== 0;
+  const isVmz6 = (flags & 4) !== 0;
   const pageCount = dv.getUint32(8, true);
   const posMax = isPos15 ? 32767.0 : 16383.0;
 
@@ -638,6 +706,7 @@ export function decodeVzb5BatchInto(
       byteLengths[p],
       hasUvs,
       isPos15,
+      isVmz6,
       sx,
       sy,
       sz,
@@ -732,6 +801,7 @@ export function decodeVgm2BatchPacked(
     assetId: string;
     hasUvs: boolean;
     isPos15: boolean;
+    isVmz6: boolean;
     pageCount: number;
     rawDecodedBytes: number;
     wireWeight: number;
@@ -774,6 +844,7 @@ export function decodeVgm2BatchPacked(
       assetId,
       hasUvs: (vzbFlags & 1) !== 0,
       isPos15: (vzbFlags & 2) !== 0,
+      isVmz6: (vzbFlags & 4) !== 0,
       pageCount,
       rawDecodedBytes,
       wireWeight,
@@ -815,6 +886,7 @@ export function decodeVgm2BatchPacked(
         mg.byteLengths[p],
         mg.hasUvs,
         mg.isPos15,
+        mg.isVmz6,
         sx,
         sy,
         sz,

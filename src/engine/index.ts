@@ -57,6 +57,7 @@ export {
   decodeVzb5Batch,
   VGM2_MAGIC,
   VMZ5_MAGIC,
+  VMZ6_MAGIC,
   VZB5_MAGIC,
   type DecodedVgmPage,
 } from './meshlet-decoder.ts';

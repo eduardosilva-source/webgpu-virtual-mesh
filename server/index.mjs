@@ -19,6 +19,7 @@ const VGM_MAGIC = 0x334D4756;  // "VGM3"
 const VMT2_MAGIC = 0x32544D56; // "VMT2" group-deduplicated compact /meta wire format
 const VMT3_MAGIC = 0x33544D56; // "VMT3" watertight uf16 GroupBounds + group-rel 8-bit cullSpheres + varint + transpose
 const VMZ5_MAGIC = 0x355A4D56; // "VMZ5"
+const VMZ6_MAGIC = 0x365A4D56; // "VMZ6" (K=160 Exp+RawBits + direct wrapped Nor/Cav + restart-edge predictor)
 const VZB5_MAGIC = 0x35425A56; // "VZB5"
 const VGM2_MAGIC = 0x324D4756; // "VGM2" global cross-asset SoA coalesced batch
 const INVALID_GROUP_U32 = 0xffffffff;
@@ -916,7 +917,7 @@ async function readVmz5Slices(idx, sortedIds) {
   const pageCount = sortedIds.length;
   const hasUvs = (idx.header.flags & 8) !== 0;
   const posBits = (idx.header.flags >>> 8) & 31;
-  const vzbFlags = (hasUvs ? 1 : 0) | (posBits === 15 ? 2 : 0);
+  let vzbFlags = (hasUvs ? 1 : 0) | (posBits === 15 ? 2 : 0);
 
   const pageMetaBuf = Buffer.allocUnsafe(pageCount * 12);
   const streamLens = new Uint32Array(11);
@@ -958,9 +959,11 @@ async function readVmz5Slices(idx, sortedIds) {
       const blob = runBuf.subarray(tmpOff, tmpOff + p.byteSize);
       tmpOff += p.byteSize;
 
-      if (blob.readUInt32LE(0) !== VMZ5_MAGIC) {
-        throw new Error(`Corrupt VMZ5 page ${pid} in ${idx.id}`);
+      const pageMagic = blob.readUInt32LE(0);
+      if (pageMagic !== VMZ5_MAGIC && pageMagic !== VMZ6_MAGIC) {
+        throw new Error(`Corrupt VMZ5/VMZ6 page ${pid} in ${idx.id}`);
       }
+      if (pageMagic === VMZ6_MAGIC) vzbFlags |= 4;
       const decodedSize = blob.readUInt32LE(4);
       const clCount = blob.readUInt32LE(8);
       rawDecodedBytes += decodedSize;

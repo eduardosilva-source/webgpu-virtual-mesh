@@ -15,6 +15,7 @@ constexpr uint32_t VGM_FLAG_PHOTOGRAMMETRY = 3u; // Real CC0 Photogrammetry mult
 constexpr uint32_t VGM_FLAG_HAS_UVS = 8u;        // Per-vertex float16x2 UV word appended to each vertex!
 constexpr uint32_t VGM_FLAG_BITPACKED = 16u;     // O(1) bit-packed GPU pool + pre-encoded VMZ5 wire pages!
 constexpr uint32_t VMZ5_MAGIC = 0x355A4D56u;     // "VMZ5" adaptive-precision Exp+RawBits predictive meshlet blob
+constexpr uint32_t VMZ6_MAGIC = 0x365A4D56u;     // "VMZ6" K=160 direct-byte Exp+RawBits + direct wrapped Nor/Cav + restart-edge predictor
 constexpr uint32_t INVALID_PAGE = 0xFFFFu;
 constexpr uint32_t INVALID_GROUP = 0xFFFFFFFFu;
 constexpr uint32_t MAX_CLUSTER_TRIS = 128u;
