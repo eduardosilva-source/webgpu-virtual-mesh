@@ -252,8 +252,10 @@ export class MultiAssetStreamCoordinator {
         ? this.ramp2BatchPages
         : bulkCap;
 
-      // Exact N-way byte-balanced parallel scheduling: divides remaining bytes by remaining open slots (6..1)
-      // on parallel waves so 100% of the tail finishes in 1 single RTT wave instead of leaving (5/6)^6 behind!
+      // Exact N-way byte-balanced parallel scheduling:
+      // - Parallel wave launch divides by remaining free slots (6..1) so 100% of the wave finishes in sync.
+      // - Staggered single-socket reopenings divide by 3.5 (exact expected capacity of 1 fresh socket + 5 half-done
+      //   sockets -> eliminates the Zeno (5/6)^6 extra serial tail wave!)
       const useByteBalance = !isPilot && !isRamp && !isRamp2;
       const remSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
       const divisor = initialFreeSlots >= 2 && this.activeNetBatches < this.maxConcurrentBatches
@@ -350,19 +352,25 @@ export class MultiAssetStreamCoordinator {
           const id = items[i].member.assetId;
           extents[id] = items[i].member.streaming.meta.header.aabbExtent;
         }
-        const groups = await decodePool.fetchAndDecodeVgmm(url, extents, controller.signal, () => {
-          const fetchDurMs = performance.now() - batch.startedAt;
-          if (batch.pageCount >= 10 && fetchDurMs < 24) {
-            this.fastLinkDetected = true;
-          } else if (fetchDurMs > 55) {
-            this.fastLinkDetected = false;
-          }
-          this.completedWaveBatches++;
-          this.releaseNetworkSlot(batch);
-          if (!this.destroyed) {
-            this.pump();
-          }
-        });
+        const groups = await decodePool.fetchAndDecodeVgmm(
+          url,
+          extents,
+          controller.signal,
+          () => {
+            const fetchDurMs = performance.now() - batch.startedAt;
+            if (batch.pageCount >= 10 && fetchDurMs < 24) {
+              this.fastLinkDetected = true;
+            } else if (fetchDurMs > 55) {
+              this.fastLinkDetected = false;
+            }
+            this.completedWaveBatches++;
+            this.releaseNetworkSlot(batch);
+            if (!this.destroyed) {
+              this.pump();
+            }
+          },
+          batch.pageCount
+        );
         if (this.destroyed || controller.signal.aborted) return;
         for (let i = 0; i < groups.length; i++) {
           const gr = groups[i];

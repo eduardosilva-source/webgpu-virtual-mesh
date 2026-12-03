@@ -15,6 +15,7 @@ interface ResidentEntry {
   pinned: boolean;
   // Embedded zero-GC batch-victim scratch fields (eliminates 150K+ VictimCand allocations/flight!)
   candStale: boolean;
+  candPrevCam: boolean;
   candAge: number;
   candPrio: number;
 }
@@ -301,6 +302,7 @@ export class SharedGpuPageArena {
       byteSize,
       pinned,
       candStale: false,
+      candPrevCam: false,
       candAge: 0,
       candPrio: 0,
     };
@@ -333,6 +335,9 @@ export class SharedGpuPageArena {
   }
 
   private static cmpStaleEntry(a: ResidentEntry, b: ResidentEntry): number {
+    const ta = Math.min(7, a.slice.pageLod[a.pageId] + (a.candPrevCam ? 0 : 2));
+    const tb = Math.min(7, b.slice.pageLod[b.pageId] + (b.candPrevCam ? 0 : 2));
+    if (ta !== tb) return ta - tb;
     if (b.candAge !== a.candAge) return b.candAge - a.candAge;
     return a.candPrio - b.candPrio;
   }
@@ -367,9 +372,18 @@ export class SharedGpuPageArena {
     if (isStale) {
       for (let i = 0; i < n; i++) {
         const e = arr[i];
+        // Camera- & LOD-Tiered Stale LRU in exact 51-bit Float64 key:
+        // tier(3) * 2^48 + invAge(16) * 2^32 + prioHi(16) * 2^16 + id(16)
+        // Evicts prev-cam fine leaves (LOD 0 -> LOD 1) FIRST, before same-cam occluded LOD 0 or shared LOD 2+ pyramid!
+        const tierRaw = e.slice.pageLod[e.pageId] + (e.candPrevCam ? 0 : 2);
+        const tier = tierRaw > 7 ? 7 : tierRaw;
         const invAge = 65535 - (e.candAge > 65535 ? 65535 : e.candAge);
         const prioHi = e.candPrio >>> 12;
-        keys[i] = invAge * 4294967296 + (prioHi > 65535 ? 65535 : prioHi) * 65536 + e.id;
+        keys[i] =
+          tier * 281474976710656 +
+          invAge * 4294967296 +
+          (prioHi > 65535 ? 65535 : prioHi) * 65536 +
+          e.id;
       }
     } else {
       for (let i = 0; i < n; i++) {
@@ -488,6 +502,7 @@ export class SharedGpuPageArena {
         if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
         const prio = s.pagePriority[e.pageId];
         e.candStale = true;
+        e.candPrevCam = fromPrevCam;
         e.candAge = age;
         e.candPrio = prio;
         vMark[e.id] = vGen;
@@ -509,6 +524,7 @@ export class SharedGpuPageArena {
         if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
         const prio = s.pagePriority[e.pageId];
         e.candStale = false;
+        e.candPrevCam = fromPrevCam;
         e.candAge = age;
         e.candPrio = prio;
         vMark[e.id] = vGen;
@@ -548,6 +564,7 @@ export class SharedGpuPageArena {
     if (age < minAge || (currentFrame > 16 && loadAge < minLoadAge)) return;
 
     e.candStale = true;
+    e.candPrevCam = fromPrevCam;
     e.candAge = age;
     e.candPrio = s.pagePriority[e.pageId];
     this.victimMark[e.id] = vGen;

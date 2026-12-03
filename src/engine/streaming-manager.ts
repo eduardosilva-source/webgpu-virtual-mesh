@@ -1385,7 +1385,8 @@ export class StreamingManager {
             if (!this.destroyed && this.pageDemandPriorities.size > 0) {
               this.pumpNetworkQueue();
             }
-          }
+          },
+          batch.pageIds.length
         );
         if (this.destroyed || batch.controller.signal.aborted) return;
         this.totalWireBytes += res.wireBytes;

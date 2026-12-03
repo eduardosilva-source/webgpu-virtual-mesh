@@ -545,10 +545,12 @@ export class GpuPagePool implements IPagePool {
         continue;
       }
 
-      // Strongly evict off-screen/occluded stale pages first (oldest first);
-      // only touch active on-screen pages during active motion/settling when incoming error dominates >= 3x!
+      // LOD-Tiered Stale LRU: fixed-slot pool has zero fragmentation, so always evicting fine
+      // off-screen leaves (LOD 0 -> 1 -> 2 -> 3+) before shared coarse ancestors maximizes revisit
+      // hit rate, PSNR@250ms & convergence speed across tight-budget multi-stop teleports!
       const activePenalty = age < staleAge ? 1e11 + this.pagePriority[pid] : 0;
-      const score = lastUsed + activePenalty;
+      const tier = Math.min(7, this.meta.pages[pid].lodLevel);
+      const score = tier * 1e7 + lastUsed + activePenalty;
       if (score < bestScore) {
         bestScore = score;
         bestPage = pid;

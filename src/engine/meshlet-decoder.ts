@@ -268,76 +268,122 @@ function decodeClustersIntoGpuBitPack(
     let minV = 65535;
     let maxV = 0;
 
-    for (let i = 0; i < nv; i++) {
-      let px = prevClX0;
-      let py = prevClY0;
-      let pz = prevClZ0;
-      let pcav = 32;
-      let pu = prevClU0;
-      let pv = prevClV0;
-      const pc = scPredC[i];
-      if (pc >= 0) {
-        const pa = scPredA[i];
-        const pb = scPredB[i];
-        px = scGx[pa] + scGx[pb] - scGx[pc];
-        py = scGy[pa] + scGy[pb] - scGy[pc];
-        pz = scGz[pa] + scGz[pb] - scGz[pc];
-        pcav = (scCav[pa] + scCav[pb]) >> 1;
-        pu = scU16[pa] + scU16[pb] - scU16[pc];
-        pv = scV16[pa] + scV16[pb] - scV16[pc];
-      } else if (i > 0) {
-        if (isVmz6 && scEdgeA[i] >= 0) {
-          const ea = scEdgeA[i];
-          const eb = scEdgeB[i];
-          if (eb >= 0) {
-            px = (scGx[ea] + scGx[eb]) >> 1;
-            py = (scGy[ea] + scGy[eb]) >> 1;
-            pz = (scGz[ea] + scGz[eb]) >> 1;
-            pcav = (scCav[ea] + scCav[eb]) >> 1;
-            pu = (scU16[ea] + scU16[eb]) >> 1;
-            pv = (scV16[ea] + scV16[eb]) >> 1;
+    if (!hasUvs) {
+      for (let i = 0; i < nv; i++) {
+        let px = prevClX0;
+        let py = prevClY0;
+        let pz = prevClZ0;
+        let pcav = 32;
+        const pc = scPredC[i];
+        if (pc >= 0) {
+          const pa = scPredA[i];
+          const pb = scPredB[i];
+          px = scGx[pa] + scGx[pb] - scGx[pc];
+          py = scGy[pa] + scGy[pb] - scGy[pc];
+          pz = scGz[pa] + scGz[pb] - scGz[pc];
+          pcav = (scCav[pa] + scCav[pb]) >> 1;
+        } else if (i > 0) {
+          if (isVmz6 && scEdgeA[i] >= 0) {
+            const ea = scEdgeA[i];
+            const eb = scEdgeB[i];
+            if (eb >= 0) {
+              px = (scGx[ea] + scGx[eb]) >> 1;
+              py = (scGy[ea] + scGy[eb]) >> 1;
+              pz = (scGz[ea] + scGz[eb]) >> 1;
+              pcav = (scCav[ea] + scCav[eb]) >> 1;
+            } else {
+              px = scGx[ea];
+              py = scGy[ea];
+              pz = scGz[ea];
+              pcav = scCav[ea];
+            }
           } else {
-            px = scGx[ea];
-            py = scGy[ea];
-            pz = scGz[ea];
-            pcav = scCav[ea];
-            pu = scU16[ea];
-            pv = scV16[ea];
+            const pa = i - 1;
+            px = scGx[pa];
+            py = scGy[pa];
+            pz = scGz[pa];
+            pcav = scCav[pa];
           }
-        } else {
-          const pa = i - 1;
-          px = scGx[pa];
-          py = scGy[pa];
-          pz = scGz[pa];
-          pcav = scCav[pa];
-          pu = scU16[pa];
-          pv = scV16[pa];
         }
-      }
 
-      const gx = px + readExp(dxBytes[dxPos++]);
-      const gy = py + readExp(dyBytes[dyPos++]);
-      const gz = pz + readExp(dzBytes[dzPos++]);
-      scGx[i] = gx;
-      scGy[i] = gy;
-      scGz[i] = gz;
+        const gx = px + readExp(dxBytes[dxPos++]);
+        const gy = py + readExp(dyBytes[dyPos++]);
+        const gz = pz + readExp(dzBytes[dzPos++]);
+        scGx[i] = gx;
+        scGy[i] = gy;
+        scGz[i] = gz;
 
-      if (gx < minX) minX = gx;
-      if (gx > maxX) maxX = gx;
-      if (gy < minY) minY = gy;
-      if (gy > maxY) maxY = gy;
-      if (gz < minZ) minZ = gz;
-      if (gz > maxZ) maxZ = gz;
+        if (gx < minX) minX = gx;
+        if (gx > maxX) maxX = gx;
+        if (gy < minY) minY = gy;
+        if (gy > maxY) maxY = gy;
+        if (gz < minZ) minZ = gz;
+        if (gz > maxZ) maxZ = gz;
 
-      if (!hasUvs) {
         if (isVmz6) {
           const cs = cavBytes[cavPos++];
           scCav[i] = (pcav + ((cs >>> 1) ^ -(cs & 1))) & 0x3f;
         } else {
           scCav[i] = (pcav + readExp(cavBytes[cavPos++])) & 0x3f;
         }
-      } else {
-        scCav[i] = 63;
+      }
+    } else {
+      for (let i = 0; i < nv; i++) {
+        let px = prevClX0;
+        let py = prevClY0;
+        let pz = prevClZ0;
+        let pu = prevClU0;
+        let pv = prevClV0;
+        const pc = scPredC[i];
+        if (pc >= 0) {
+          const pa = scPredA[i];
+          const pb = scPredB[i];
+          px = scGx[pa] + scGx[pb] - scGx[pc];
+          py = scGy[pa] + scGy[pb] - scGy[pc];
+          pz = scGz[pa] + scGz[pb] - scGz[pc];
+          pu = scU16[pa] + scU16[pb] - scU16[pc];
+          pv = scV16[pa] + scV16[pb] - scV16[pc];
+        } else if (i > 0) {
+          if (isVmz6 && scEdgeA[i] >= 0) {
+            const ea = scEdgeA[i];
+            const eb = scEdgeB[i];
+            if (eb >= 0) {
+              px = (scGx[ea] + scGx[eb]) >> 1;
+              py = (scGy[ea] + scGy[eb]) >> 1;
+              pz = (scGz[ea] + scGz[eb]) >> 1;
+              pu = (scU16[ea] + scU16[eb]) >> 1;
+              pv = (scV16[ea] + scV16[eb]) >> 1;
+            } else {
+              px = scGx[ea];
+              py = scGy[ea];
+              pz = scGz[ea];
+              pu = scU16[ea];
+              pv = scV16[ea];
+            }
+          } else {
+            const pa = i - 1;
+            px = scGx[pa];
+            py = scGy[pa];
+            pz = scGz[pa];
+            pu = scU16[pa];
+            pv = scV16[pa];
+          }
+        }
+
+        const gx = px + readExp(dxBytes[dxPos++]);
+        const gy = py + readExp(dyBytes[dyPos++]);
+        const gz = pz + readExp(dzBytes[dzPos++]);
+        scGx[i] = gx;
+        scGy[i] = gy;
+        scGz[i] = gz;
+
+        if (gx < minX) minX = gx;
+        if (gx > maxX) maxX = gx;
+        if (gy < minY) minY = gy;
+        if (gy > maxY) maxY = gy;
+        if (gz < minZ) minZ = gz;
+        if (gz > maxZ) maxZ = gz;
+
         const qu = (pu + readExp(uvUBytes[uvUPos++])) & 0xffff;
         const qv = (pv + readExp(uvVBytes[uvVPos++])) & 0xffff;
         scU16[i] = qu;
