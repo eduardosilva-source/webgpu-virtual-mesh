@@ -78,6 +78,8 @@ export class StreamingManager {
   private newMissingScratch: Array<{ pageId: number; lod: number; prio: number }> = [];
   private missingKeysScratch: Float64Array;
   private missingKeysCount = 0;
+  private readyKeyScratch: Uint32Array;
+  private toInstallScratch: Array<{ pageId: number; payload: Uint8Array; priority: number }> = [];
   private pendingAlreadyCommitted = 0;
   private pendingHasDemand = false;
   private protectedStampArr: Uint32Array;
@@ -136,6 +138,7 @@ export class StreamingManager {
     this.dagTopoOrder = allEarlier ? 1 : allLater ? -1 : 0;
     this.rawPageDemandArr = new Uint32Array(meta.header.totalPages);
     this.missingKeysScratch = new Float64Array(meta.header.totalPages);
+    this.readyKeyScratch = new Uint32Array(meta.header.totalPages);
     this.protectedStampArr = new Uint32Array(meta.header.totalPages);
     this.admittedStampArr = new Uint32Array(meta.header.totalPages);
     if ('committedBlocksProvider' in pool && 'pageBlocks' in pool) {
@@ -303,12 +306,26 @@ export class StreamingManager {
     const totalGroups = this.meta.header.totalGroups;
 
     if (this.dagTopoOrder === 1) {
-      // All parents have pg < g: scan fine-to-coarse (totalGroups - 1 down to 0) in ONE flat pass!
+      // All parents have pg < g: scan fine-to-coarse (totalGroups - 1 down to 0) with 4-way empty skip!
       const gPages = this.groupPageIds;
       const pOff = this.groupParentOff;
       const pFlat = this.groupParentFlat;
       const pool = this.pool;
       for (let g = totalGroups - 1; g >= 0; g--) {
+        while (
+          g >= 3 &&
+          (groupRequests[g] |
+            visitedPrio[g] |
+            groupRequests[g - 1] |
+            visitedPrio[g - 1] |
+            groupRequests[g - 2] |
+            visitedPrio[g - 2] |
+            groupRequests[g - 3] |
+            visitedPrio[g - 3]) === 0
+        ) {
+          g -= 4;
+        }
+        if (g < 0) break;
         const reqP = groupRequests[g];
         const propP = visitedPrio[g];
         if (propP !== 0) visitedPrio[g] = 0;
@@ -347,12 +364,27 @@ export class StreamingManager {
         }
       }
     } else if (this.dagTopoOrder === -1) {
-      // All parents have pg > g: scan fine-to-coarse (0 up to totalGroups - 1) in ONE flat pass!
+      // All parents have pg > g: scan fine-to-coarse (0 up to totalGroups - 1) with 4-way empty skip!
       const gPages = this.groupPageIds;
       const pOff = this.groupParentOff;
       const pFlat = this.groupParentFlat;
       const pool = this.pool;
+      const end4 = totalGroups - 3;
       for (let g = 0; g < totalGroups; g++) {
+        while (
+          g < end4 &&
+          (groupRequests[g] |
+            visitedPrio[g] |
+            groupRequests[g + 1] |
+            visitedPrio[g + 1] |
+            groupRequests[g + 2] |
+            visitedPrio[g + 2] |
+            groupRequests[g + 3] |
+            visitedPrio[g + 3]) === 0
+        ) {
+          g += 4;
+        }
+        if (g >= totalGroups) break;
         const reqP = groupRequests[g];
         const propP = visitedPrio[g];
         if (propP !== 0) visitedPrio[g] = 0;
@@ -675,25 +707,40 @@ export class StreamingManager {
       return this.lastUploadStats;
     }
 
-    // Install demanded pages FIRST (coarse top-down order), then opportunistically install
-    // already-decoded currently-undemanded pages with priority=0 (stale-only, zero active eviction!).
-    const candidateIds = Array.from(this.readyToInstall.keys()).sort((a, b) => {
-      const da = this.pageDemandPriorities.has(a) ? 1 : 0;
-      const db = this.pageDemandPriorities.has(b) ? 1 : 0;
-      if (db !== da) return db - da;
-      return a - b;
-    });
-    const toInstall: Array<{ pageId: number; payload: Uint8Array; priority: number }> = [];
-
-    for (const pid of candidateIds) {
-      if (toInstall.length >= limit) break;
-      if (this.pool.isResident(pid)) {
+    // Zero-GC native Uint32Array sort: demanded pages FIRST (bit 16 = 0), then opportunistic (bit 16 = 1),
+    // ordered by ascending pageId (coarse top-down). Eliminates Array.from + JS comparator Map.has() overhead!
+    const readyKeys = this.readyKeyScratch;
+    const demandMap = this.pageDemandPriorities;
+    const pool = this.pool;
+    let rCount = 0;
+    let prevKey = -1;
+    let sorted = true;
+    for (const pid of this.readyToInstall.keys()) {
+      if (pool.isResident(pid)) {
         this.readyToInstall.delete(pid);
         this.readyDeferCounts.delete(pid);
         continue;
       }
+      const key = (demandMap.has(pid) ? 0 : 0x10000) | (pid & 0xffff);
+      readyKeys[rCount++] = key;
+      if (key < prevKey) sorted = false;
+      prevKey = key;
+    }
+    if (rCount === 0) {
+      this.lastUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0, pagesRejected: 0 };
+      return this.lastUploadStats;
+    }
+    if (!sorted && rCount > 1) {
+      readyKeys.subarray(0, rCount).sort();
+    }
+
+    const toInstall = this.toInstallScratch;
+    toInstall.length = 0;
+    const take = Math.min(limit, rCount);
+    for (let i = 0; i < take; i++) {
+      const pid = readyKeys[i] & 0xffff;
       const payload = this.readyToInstall.get(pid)!;
-      const demandedPrio = this.pageDemandPriorities.get(pid);
+      const demandedPrio = demandMap.get(pid);
       const prio = demandedPrio !== undefined ? Math.max(1, demandedPrio) : 0;
       toInstall.push({ pageId: pid, payload, priority: prio });
     }
@@ -749,9 +796,11 @@ export class StreamingManager {
       this.droppedPages += finalDrops;
     } else {
       this.droppedPages += stats.pagesRejected ?? 0;
-      for (const item of toInstall) {
-        this.readyToInstall.delete(item.pageId);
-        this.readyDeferCounts.delete(item.pageId);
+      const hasDefers = this.readyDeferCounts.size > 0;
+      for (let i = 0; i < toInstall.length; i++) {
+        const pid = toInstall[i].pageId;
+        this.readyToInstall.delete(pid);
+        if (hasDefers) this.readyDeferCounts.delete(pid);
       }
     }
 
@@ -782,7 +831,7 @@ export class StreamingManager {
       this.externalCoordinatorWake();
       return;
     }
-    const maxTotalActive = this.maxConcurrentBatches + 3;
+    const maxTotalActive = this.maxConcurrentBatches + 4;
     if (this.activeNetBatches >= this.maxConcurrentBatches || this.activeBatches.size >= maxTotalActive) return;
 
     const candidates: Array<{ pageId: number; lod: number; prio: number }> = [];

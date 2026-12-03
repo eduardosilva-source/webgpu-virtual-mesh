@@ -47,7 +47,7 @@ export class DecodeWorkerPool {
   private initialized = false;
   readonly available: boolean;
 
-  constructor(private readonly maxWorkers = 10) {
+  constructor(private readonly maxWorkers = 12) {
     this.available = typeof Worker !== 'undefined' && typeof window !== 'undefined';
   }
 

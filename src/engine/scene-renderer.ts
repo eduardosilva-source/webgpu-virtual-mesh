@@ -2244,11 +2244,11 @@ export class VirtualMeshSceneRenderer {
     }
     if (anyPendingInstalls && this.sharedArena) {
       const installT0 = performance.now();
-      const maxGlobalPages = moved ? 64 : 512;
-      const cpuBudgetMs = moved ? 1.5 : 6.0;
-      const minGuaranteedPages = moved ? 12 : 64;
+      const maxGlobalPages = moved ? 64 : 1024;
+      const cpuBudgetMs = moved ? 1.5 : 8.0;
+      const minGuaranteedPages = moved ? 12 : 128;
       const numGroups = this.groups.length;
-      const perAssetPass1Cap = moved ? 12 : 256;
+      const perAssetPass1Cap = moved ? 12 : 512;
 
       this.sharedArena.beginInstallBatch(this.frameIndex);
       // Pass 1: Fair round-robin slice per asset so coarse pages of ALL visible assets land together

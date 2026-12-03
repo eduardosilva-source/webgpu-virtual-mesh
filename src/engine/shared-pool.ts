@@ -62,26 +62,27 @@ export class SharedGpuPageArena {
   private pendingCopies: Array<{ srcOff: number; dstOff: number; size: number }> = [];
   private inInstallBatch = false;
 
-  // Zero-GC O(1)-amortized lazy-sorted BatchVictimContext (no per-entry object allocs, lazy Step 3/4 sorting!)
+  // Zero-GC O(1)-amortized lazy-sorted BatchVictimContext (dense size arrays + native Float64Array C++ sort!)
   private batchBuilt = false;
   private batchCurrentFrame = 0;
   private evictionsSinceBatchBuild = 0;
   private batchInstallSettled = false;
   private victimMark = new Uint32Array(4096);
   private victimGen = 1;
-  private staleBuckets = new Map<number, ResidentEntry[]>();
-  private staleBucketCursors = new Map<number, number>();
-  private staleBucketSorted = new Map<number, boolean>();
+  private staleBuckets: Array<ResidentEntry[] | undefined> = [];
+  private staleBucketCursors = new Int32Array(64);
+  private staleBucketSorted = new Uint8Array(64);
   private staleSizesSorted: number[] = [];
   private staleAll: ResidentEntry[] = [];
   private staleAllSorted = false;
   private staleAllCursor = 0;
-  private activeBuckets = new Map<number, ResidentEntry[]>();
+  private activeBuckets: Array<ResidentEntry[] | undefined> = [];
   private activeSizesSorted: number[] = [];
   private activeAll: ResidentEntry[] = [];
   private activeSorted = false;
   private activePopulated = false;
   private evictPlanScratch: ResidentEntry[] = [];
+  private sortKeysScratch = new Float64Array(4096);
 
   // Cached exact-span admission state shared across all slices within the same frame!
   private staleMark = new Uint8Array(4096);
@@ -92,7 +93,9 @@ export class SharedGpuPageArena {
   private admitCacheSettled = false;
   private admitBaseExact4 = 0;
   private admitBaseLargeSpans: number[] = [];
-  private admitBaseActive: Array<{ blocks: number; prio: number }> = [];
+  private admitActivePacked = new Float64Array(4096);
+  private admitActiveCount = 0;
+  private admitActiveSorted = false;
   private admitWorkLargeSpans: number[] = [];
   private admitActiveUsedBits = new Uint8Array(1024);
 
@@ -321,6 +324,52 @@ export class SharedGpuPageArena {
     return a.candPrio - b.candPrio;
   }
 
+  private ensureBucketCap(nb: number): void {
+    if (nb >= this.staleBucketCursors.length) {
+      const nextLen = Math.max(nb + 16, this.staleBucketCursors.length * 2);
+      const nextCur = new Int32Array(nextLen);
+      nextCur.set(this.staleBucketCursors);
+      this.staleBucketCursors = nextCur;
+      const nextSort = new Uint8Array(nextLen);
+      nextSort.set(this.staleBucketSorted);
+      this.staleBucketSorted = nextSort;
+    }
+  }
+
+  private sortEntriesNative(arr: ResidentEntry[], isStale: boolean): void {
+    const n = arr.length;
+    if (n <= 1) return;
+    if (this.entries.length >= 65536) {
+      arr.sort(isStale ? SharedGpuPageArena.cmpStaleEntry : SharedGpuPageArena.cmpActiveEntry);
+      return;
+    }
+    if (this.sortKeysScratch.length < n) {
+      this.sortKeysScratch = new Float64Array(Math.max(n * 2, 4096));
+    }
+    const keys = this.sortKeysScratch;
+    if (isStale) {
+      for (let i = 0; i < n; i++) {
+        const e = arr[i];
+        const invAge = 65535 - (e.candAge > 65535 ? 65535 : e.candAge);
+        const prioHi = e.candPrio >>> 12;
+        keys[i] = invAge * 4294967296 + (prioHi > 65535 ? 65535 : prioHi) * 65536 + e.id;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const e = arr[i];
+        keys[i] = e.candPrio * 65536 + e.id;
+      }
+    }
+    keys.subarray(0, n).sort();
+    const ents = this.entries;
+    for (let i = 0; i < n; i++) {
+      const kv = keys[i];
+      const hi = Math.floor(kv * (1 / 65536));
+      const id = kv - hi * 65536;
+      arr[i] = ents[id]!;
+    }
+  }
+
   private buildVictimBatch(currentFrame: number): void {
     this.batchBuilt = true;
     this.batchCurrentFrame = currentFrame;
@@ -339,15 +388,22 @@ export class SharedGpuPageArena {
     const vGen = this.victimGen;
     const vMark = this.victimMark;
 
-    for (const b of this.staleBuckets.values()) b.length = 0;
-    this.staleBucketCursors.clear();
-    this.staleBucketSorted.clear();
+    for (let i = 0; i < this.staleSizesSorted.length; i++) {
+      const nb = this.staleSizesSorted[i];
+      const b = this.staleBuckets[nb];
+      if (b) b.length = 0;
+      this.staleBucketCursors[nb] = 0;
+      this.staleBucketSorted[nb] = 0;
+    }
     this.staleSizesSorted.length = 0;
     this.staleAll.length = 0;
     this.staleAllSorted = false;
     this.staleAllCursor = 0;
 
-    for (const b of this.activeBuckets.values()) b.length = 0;
+    for (let i = 0; i < this.activeSizesSorted.length; i++) {
+      const b = this.activeBuckets[this.activeSizesSorted[i]];
+      if (b) b.length = 0;
+    }
     this.activeSizesSorted.length = 0;
     this.activeAll.length = 0;
     this.activeSorted = false;
@@ -376,14 +432,17 @@ export class SharedGpuPageArena {
         e.candPrio = prio;
         vMark[e.id] = vGen;
         this.staleAll.push(e);
-        let bucket = this.staleBuckets.get(e.numBlocks);
+        const nb = e.numBlocks;
+        this.ensureBucketCap(nb);
+        let bucket = this.staleBuckets[nb];
         if (!bucket) {
           bucket = [];
-          this.staleBuckets.set(e.numBlocks, bucket);
+          this.staleBuckets[nb] = bucket;
         }
         if (bucket.length === 0) {
-          this.staleBucketCursors.set(e.numBlocks, 0);
-          this.staleSizesSorted.push(e.numBlocks);
+          this.staleBucketCursors[nb] = 0;
+          this.staleBucketSorted[nb] = 0;
+          this.staleSizesSorted.push(nb);
         }
         bucket.push(e);
       } else if (!this.batchInstallSettled && loadAge >= 12) {
@@ -426,14 +485,17 @@ export class SharedGpuPageArena {
     this.victimMark[e.id] = vGen;
     this.staleAll.push(e);
 
-    let bucket = this.staleBuckets.get(e.numBlocks);
+    const nb = e.numBlocks;
+    this.ensureBucketCap(nb);
+    let bucket = this.staleBuckets[nb];
     if (!bucket) {
       bucket = [];
-      this.staleBuckets.set(e.numBlocks, bucket);
+      this.staleBuckets[nb] = bucket;
     }
     if (bucket.length === 0) {
-      this.staleBucketCursors.set(e.numBlocks, 0);
-      this.staleSizesSorted.push(e.numBlocks);
+      this.staleBucketCursors[nb] = 0;
+      this.staleBucketSorted[nb] = 0;
+      this.staleSizesSorted.push(nb);
       if (this.staleSizesSorted.length > 1) {
         this.staleSizesSorted.sort((a, b) => a - b);
       }
@@ -442,9 +504,9 @@ export class SharedGpuPageArena {
   }
 
   private ensureStaleBucketSorted(nb: number, bucket: ResidentEntry[]): void {
-    if (!this.staleBucketSorted.get(nb)) {
-      if (bucket.length > 1) bucket.sort(SharedGpuPageArena.cmpStaleEntry);
-      this.staleBucketSorted.set(nb, true);
+    if (this.staleBucketSorted[nb] === 0) {
+      this.sortEntriesNative(bucket, true);
+      this.staleBucketSorted[nb] = 1;
     }
   }
 
@@ -455,13 +517,14 @@ export class SharedGpuPageArena {
       this.activePopulated = true;
       for (let i = 0; i < this.activeAll.length; i++) {
         const e = this.activeAll[i];
-        let bucket = this.activeBuckets.get(e.numBlocks);
+        const nb = e.numBlocks;
+        let bucket = this.activeBuckets[nb];
         if (!bucket) {
           bucket = [];
-          this.activeBuckets.set(e.numBlocks, bucket);
+          this.activeBuckets[nb] = bucket;
         }
         if (bucket.length === 0) {
-          this.activeSizesSorted.push(e.numBlocks);
+          this.activeSizesSorted.push(nb);
         }
         bucket.push(e);
       }
@@ -470,12 +533,10 @@ export class SharedGpuPageArena {
       this.activeSizesSorted.sort((a, b) => a - b);
     }
     for (let i = 0; i < this.activeSizesSorted.length; i++) {
-      const b = this.activeBuckets.get(this.activeSizesSorted[i])!;
-      if (b.length > 1) b.sort(SharedGpuPageArena.cmpActiveEntry);
+      const b = this.activeBuckets[this.activeSizesSorted[i]]!;
+      this.sortEntriesNative(b, false);
     }
-    if (this.activeAll.length > 1) {
-      this.activeAll.sort(SharedGpuPageArena.cmpActiveEntry);
-    }
+    this.sortEntriesNative(this.activeAll, false);
   }
 
   private tryEvictFromCandidate(
@@ -579,14 +640,14 @@ export class SharedGpuPageArena {
     const vGen = this.victimGen;
 
     // 1. Exact size-class STALE victim first (O(1) cursor pop -> 0 crumb waste!)
-    const exactStale = this.staleBuckets.get(needBlocks);
+    const exactStale = this.staleBuckets[needBlocks];
     if (exactStale && exactStale.length > 0) {
       this.ensureStaleBucketSorted(needBlocks, exactStale);
-      let c = this.staleBucketCursors.get(needBlocks) ?? 0;
+      let c = this.staleBucketCursors[needBlocks];
       while (c < exactStale.length && vMark[exactStale[c].id] !== vGen) {
         c++;
       }
-      this.staleBucketCursors.set(needBlocks, c);
+      this.staleBucketCursors[needBlocks] = c;
       for (let i = c; i < exactStale.length; i++) {
         const v = exactStale[i];
         if (vMark[v.id] !== vGen) continue;
@@ -601,14 +662,14 @@ export class SharedGpuPageArena {
       for (let si = 0; si < this.staleSizesSorted.length; si++) {
         const nb = this.staleSizesSorted[si];
         if (nb <= needBlocks) continue;
-        const bucket = this.staleBuckets.get(nb)!;
+        const bucket = this.staleBuckets[nb]!;
         if (bucket.length === 0) continue;
         this.ensureStaleBucketSorted(nb, bucket);
-        let c = this.staleBucketCursors.get(nb) ?? 0;
+        let c = this.staleBucketCursors[nb];
         while (c < bucket.length && vMark[bucket[c].id] !== vGen) {
           c++;
         }
-        this.staleBucketCursors.set(nb, c);
+        this.staleBucketCursors[nb] = c;
         for (let i = c; i < bucket.length; i++) {
           const v = bucket[i];
           if (vMark[v.id] !== vGen) continue;
@@ -619,11 +680,11 @@ export class SharedGpuPageArena {
       }
     }
 
-    // 3. Coalescable STALE victims (lazily sorted only when Steps 1-2 cannot satisfy!)
+    // 3. Coalescable STALE victims (lazily sorted via native C++ Float64Array sort ONLY when Steps 1-2 miss!)
     if (this.staleAll.length > 0) {
       if (!this.staleAllSorted) {
         this.staleAllSorted = true;
-        if (this.staleAll.length > 1) this.staleAll.sort(SharedGpuPageArena.cmpStaleEntry);
+        this.sortEntriesNative(this.staleAll, true);
       }
       while (this.staleAllCursor < this.staleAll.length && vMark[this.staleAll[this.staleAllCursor].id] !== vGen) {
         this.staleAllCursor++;
@@ -641,7 +702,7 @@ export class SharedGpuPageArena {
     if (incomingPriority > 0 && !this.batchInstallSettled && this.activeAll.length > 0) {
       this.ensureActiveBucketsSorted();
       // 4a. Exact-size active bucket first
-      const exactAct = this.activeBuckets.get(needBlocks);
+      const exactAct = this.activeBuckets[needBlocks];
       if (exactAct && exactAct.length > 0) {
         for (let i = 0; i < exactAct.length; i++) {
           const v = exactAct[i];
@@ -657,7 +718,7 @@ export class SharedGpuPageArena {
         for (let si = 0; si < this.activeSizesSorted.length; si++) {
           const nb = this.activeSizesSorted[si];
           if (nb <= needBlocks) continue;
-          const bucket = this.activeBuckets.get(nb)!;
+          const bucket = this.activeBuckets[nb]!;
           for (let i = 0; i < bucket.length; i++) {
             const v = bucket[i];
             if (incomingPriority <= v.candPrio * 3.0) break;
@@ -725,8 +786,14 @@ export class SharedGpuPageArena {
       protectedResidentPages
     );
 
-    // If earlier evictions in this frame freed any parent's child count to 0, refresh once and retry!
-    if (!res.entry && this.inInstallBatch && this.evictionsSinceBatchBuild > 0) {
+    // Stale parents already unlock live via onParentBecameEvictable(); only refresh batch if
+    // coalescing >4-block spans or active-swap parents could unlock additional capacity!
+    if (
+      !res.entry &&
+      this.inInstallBatch &&
+      this.evictionsSinceBatchBuild > 0 &&
+      (needBlocks > 4 || (!this.batchInstallSettled && incomingPriority > 0))
+    ) {
       this.buildVictimBatch(currentFrame);
       res = this.tryAllocateFromVictimBatch(
         slice,
@@ -779,7 +846,11 @@ export class SharedGpuPageArena {
 
     this.admitBaseExact4 = 0;
     this.admitBaseLargeSpans.length = 0;
-    this.admitBaseActive.length = 0;
+    let activeCount = 0;
+    if (this.admitActivePacked.length < entryLen) {
+      this.admitActivePacked = new Float64Array(Math.max(entryLen * 2, 4096));
+    }
+    const activePacked = this.admitActivePacked;
 
     const peelQueue = this.admitPeelQueue;
     peelQueue.length = 0;
@@ -797,7 +868,7 @@ export class SharedGpuPageArena {
       const refFrame = s.lastFeedbackGpuFrame;
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      const evictNow = s.isPageEvictable(e.pageId);
+      const evictNow = s.pageReadyChildren[e.pageId] === 0;
       if (age >= 6) {
         if (currentFrame > 16 && loadAge < 10) continue;
         const fromPrevCam =
@@ -807,13 +878,14 @@ export class SharedGpuPageArena {
         if (evictNow) {
           this.staleMark[e.id] = 1;
           peelQueue.push(e);
-        } else if (fromPrevCam && s.meta.pages[e.pageId].lodLevel <= 2) {
+        } else if (fromPrevCam && s.pageLod[e.pageId] <= 2) {
           // Peel localized stale parent subtrees (LOD 1..2) left over from a PREVIOUS camera viewpoint
           this.staleMark[e.id] = 2;
           hasStaleParent = true;
         }
-      } else if (evictNow && !admitSettled && loadAge >= 14 && s.meta.pages[e.pageId].lodLevel === 0) {
-        this.admitBaseActive.push({ blocks: e.numBlocks, prio: s.pagePriority[e.pageId] });
+      } else if (evictNow && !admitSettled && loadAge >= 14 && s.pageLod[e.pageId] === 0) {
+        // Zero-GC packed Float64 key: prio(28) * 256 + blocks(8) -> native V8 C++ sort!
+        activePacked[activeCount++] = s.pagePriority[e.pageId] * 256 + (e.numBlocks & 255);
       }
     }
 
@@ -823,7 +895,7 @@ export class SharedGpuPageArena {
       let pGen = ++this.admitPeelGen;
       if (pGen >= 0x7fffffff) {
         for (let si = 0; si < this.slices.length; si++) {
-          this.slices[si].peelGroupGen.fill(0);
+          this.slices[si].peelPageGen.fill(0);
         }
         this.admitPeelGen = 1;
         pGen = 1;
@@ -833,10 +905,11 @@ export class SharedGpuPageArena {
       while (head < peelQueue.length) {
         const e = peelQueue[head++];
         const s = e.slice;
-        const pRem = s.peelRemChildren;
-        const pGGen = s.peelGroupGen;
+        const pRem = s.peelPageRem;
+        const pPGen = s.peelPageGen;
         const gReady = s.groupReady;
-        const gReadyCh = s.groupReadyChildren;
+        const pReadyCh = s.pageReadyChildren;
+        const gPageIds = s.groupPageIds;
         const pagesMeta = s.meta.pages;
         const groupsMeta = s.meta.groups;
         const pToE = s.pageToEntry;
@@ -846,31 +919,17 @@ export class SharedGpuPageArena {
           if (gReady[gid] !== 1) continue;
           const pGroups = groupsMeta[gid].parentGroups;
           for (let k = 0; k < pGroups.length; k++) {
-            const pg = pGroups[k];
-            let rem = pGGen[pg] === pGen ? pRem[pg] : gReadyCh[pg];
+            const ppid = gPageIds[pGroups[k]];
+            const pe = pToE[ppid];
+            if (!pe || mark[pe.id] !== 2) continue;
+            let rem = pPGen[ppid] === pGen ? pRem[ppid] : pReadyCh[ppid];
             if (rem > 0) {
               rem--;
-              pGGen[pg] = pGen;
-              pRem[pg] = rem;
+              pPGen[ppid] = pGen;
+              pRem[ppid] = rem;
               if (rem === 0) {
-                const ppid = groupsMeta[pg].pageId;
-                const pe = pToE[ppid];
-                if (pe && mark[pe.id] === 2) {
-                  const pGrps = pagesMeta[ppid].groups;
-                  let allZero = true;
-                  for (let j = 0; j < pGrps.length; j++) {
-                    const og = pGrps[j];
-                    const oRem = pGGen[og] === pGen ? pRem[og] : gReadyCh[og];
-                    if (oRem > 0) {
-                      allZero = false;
-                      break;
-                    }
-                  }
-                  if (allZero) {
-                    mark[pe.id] = 1;
-                    peelQueue.push(pe);
-                  }
-                }
+                mark[pe.id] = 1;
+                peelQueue.push(pe);
               }
             }
           }
@@ -896,13 +955,21 @@ export class SharedGpuPageArena {
     }
     if (run === 4) this.admitBaseExact4++;
     else if (run > 4) this.admitBaseLargeSpans.push(run);
-    if (this.admitBaseActive.length > 1) {
-      this.admitBaseActive.sort((a, b) => a.prio - b.prio);
-    }
+    this.admitActiveCount = activeCount;
+    this.admitActiveSorted = activeCount <= 1;
 
     this.admitCacheVersion = this.mutationVersion;
     this.admitCacheFrame = currentFrame;
     this.admitCacheSettled = admitSettled;
+  }
+
+  private ensureAdmitActiveSorted(): void {
+    if (!this.admitActiveSorted) {
+      this.admitActiveSorted = true;
+      if (this.admitActiveCount > 1) {
+        this.admitActivePacked.subarray(0, this.admitActiveCount).sort();
+      }
+    }
   }
 
   private computeGlobalCommittedBlocks(slice: SharedGpuPagePoolSlice, alreadyCommittedPages: number): number {
@@ -995,21 +1062,21 @@ export class SharedGpuPageArena {
       }
     }
 
-    const activeVictims = this.admitBaseActive;
+    const activePacked = this.admitActivePacked;
+    const activeCount = this.admitActiveCount;
     let activeStart = 0;
-    while (remCommit > 0 && activeStart < activeVictims.length) {
-      remCommit -= activeVictims[activeStart].blocks;
-      activeStart++;
-    }
-    const useActive = !admitSettled && activeStart < activeVictims.length;
-    if (useActive) {
-      if (this.admitActiveUsedBits.length < activeVictims.length) {
-        this.admitActiveUsedBits = new Uint8Array(Math.max(activeVictims.length * 2, 1024));
-      } else {
-        this.admitActiveUsedBits.fill(0, activeStart, activeVictims.length);
+    if (remCommit > 0 && activeCount > 0) {
+      this.ensureAdmitActiveSorted();
+      while (remCommit > 0 && activeStart < activeCount) {
+        const pk = activePacked[activeStart];
+        const avPrio = Math.floor(pk * (1 / 256));
+        remCommit -= pk - avPrio * 256;
+        activeStart++;
       }
     }
-    const activeUsedBits = this.admitActiveUsedBits;
+    const useActive = !admitSettled && activeStart < activeCount;
+    let activeBitsReady = false;
+    let activeCursor = activeStart;
 
     const takeSpan = (needB: number): boolean => {
       if (needB === 4 && exact4 > 0) {
@@ -1048,11 +1115,24 @@ export class SharedGpuPageArena {
       if (takeSpan(needB)) {
         outAdmitStamp[pid] = outAdmitGen;
       } else if (useActive) {
-        for (let a = activeStart; a < activeVictims.length; a++) {
+        if (!activeBitsReady) {
+          this.ensureAdmitActiveSorted();
+          if (this.admitActiveUsedBits.length < activeCount) {
+            this.admitActiveUsedBits = new Uint8Array(Math.max(activeCount * 2, 1024));
+          } else {
+            this.admitActiveUsedBits.fill(0, activeStart, activeCount);
+          }
+          activeBitsReady = true;
+        }
+        const activeUsedBits = this.admitActiveUsedBits;
+        while (activeCursor < activeCount && activeUsedBits[activeCursor]) activeCursor++;
+        for (let a = activeCursor; a < activeCount; a++) {
           if (activeUsedBits[a]) continue;
-          const av = activeVictims[a];
-          if (prio <= av.prio * 3.5) break;
-          if (av.blocks >= needB) {
+          const pk = activePacked[a];
+          const avPrio = Math.floor(pk * (1 / 256));
+          if (prio <= avPrio * 3.5) break;
+          const avBlocks = pk - avPrio * 256;
+          if (avBlocks >= needB) {
             activeUsedBits[a] = 1;
             outAdmitStamp[pid] = outAdmitGen;
             break;
@@ -1130,21 +1210,21 @@ export class SharedGpuPageArena {
       }
     }
 
-    const activeVictims = this.admitBaseActive;
+    const activePacked = this.admitActivePacked;
+    const activeCount = this.admitActiveCount;
     let activeStart = 0;
-    while (remCommit > 0 && activeStart < activeVictims.length) {
-      remCommit -= activeVictims[activeStart].blocks;
-      activeStart++;
-    }
-    const useActive = !admitSettled && activeStart < activeVictims.length;
-    if (useActive) {
-      if (this.admitActiveUsedBits.length < activeVictims.length) {
-        this.admitActiveUsedBits = new Uint8Array(Math.max(activeVictims.length * 2, 1024));
-      } else {
-        this.admitActiveUsedBits.fill(0, activeStart, activeVictims.length);
+    if (remCommit > 0 && activeCount > 0) {
+      this.ensureAdmitActiveSorted();
+      while (remCommit > 0 && activeStart < activeCount) {
+        const pk = activePacked[activeStart];
+        const avPrio = Math.floor(pk * (1 / 256));
+        remCommit -= pk - avPrio * 256;
+        activeStart++;
       }
     }
-    const activeUsedBits = this.admitActiveUsedBits;
+    const useActive = !admitSettled && activeStart < activeCount;
+    let activeBitsReady = false;
+    let activeCursor = activeStart;
 
     const takeSpan = (needB: number): boolean => {
       if (needB === 4 && exact4 > 0) {
@@ -1182,11 +1262,24 @@ export class SharedGpuPageArena {
       if (takeSpan(needB)) {
         allowed.add(c.pageId);
       } else if (useActive) {
-        for (let k = activeStart; k < activeVictims.length; k++) {
+        if (!activeBitsReady) {
+          this.ensureAdmitActiveSorted();
+          if (this.admitActiveUsedBits.length < activeCount) {
+            this.admitActiveUsedBits = new Uint8Array(Math.max(activeCount * 2, 1024));
+          } else {
+            this.admitActiveUsedBits.fill(0, activeStart, activeCount);
+          }
+          activeBitsReady = true;
+        }
+        const activeUsedBits = this.admitActiveUsedBits;
+        while (activeCursor < activeCount && activeUsedBits[activeCursor]) activeCursor++;
+        for (let k = activeCursor; k < activeCount; k++) {
           if (activeUsedBits[k]) continue;
-          const av = activeVictims[k];
-          if (c.prio <= av.prio * 3.5) break;
-          if (av.blocks >= needB) {
+          const pk = activePacked[k];
+          const avPrio = Math.floor(pk * (1 / 256));
+          if (c.prio <= avPrio * 3.5) break;
+          const avBlocks = pk - avPrio * 256;
+          if (avBlocks >= needB) {
             activeUsedBits[k] = 1;
             allowed.add(c.pageId);
             break;
@@ -1285,11 +1378,14 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   readonly pagePriority: Uint32Array;
   readonly pinned: Uint8Array;
   readonly evictedAtCameraEpoch: Uint32Array;
+  readonly pageLod: Uint8Array;
+  readonly pageReadyChildren: Uint32Array;
+  readonly peelPageRem: Uint32Array;
+  readonly peelPageGen: Uint32Array;
+  readonly groupPageIds: Uint32Array;
 
   readonly groupReady: Uint8Array;
   readonly groupReadyChildren: Uint32Array;
-  readonly peelRemChildren: Uint32Array;
-  readonly peelGroupGen: Uint32Array;
   readonly tightPoolSettleFrames = 8;
   readonly pageTableCombinedCpu: Uint32Array;
   readonly groupBitWords: Uint32Array;
@@ -1330,11 +1426,13 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.groupBitWordsCount = Math.max(1, Math.ceil(totalGroups / 32));
 
     this.pageBlocks = new Uint16Array(totalPages);
+    this.pageLod = new Uint8Array(totalPages);
     let sumBlocks = 0;
     for (let p = 0; p < totalPages; p++) {
       const rb = Math.max(1, Math.ceil(meta.pages[p].decodedByteSize / SHARED_BLOCK_BYTES));
       const b = rb <= 4 ? 4 : rb;
       this.pageBlocks[p] = b;
+      this.pageLod[p] = meta.pages[p].lodLevel & 0xff;
       sumBlocks += b;
     }
     this.avgBlocksPerPage = totalPages > 0 ? sumBlocks / totalPages : 4;
@@ -1345,11 +1443,16 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.pagePriority = new Uint32Array(totalPages);
     this.pinned = new Uint8Array(totalPages);
     this.evictedAtCameraEpoch = new Uint32Array(totalPages);
+    this.pageReadyChildren = new Uint32Array(totalPages);
+    this.peelPageRem = new Uint32Array(totalPages);
+    this.peelPageGen = new Uint32Array(totalPages);
+    this.groupPageIds = new Uint32Array(totalGroups);
+    for (let g = 0; g < totalGroups; g++) {
+      this.groupPageIds[g] = meta.groups[g].pageId;
+    }
 
     this.groupReady = new Uint8Array(totalGroups);
     this.groupReadyChildren = new Uint32Array(totalGroups);
-    this.peelRemChildren = new Uint32Array(totalGroups);
-    this.peelGroupGen = new Uint32Array(totalGroups);
 
     const combinedTableWords = totalPages + this.groupBitWordsCount;
     this.pageTableCombinedCpu = new Uint32Array(combinedTableWords);
@@ -1395,12 +1498,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   }
 
   isPageEvictable(pid: number): boolean {
-    if (this.pinned[pid]) return false;
-    const grps = this.meta.pages[pid].groups;
-    for (let i = 0; i < grps.length; i++) {
-      if (this.groupReadyChildren[grps[i]] > 0) return false;
-    }
-    return true;
+    return this.pinned[pid] === 0 && this.pageReadyChildren[pid] === 0;
   }
 
   notifyCameraOrLodChanged(): void {
@@ -1454,7 +1552,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.groupReady[gid] = 1;
       this.setGroupReadyBit(gid, true);
       for (let i = 0; i < g.parentGroups.length; i++) {
-        this.groupReadyChildren[g.parentGroups[i]]++;
+        const pg = g.parentGroups[i];
+        this.groupReadyChildren[pg]++;
+        this.pageReadyChildren[this.groupPageIds[pg]]++;
       }
       for (let i = 0; i < g.childGroups.length; i++) {
         const cg = g.childGroups[i];
@@ -1478,10 +1578,13 @@ export class SharedGpuPagePoolSlice implements IPagePool {
           const pg = parents[k];
           if (this.groupReadyChildren[pg] > 0) {
             this.groupReadyChildren[pg]--;
-            if (notifyUnlockedParents && this.groupReadyChildren[pg] === 0) {
-              const ppid = this.meta.groups[pg].pageId;
+            const ppid = this.groupPageIds[pg];
+            if (this.pageReadyChildren[ppid] > 0) {
+              this.pageReadyChildren[ppid]--;
+            }
+            if (notifyUnlockedParents && this.pageReadyChildren[ppid] === 0 && this.pinned[ppid] === 0) {
               const pe = this.pageToEntry[ppid];
-              if (pe && !pe.pinned && this.isPageEvictable(ppid)) {
+              if (pe && !pe.pinned) {
                 this.arena.onParentBecameEvictable(pe);
               }
             }
@@ -1765,6 +1868,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
     this.groupReady.fill(0);
     this.groupReadyChildren.fill(0);
+    this.pageReadyChildren.fill(0);
     this.groupBitWords.fill(0);
 
     const rootSeeds: number[] = [];

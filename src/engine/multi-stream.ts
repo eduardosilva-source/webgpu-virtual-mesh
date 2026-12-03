@@ -121,7 +121,7 @@ export class MultiAssetStreamCoordinator {
 
   private pump(): void {
     if (this.destroyed) return;
-    const maxTotalActive = this.maxConcurrentBatches + 3;
+    const maxTotalActive = this.maxConcurrentBatches + 4;
     if (this.activeNetBatches >= this.maxConcurrentBatches || this.activeBatches.size >= maxTotalActive) return;
 
     // In explicit HTTP Range mode, delegate single-page Range requests directly in global priority order
