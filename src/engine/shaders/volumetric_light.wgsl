@@ -108,24 +108,19 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   return vec4<f32>(beamCol, 1.0);
 }
 
-// 9-tap soft bilateral-tent upsample & additive composite of half-res volumetric god-rays onto hdrTex!
+// 4-tap hardware-bilinear rotated tent upsample (16-texel Gaussian footprint in 4 fetches vs 9!)
 @group(0) @binding(0) var volHalfTex: texture_2d<f32>;
 @group(0) @binding(1) var volLinSampler: sampler;
 @group(0) @binding(2) var<uniform> volCompParams: vec4<f32>; // xy = invHalfSize, z = strength, w = pad
 
 @fragment
 fn fs_vol_composite(in: VsOut) -> @location(0) vec4<f32> {
-  let dx = volCompParams.x * 1.35;
-  let dy = volCompParams.y * 1.35;
+  let dx = volCompParams.x * 0.72;
+  let dy = volCompParams.y * 0.72;
   let uv = in.uv;
-  var sum = textureSample(volHalfTex, volLinSampler, uv).rgb * 0.25;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>( dx, 0.0)).rgb * 0.125;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(-dx, 0.0)).rgb * 0.125;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(0.0,  dy)).rgb * 0.125;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(0.0, -dy)).rgb * 0.125;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>( dx,  dy)).rgb * 0.0625;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(-dx,  dy)).rgb * 0.0625;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>( dx, -dy)).rgb * 0.0625;
-  sum += textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(-dx, -dy)).rgb * 0.0625;
-  return vec4<f32>(sum * volCompParams.z, 1.0);
+  let s0 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>( dx,  dy)).rgb;
+  let s1 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(-dx,  dy)).rgb;
+  let s2 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>( dx, -dy)).rgb;
+  let s3 = textureSample(volHalfTex, volLinSampler, uv + vec2<f32>(-dx, -dy)).rgb;
+  return vec4<f32>((s0 + s1 + s2 + s3) * (0.25 * volCompParams.z), 1.0);
 }

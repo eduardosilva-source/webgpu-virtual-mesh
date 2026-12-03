@@ -222,7 +222,8 @@ fn isOccludedByHiZ(sphere: vec4<f32>, viewMat: mat4x4<f32>, projMat: mat4x4<f32>
 
   let rectW = (uvMaxX - uvMinX) * f32(hizW0);
   let rectH = (uvMaxY - uvMinY) * f32(hizH0);
-  var mip = u32(clamp(ceil(log2(max(max(rectW, rectH), 1.0))), 0.0, f32(maxMip)));
+  // floor(log2) drops 1 full mip level (4x tighter conservative area!) while the (x1-x0)>1 guard guarantees 100% coverage!
+  var mip = u32(clamp(floor(log2(max(max(rectW, rectH), 1.0))), 0.0, f32(maxMip)));
 
   var mipW = max(1u, hizW0 >> mip);
   var mipH = max(1u, hizH0 >> mip);

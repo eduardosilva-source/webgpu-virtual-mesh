@@ -102,8 +102,7 @@ interface ScreenTargets {
   hizFullView: GPUTextureView;
   hizParamBufs: GPUBuffer[];
   hizMip0BG: GPUBindGroup;
-  hizReduceBGs: GPUBindGroup[];
-  hizMipSizes: Array<{ w: number; h: number }>;
+  hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>;
   computeHizBG1: GPUBindGroup;
   aoTexA: GPUTexture;
   aoViewA: GPUTextureView;
@@ -264,6 +263,7 @@ export class CanyonSanctumRenderer {
   private computeHizBGL!: GPUBindGroupLayout;
   private hizMip0BGL!: GPUBindGroupLayout;
   private hizReduceBGL!: GPUBindGroupLayout;
+  private hizReduce4BGL!: GPUBindGroupLayout;
   private depthAssetBGL!: GPUBindGroupLayout;
   private assetRenderBGL!: GPUBindGroupLayout;
   private emptyBGL!: GPUBindGroupLayout;
@@ -281,6 +281,7 @@ export class CanyonSanctumRenderer {
   private cullPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
+  private hizReduce4Pipeline!: GPUComputePipeline;
   private gtaoComputePipeline!: GPUComputePipeline;
   private gtaoBlurPipeline!: GPUComputePipeline;
   private visResetTilesPipeline!: GPUComputePipeline;
@@ -493,6 +494,36 @@ export class CanyonSanctumRenderer {
         },
       ],
     });
+    this.hizReduce4BGL = device.createBindGroupLayout({
+      label: 'canyon-hiz-reduce4-bgl',
+      entries: [
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
 
     this.resetBGL = device.createBindGroupLayout({
       label: 'canyon-reset-bgl',
@@ -508,7 +539,6 @@ export class CanyonSanctumRenderer {
       label: 'canyon-depth-asset-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
@@ -548,6 +578,7 @@ export class CanyonSanctumRenderer {
         { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 9, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -663,6 +694,11 @@ export class CanyonSanctumRenderer {
       label: 'canyon-hiz-reduce',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
       compute: { module: hizMod, entryPoint: 'reduce_mip' },
+    });
+    this.hizReduce4Pipeline = device.createComputePipeline({
+      label: 'canyon-hiz-reduce4',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduce4BGL] }),
+      compute: { module: hizMod, entryPoint: 'reduce_mip4' },
     });
 
     const gtaoLayout = device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBGL] });
@@ -1191,7 +1227,6 @@ export class CanyonSanctumRenderer {
       layout: this.depthAssetBGL,
       entries: [
         { binding: 0, resource: { buffer: g.mainUniformBuf } },
-        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: g.mainVisibleBuf } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
         { binding: 11, resource: { buffer: g.mainInstMvpBuf } },
@@ -1202,7 +1237,6 @@ export class CanyonSanctumRenderer {
       layout: this.depthAssetBGL,
       entries: [
         { binding: 0, resource: { buffer: g.shadowUniformBuf } },
-        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
         { binding: 11, resource: { buffer: g.shadowInstMvpBuf } },
@@ -1227,6 +1261,7 @@ export class CanyonSanctumRenderer {
         { binding: 7, resource: norView },
         { binding: 8, resource: armView },
         { binding: 9, resource: this.matSampler },
+        { binding: 11, resource: { buffer: g.mainInstMvpBuf } },
       ],
     });
     g.shadowRenderBG = this.device.createBindGroup({
@@ -1243,6 +1278,7 @@ export class CanyonSanctumRenderer {
         { binding: 7, resource: norView },
         { binding: 8, resource: armView },
         { binding: 9, resource: this.matSampler },
+        { binding: 11, resource: { buffer: g.shadowInstMvpBuf } },
       ],
     });
   }
@@ -1334,28 +1370,47 @@ export class CanyonSanctumRenderer {
         { binding: 2, resource: hizMipViews[0] },
       ],
     });
-    const hizReduceBGs: GPUBindGroup[] = [];
-    for (let m = 1; m < hizMipCount; m++) {
-      hizReduceBGs.push(
-        this.device.createBindGroup({
-          layout: this.hizReduceBGL,
-          entries: [
-            {
-              binding: 0,
-              resource: {
-                buffer: mkHizP(
-                  hizMipSizes[m - 1].w,
-                  hizMipSizes[m - 1].h,
-                  hizMipSizes[m].w,
-                  hizMipSizes[m].h
-                ),
+    const hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
+    for (let m = 1; m < hizMipCount; ) {
+      const dst1 = hizMipSizes[m];
+      if (m + 3 < hizMipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
+        hizSteps.push({
+          is4Mip: true,
+          bg: this.device.createBindGroup({
+            layout: this.hizReduce4BGL,
+            entries: [
+              { binding: 2, resource: hizMipViews[m] },
+              { binding: 3, resource: hizMipViews[m - 1] },
+              { binding: 4, resource: hizMipViews[m + 1] },
+              { binding: 5, resource: hizMipViews[m + 2] },
+              { binding: 6, resource: hizMipViews[m + 3] },
+            ],
+          }),
+          wgX: dst1.w >>> 3,
+          wgY: dst1.h >>> 3,
+        });
+        m += 4;
+      } else {
+        hizSteps.push({
+          is4Mip: false,
+          bg: this.device.createBindGroup({
+            layout: this.hizReduceBGL,
+            entries: [
+              {
+                binding: 0,
+                resource: {
+                  buffer: mkHizP(hizMipSizes[m - 1].w, hizMipSizes[m - 1].h, dst1.w, dst1.h),
+                },
               },
-            },
-            { binding: 2, resource: hizMipViews[m] },
-            { binding: 3, resource: hizMipViews[m - 1] },
-          ],
-        })
-      );
+              { binding: 2, resource: hizMipViews[m] },
+              { binding: 3, resource: hizMipViews[m - 1] },
+            ],
+          }),
+          wgX: Math.ceil(dst1.w / 8),
+          wgY: Math.ceil(dst1.h / 8),
+        });
+        m += 1;
+      }
     }
     const computeHizBG1 = this.device.createBindGroup({
       label: 'canyon-compute-hiz-bg1',
@@ -1473,8 +1528,7 @@ export class CanyonSanctumRenderer {
       hizFullView,
       hizParamBufs,
       hizMip0BG,
-      hizReduceBGs,
-      hizMipSizes,
+      hizSteps,
       computeHizBG1,
       aoTexA,
       aoViewA,
@@ -1761,7 +1815,8 @@ export class CanyonSanctumRenderer {
     u32[60] = g.instanceCount;
     u32[61] = g.pool.groupBitsWordOffset;
     u32[62] = g.meta.header.totalClusters;
-    u32[63] = (g.spec.hasUvs ? 1 : 0) | ((g.spec.materialClass & 0xff) << 8);
+    const isPos15 = ((g.meta.header.flags >>> 8) & 0x1f) === 15 ? 2 : 0;
+    u32[63] = (g.spec.hasUvs ? 1 : 0) | isPos15 | ((g.spec.materialClass & 0xff) << 8);
 
     f[64] = g.spec.albedoTint[0];
     f[65] = g.spec.albedoTint[1];
@@ -2183,23 +2238,15 @@ export class CanyonSanctumRenderer {
         : {}),
     });
     if (recordTs && querySet) tsMask |= 16; // bit 4: visbuffer raster [8..9]
-    // Draw largest-bucket foreground geometry first -> only 3 pipeline binds total + Early-Z!
-    visPass.setPipeline(this.visMeshPipelineB2);
+    // Draw nearest assets completely first (B2 -> B1 -> B0 per asset) so foreground depth rejects background Early-Z!
     for (let i = 0; i < sortedVisGroups.length; i++) {
       const g = sortedVisGroups[i].g;
       visPass.setBindGroup(0, g.mainDepthBG);
+      visPass.setPipeline(this.visMeshPipelineB2);
       visPass.drawIndirect(g.mainCtrlBuf, 32);
-    }
-    visPass.setPipeline(this.visMeshPipelineB1);
-    for (let i = 0; i < sortedVisGroups.length; i++) {
-      const g = sortedVisGroups[i].g;
-      visPass.setBindGroup(0, g.mainDepthBG);
+      visPass.setPipeline(this.visMeshPipelineB1);
       visPass.drawIndirect(g.mainCtrlBuf, 16);
-    }
-    visPass.setPipeline(this.visMeshPipeline);
-    for (let i = 0; i < sortedVisGroups.length; i++) {
-      const g = sortedVisGroups[i].g;
-      visPass.setBindGroup(0, g.mainDepthBG);
+      visPass.setPipeline(this.visMeshPipeline);
       visPass.drawIndirect(g.mainCtrlBuf, 0);
     }
     visPass.setPipeline(this.prezFloorPipeline);
@@ -2243,18 +2290,20 @@ export class CanyonSanctumRenderer {
     gtaoPass.setPipeline(this.visClassifyTilesPipeline);
     gtaoPass.dispatchWorkgroups(targets.tilesX, targets.tilesY, 1);
 
-    // Build full Hi-Z occlusion pyramid right from the fresh VisBuffer depth (paused when frozen so the cut locks!)
+    // Build full Hi-Z occlusion pyramid right from the fresh VisBuffer depth (4-mip LDS reduction -> 5 dispatches vs 11!)
     if (settings.enableOcclusionCulling && !settings.freezeLodCamera) {
       gtaoPass.setPipeline(this.hizMip0Pipeline);
       gtaoPass.setBindGroup(0, targets.hizMip0BG);
       gtaoPass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
-      gtaoPass.setPipeline(this.hizReducePipeline);
-      for (let m = 1; m < targets.hizMipCount; m++) {
-        gtaoPass.setBindGroup(0, targets.hizReduceBGs[m - 1]);
-        gtaoPass.dispatchWorkgroups(
-          Math.ceil(targets.hizMipSizes[m].w / 8),
-          Math.ceil(targets.hizMipSizes[m].h / 8)
-        );
+      let curPipe4: boolean | null = null;
+      for (let i = 0; i < targets.hizSteps.length; i++) {
+        const st = targets.hizSteps[i];
+        if (curPipe4 !== st.is4Mip) {
+          gtaoPass.setPipeline(st.is4Mip ? this.hizReduce4Pipeline : this.hizReducePipeline);
+          curPipe4 = st.is4Mip;
+        }
+        gtaoPass.setBindGroup(0, st.bg);
+        gtaoPass.dispatchWorkgroups(st.wgX, st.wgY);
       }
       this.prevViewMat.set(camera.viewMatrix);
       this.prevProjMat.set(camera.projMatrix);
