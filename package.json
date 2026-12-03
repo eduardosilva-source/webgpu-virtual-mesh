@@ -6,7 +6,9 @@
   "description": "End-to-end virtualized micro-LOD geometry system for WebGPU",
   "scripts": {
     "build:compiler": "g++ -O3 -std=c++20 -fopenmp -Wall -Wextra tools/vgm-builder/main.cpp -o tools/vgm-builder/vgm-builder",
-    "build:assets": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset citadel --out assets/basalt_citadel.vgm && ./tools/vgm-builder/vgm-builder --preset reliquary --out assets/obsidian_reliquary.vgm",
+    "build:bigsur": "python3 tools/fetch_big_sur.py && python3 tools/fetch_photogrammetry.py && python3 tools/fetch_visual_pack.py && npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset bigsur --out assets/big_sur_pch.vgm && ./tools/vgm-builder/vgm-builder --vmesh data_cache/photogrammetry/coastal_cliff.vmesh --out assets/ph_coastal_cliff.vgm && ./tools/vgm-builder/vgm-builder --vmesh data_cache/photogrammetry/coast_rocks.vmesh --out assets/ph_coast_rocks.vgm && ./tools/vgm-builder/vgm-builder --vmesh data_cache/photogrammetry/boulder.vmesh --out assets/ph_boulder.vgm",
+    "build:world": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset solaris --out assets/solaris_circuit.vgm",
+    "build:assets": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset solaris --out assets/solaris_circuit.vgm && ./tools/vgm-builder/vgm-builder --preset citadel --out assets/basalt_citadel.vgm && ./tools/vgm-builder/vgm-builder --preset reliquary --out assets/obsidian_reliquary.vgm",
     "build:web": "vite build",
     "dev": "vite",
     "serve": "node server/index.mjs",

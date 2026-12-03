@@ -1,6 +1,11 @@
 node_modules/
 dist/
+data_cache/
 tools/vgm-builder/vgm-builder
 assets/*.vgm
+assets/*.bin
+assets/*.jpg
+assets/*.png
+assets/big_sur_track.json
 bench/results/*.png
 *.log

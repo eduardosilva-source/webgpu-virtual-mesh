@@ -210,17 +210,19 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
         }
     }
 
-    // Add gentle perpendicular boundary penalty planes on local group border edges
-    // so interior vertices pulled near locked borders preserve boundary slope cleanly
+    // Detect local boundary edges:
+    // - Inter-group seam vertices ALREADY have `verts[v].locked == true` from `globalVertexLocked`.
+    // - Open global outer-perimeter vertices (e.g., ocean border of an open-world terrain) are NOT locked,
+    //   allowing the outer perimeter to coarsen all the way to root while preserving 100% bit-exact inter-group seams!
+    std::vector<uint8_t> isOpenBorder(nv, 0u);
     for (uint32_t t = 0; t < inTris; ++t) {
         if (!tris[t].alive) continue;
         for (int e = 0; e < 3; ++e) {
             uint32_t a = tris[t].v[e];
             uint32_t b = tris[t].v[(e + 1) % 3];
             if (edgeTriCounts[edgeKey(a, b)] == 1) {
-                // Local boundary edge: lock both endpoints defensively (should already be locked)
-                verts[a].locked = true;
-                verts[b].locked = true;
+                if (!verts[a].locked) isOpenBorder[a] = 1u;
+                if (!verts[b].locked) isOpenBorder[b] = 1u;
                 Vec3 edgeDir = verts[b].pos - verts[a].pos;
                 float edgeLen = length(edgeDir);
                 Vec3 perp = cross(edgeDir, tris[t].normal);
@@ -228,7 +230,7 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
                 if (pLen > 1e-12f) {
                     Vec3 bn = perp / pLen;
                     double d = -static_cast<double>(dot(bn, verts[a].pos));
-                    double bw = static_cast<double>(edgeLen * edgeLen) * 2.0 + 1e-6;
+                    double bw = static_cast<double>(edgeLen * edgeLen) * 6.0 + 1e-6;
                     verts[a].Q.addPlane(bn.x, bn.y, bn.z, d, bw);
                     verts[b].Q.addPlane(bn.x, bn.y, bn.z, d, bw);
                 }
@@ -262,12 +264,18 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
         if (lockA && !lockB) {
             u = b;
             v = a;
+        } else if (!lockA && !lockB) {
+            // Never pull an open outer-perimeter vertex inward into the interior!
+            if (isOpenBorder[a] && !isOpenBorder[b]) {
+                u = b;
+                v = a;
+            }
         }
 
         Quadric Qsum = verts[u].Q + verts[v].Q;
         Vec3 pOpt;
-        if (verts[v].locked) {
-            // Must land EXACTLY on locked vertex v (bit-exact preservation!)
+        if (verts[v].locked || (isOpenBorder[v] && !isOpenBorder[u])) {
+            // Must land EXACTLY on locked seam vertex (or outer perimeter vertex)
             pOpt = verts[v].pos;
         } else {
             // Try optimal QEM position; clamp/fallback if outside reasonable edge neighborhood
@@ -694,7 +702,8 @@ struct DagBuildStats {
 inline DagBuildStats buildAndWriteVgm(
     SourceMesh mesh,
     const std::string& outPath,
-    uint32_t maxPageBytes = DEFAULT_MAX_PAGE_BYTES
+    uint32_t maxPageBytes = DEFAULT_MAX_PAGE_BYTES,
+    uint32_t headerFlags = 0u
 ) {
     DagBuildStats stats;
     stats.sourceTris = static_cast<uint32_t>(mesh.indices.size() / 3);
@@ -1242,7 +1251,7 @@ inline DagBuildStats buildAndWriteVgm(
     FileHeader hdr{};
     hdr.magic = VGM_MAGIC;
     hdr.version = VGM_VERSION;
-    hdr.flags = 0;
+    hdr.flags = headerFlags;
     hdr.totalClusters = totalClusters;
     hdr.totalPages = static_cast<uint32_t>(pages.size());
     hdr.rootPageCount = 1;

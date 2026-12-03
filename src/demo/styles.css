@@ -1,14 +1,15 @@
 :root {
   --bg: #070a10;
-  --panel-bg: rgba(11, 16, 26, 0.78);
-  --card-bg: rgba(16, 23, 36, 0.72);
-  --border: rgba(148, 174, 214, 0.16);
-  --border-bright: rgba(96, 224, 248, 0.45);
-  --text: #eef4fc;
-  --muted: #8ea1bc;
+  --panel-bg: rgba(9, 14, 24, 0.84);
+  --card-bg: rgba(9, 15, 26, 0.78);
+  --border: rgba(154, 184, 224, 0.22);
+  --border-bright: rgba(61, 240, 250, 0.55);
+  --text: #f1f6fd;
+  --muted: #9eb2cd;
   --cyan: #3df0fa;
   --amber: #f5b942;
   --emerald: #3ce090;
+  --crimson: #ff4558;
   --danger: #f55c7a;
   --font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -107,7 +108,7 @@ body,
   top: 18px;
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(8, 12, 20, 0.9);
+  background: rgba(8, 12, 20, 0.92);
   border: 1px solid var(--border-bright);
   backdrop-filter: blur(12px);
   padding: 8px 16px;
@@ -118,60 +119,129 @@ body,
   pointer-events: auto;
 }
 
-/* Top-left HUD */
-#hud-top-left {
+/* Freeze & Fly Up Explainer Banner */
+#freeze-banner {
   position: fixed;
   top: 16px;
-  left: 16px;
-  z-index: 10;
-  max-width: 580px;
-  pointer-events: none;
-}
-
-.brand-row {
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 12px;
+  max-width: 680px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: rgba(6, 15, 26, 0.92);
+  border: 1px solid var(--border-bright);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55), 0 0 24px rgba(61, 240, 250, 0.22);
+  backdrop-filter: blur(14px);
 }
 
-.brand-dot {
-  width: 9px;
-  height: 9px;
+.freeze-dot {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: var(--cyan);
   box-shadow: 0 0 12px var(--cyan);
 }
 
+.freeze-copy {
+  font-size: 12px;
+  line-height: 1.35;
+  color: #dce9f9;
+}
+
+.freeze-copy strong {
+  color: var(--cyan);
+  letter-spacing: 0.04em;
+}
+
+.freeze-copy b {
+  color: #ffffff;
+}
+
+.btn-cyan-sm {
+  flex-shrink: 0;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--cyan);
+  background: var(--cyan);
+  color: #031117;
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-cyan-sm:hover {
+  filter: brightness(1.1);
+}
+
+/* Top-left HUD */
+#hud-top-left {
+  position: fixed;
+  top: 14px;
+  left: 14px;
+  z-index: 10;
+  max-width: 455px;
+  pointer-events: none;
+}
+
+.brand-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: rgba(8, 14, 24, 0.72);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(10px);
+}
+
+.brand-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 10px var(--cyan);
+}
+
 h1 {
-  font-size: 16px;
+  font-size: 14.5px;
   font-weight: 700;
   letter-spacing: -0.02em;
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.7);
 }
 
 .badge {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(61, 240, 250, 0.14);
-  border: 1px solid rgba(61, 240, 250, 0.35);
+  background: rgba(61, 240, 250, 0.16);
+  border: 1px solid rgba(61, 240, 250, 0.42);
   color: var(--cyan);
 }
 
 .subtitle {
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--muted);
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.8);
+  margin-top: 5px;
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(8, 14, 24, 0.62);
+  font-size: 11.5px;
+  color: #d6e4f5;
+  backdrop-filter: blur(8px);
 }
 
 .telemetry-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(195px, 1fr));
-  gap: 8px;
-  margin-top: 10px;
+  gap: 7px;
+  margin-top: 8px;
 }
 
 .metric-card {
@@ -179,11 +249,12 @@ h1 {
   border: 1px solid var(--border);
   backdrop-filter: blur(12px);
   border-radius: 10px;
-  padding: 8px 11px;
+  padding: 7px 10px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
 }
 
 .metric-label {
-  font-size: 10px;
+  font-size: 9.5px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--muted);
@@ -192,7 +263,7 @@ h1 {
 .metric-value {
   margin-top: 2px;
   font-family: var(--mono);
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 700;
   color: var(--text);
 }
@@ -200,15 +271,15 @@ h1 {
 .metric-sub {
   margin-top: 2px;
   font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--muted);
+  font-size: 10px;
+  color: #b7c8df;
 }
 
 .bar-track {
-  margin-top: 6px;
+  margin-top: 5px;
   height: 3px;
   border-radius: 2px;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.10);
   overflow: hidden;
 }
 
@@ -229,57 +300,59 @@ h1 {
 /* Bottom-left visualization pills */
 #hud-bottom-left {
   position: fixed;
-  bottom: 16px;
-  left: 16px;
+  bottom: 14px;
+  left: 14px;
   z-index: 10;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
+  max-width: 780px;
 }
 
 .vis-pills {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  gap: 5px;
 }
 
 .vis-pills button {
   background: var(--panel-bg);
   border: 1px solid var(--border);
   backdrop-filter: blur(12px);
-  color: var(--muted);
+  color: #c5d6ec;
   font-family: var(--font);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 7px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 9px;
   border-radius: 8px;
+  white-space: nowrap;
   cursor: pointer;
   transition: all 140ms ease;
 }
 
 .vis-pills button:hover {
   color: var(--text);
-  border-color: rgba(148, 174, 214, 0.4);
+  border-color: rgba(154, 184, 224, 0.55);
 }
 
 .vis-pills button.active {
-  color: #041016;
+  color: #031118;
   background: var(--cyan);
   border-color: var(--cyan);
   font-weight: 700;
-  box-shadow: 0 0 18px rgba(61, 240, 250, 0.35);
+  box-shadow: 0 0 18px rgba(61, 240, 250, 0.38);
 }
 
 .legend-row {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border-radius: 8px;
   background: var(--panel-bg);
   border: 1px solid var(--border);
   backdrop-filter: blur(12px);
-  font-size: 11px;
+  font-size: 10.5px;
   font-family: var(--mono);
   color: var(--text);
 }
@@ -298,27 +371,203 @@ h1 {
 }
 
 .hint-line {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(8, 14, 24, 0.66);
+  backdrop-filter: blur(8px);
   font-size: 11px;
-  color: rgba(164, 182, 208, 0.72);
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
+  color: #d6e4f5;
+  width: fit-content;
 }
 
 .hint-line code {
   font-family: var(--mono);
-  background: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.14);
   padding: 1px 5px;
   border-radius: 4px;
-  color: var(--text);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Bottom-right Racing Cockpit & "Freeze & Fly Up" CTA */
+#racing-hud {
+  position: fixed;
+  bottom: 14px;
+  right: 14px;
+  z-index: 12;
+  width: 316px;
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.speed-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+}
+
+.speed-main {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  line-height: 1;
+}
+
+#car-speed {
+  font-family: var(--mono);
+  font-size: 36px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  color: #ffffff;
+}
+
+.speed-unit {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.gear-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.gear-badge {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--amber);
+  border: 1px solid rgba(245, 185, 66, 0.35);
+}
+
+.drive-pill {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.drive-pill.ai {
+  background: rgba(61, 240, 250, 0.16);
+  color: var(--cyan);
+  border: 1px solid rgba(61, 240, 250, 0.4);
+}
+
+.drive-pill.manual {
+  background: rgba(60, 224, 144, 0.18);
+  color: var(--emerald);
+  border: 1px solid rgba(60, 224, 144, 0.45);
+}
+
+.rpm-track {
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+}
+
+.rpm-fill {
+  height: 100%;
+  width: 30%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #3ce090 0%, #3df0fa 52%, #f5b942 82%, #ff4558 100%);
+  transition: width 60ms linear;
+}
+
+.sector-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: #c5d6ec;
+}
+
+#car-lap {
+  font-family: var(--mono);
+  color: var(--muted);
+}
+
+.cam-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+
+.cam-row button {
+  padding: 5px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: #c5d6ec;
+  font-family: var(--font);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 120ms ease;
+}
+
+.cam-row button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.cam-row button.active {
+  background: rgba(61, 240, 250, 0.22);
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+
+.btn-hero-xray {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-bright);
+  background: linear-gradient(135deg, rgba(61, 240, 250, 0.24), rgba(33, 184, 255, 0.18));
+  color: var(--cyan);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 140ms ease;
+  box-shadow: 0 0 18px rgba(61, 240, 250, 0.16);
+}
+
+.btn-hero-xray:hover {
+  background: linear-gradient(135deg, rgba(61, 240, 250, 0.36), rgba(33, 184, 255, 0.28));
+  box-shadow: 0 0 22px rgba(61, 240, 250, 0.32);
+}
+
+.btn-hero-xray.active {
+  background: var(--cyan);
+  color: #031117;
+  box-shadow: 0 0 24px rgba(61, 240, 250, 0.55);
 }
 
 /* Right inspector panel */
 #control-panel {
   position: fixed;
-  top: 16px;
-  right: 16px;
-  width: 304px;
-  max-height: calc(100vh - 32px);
-  z-index: 10;
+  top: 14px;
+  right: 14px;
+  width: 294px;
+  max-height: calc(100vh - 230px);
+  z-index: 11;
   background: var(--panel-bg);
   border: 1px solid var(--border);
   backdrop-filter: blur(16px);
@@ -326,19 +575,25 @@ h1 {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
+}
+
+#control-panel.full-height {
+  max-height: calc(100vh - 28px);
 }
 
 .panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: 9px 13px;
   border-bottom: 1px solid var(--border);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--text);
+  cursor: pointer;
 }
 
 #btn-collapse {
@@ -346,7 +601,7 @@ h1 {
   height: 24px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.07);
   color: var(--text);
   cursor: pointer;
   font-size: 14px;
@@ -354,11 +609,11 @@ h1 {
 }
 
 #panel-body {
-  padding: 12px 14px 14px;
+  padding: 11px 13px 13px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .ctrl-section {
@@ -371,7 +626,7 @@ h1 {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -388,7 +643,7 @@ h1 {
 
 select {
   width: 100%;
-  background: rgba(8, 12, 20, 0.85);
+  background: rgba(8, 12, 20, 0.88);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -424,7 +679,7 @@ button.btn-secondary,
 button.btn-accent,
 .preset-grid button {
   border-radius: 7px;
-  padding: 7px 9px;
+  padding: 6px 8px;
   font-size: 11.5px;
   font-weight: 600;
   font-family: var(--font);
@@ -434,15 +689,15 @@ button.btn-accent,
 
 .preset-grid button,
 button.btn-secondary {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.07);
   border: 1px solid var(--border);
   color: var(--text);
 }
 
 .preset-grid button:hover,
 button.btn-secondary:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(148, 174, 214, 0.4);
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(154, 184, 224, 0.45);
 }
 
 button.btn-secondary.active {
@@ -452,7 +707,7 @@ button.btn-secondary.active {
 }
 
 button.btn-accent {
-  background: linear-gradient(135deg, rgba(61, 240, 250, 0.2), rgba(33, 184, 255, 0.18));
+  background: linear-gradient(135deg, rgba(61, 240, 250, 0.22), rgba(33, 184, 255, 0.18));
   border: 1px solid var(--border-bright);
   color: var(--cyan);
 }
@@ -474,7 +729,7 @@ button.btn-accent.active {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text);
   cursor: pointer;
 }

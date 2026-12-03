@@ -1,6 +1,8 @@
 #include "cluster_dag.hpp"
+#include "lidar_world.hpp"
 #include "mesh_gen.hpp"
 #include "vgm_format.hpp"
+#include "world_gen.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -10,16 +12,18 @@
 
 static void printUsage(const char* prog) {
     std::cerr << "Usage: " << prog << " [options]\n"
-              << "  --preset <citadel|reliquary|small>   Generate built-in multi-million-tri sculpt\n"
-              << "  --input <path.obj>                   Load Wavefront OBJ mesh\n"
-              << "  --res <N>                            Override grid resolution (citadel N, default 512 = 3.15M tris)\n"
-              << "  --page-bytes <bytes>                 Max page size in bytes (default 32768)\n"
-              << "  --out <path.vgm>                     Output .vgm file path\n";
+              << "  --preset <bigsur|solaris|citadel|reliquary|small>  Build world or sculpt asset\n"
+              << "  --vmesh <path.vmesh>                               Load binary photogrammetry .vmesh\n"
+              << "  --input <path.obj>                                 Load Wavefront OBJ mesh\n"
+              << "  --res <N>                                          Override grid resolution\n"
+              << "  --page-bytes <bytes>                               Max page size in bytes (default 32768)\n"
+              << "  --out <path.vgm>                                   Output .vgm file path\n";
 }
 
 int main(int argc, char** argv) {
     std::string preset = "citadel";
     std::string inputPath;
+    std::string vmeshPath;
     std::string outPath = "assets/basalt_citadel.vgm";
     uint32_t resOverride = 0;
     uint32_t pageBytes = vgm::DEFAULT_MAX_PAGE_BYTES;
@@ -27,6 +31,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
             preset = argv[++i];
+        } else if (std::strcmp(argv[i], "--vmesh") == 0 && i + 1 < argc) {
+            vmeshPath = argv[++i];
+            preset.clear();
         } else if (std::strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
             inputPath = argv[++i];
             preset.clear();
@@ -44,11 +51,33 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
     vgm::SourceMesh mesh;
+    uint32_t headerFlags = 0u;
 
     try {
-        if (!inputPath.empty()) {
+        if (!vmeshPath.empty()) {
+            std::cout << "[vgm-builder] Loading CC0 Photogrammetry .vmesh: " << vmeshPath << "...\n";
+            mesh = vgm::loadVmesh(vmeshPath);
+            headerFlags = vgm::VGM_FLAG_PHOTOGRAMMETRY;
+        } else if (!inputPath.empty()) {
             std::cout << "[vgm-builder] Loading OBJ: " << inputPath << "...\n";
             mesh = vgm::loadObjMesh(inputPath);
+        } else if (preset == "bigsur") {
+            uint32_t N = resOverride ? resOverride : 2048u;
+            std::cout << "[vgm-builder] Building 'Big Sur — Pacific Coast Highway' from 1m USGS LiDAR ("
+                      << N << "x" << N << ", " << (2ull * N * N) << " tris)...\n";
+            mesh = vgm::buildBigSurLidarWorld(
+                "data_cache/big_sur/dem_2048.f32",
+                "data_cache/big_sur/big_sur_track.bin",
+                N,
+                2400.0f
+            );
+            headerFlags = vgm::VGM_FLAG_BIG_SUR_WORLD;
+        } else if (preset == "solaris") {
+            uint32_t N = resOverride ? resOverride : 2048u;
+            std::cout << "[vgm-builder] Generating 'Solaris Coast Grand Circuit' (" << N << "x" << N << ", "
+                      << (2ull * N * N) << " tris)...\n";
+            mesh = vgm::generateSolarisCircuit(N);
+            headerFlags = vgm::VGM_FLAG_SOLARIS_WORLD;
         } else if (preset == "citadel") {
             uint32_t N = resOverride ? resOverride : 512u;
             std::cout << "[vgm-builder] Generating 'Basalt Citadel' (N=" << N << ", "
@@ -76,7 +105,7 @@ int main(int argc, char** argv) {
                   << mesh.positions.size() << " verts (" << std::fixed << std::setprecision(2)
                   << genSec << " s)\n";
 
-        vgm::DagBuildStats stats = vgm::buildAndWriteVgm(std::move(mesh), outPath, pageBytes);
+        vgm::DagBuildStats stats = vgm::buildAndWriteVgm(std::move(mesh), outPath, pageBytes, headerFlags);
 
         auto tEnd = std::chrono::steady_clock::now();
         double totalSec = std::chrono::duration<double>(tEnd - t0).count();

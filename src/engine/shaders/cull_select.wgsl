@@ -8,6 +8,7 @@ const MAX_CLUSTER_VERTS_DRAW: u32 = 384u; // 128 triangles * 3 vertices
 
 struct Uniforms {
   viewProj: mat4x4<f32>,
+  invViewProj: mat4x4<f32>,
   cullViewProj: mat4x4<f32>,
   cullView: mat4x4<f32>,
   cullProj: mat4x4<f32>,

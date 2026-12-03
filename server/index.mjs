@@ -13,15 +13,29 @@ const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const VGM_MAGIC = 0x324D4756; // "VGM2"
 
 const ASSET_DISPLAY_NAMES = {
+  big_sur_pch: {
+    title: 'Big Sur — Pacific Coast Highway (1m LiDAR + Photogrammetry)',
+    subtitle: '15.7M effective virtualized tris: real 1m USGS Airborne LiDAR, 4K aerial orthophoto, Bixby Creek Arch Bridge & CC0 photogrammetry',
+    defaultCamera: { distance: 680, azimuth: -1.48, elevation: 0.34, target: [-340, 58, -65] },
+    featuredOrder: 0,
+  },
+  solaris_circuit: {
+    title: 'Solaris Alpine Island (C++ Hydraulic Erosion)',
+    subtitle: '8.39M-triangle hydraulically eroded alpine-coastal world & 3 km banked racing highway (100% self-contained C++)',
+    defaultCamera: { distance: 660, azimuth: 0.78, elevation: 0.48, target: [-25, 35, -15] },
+    featuredOrder: 1,
+  },
   basalt_citadel: {
     title: 'Basalt Citadel & Carved Caldera',
     subtitle: '3.15M-triangle volcanic monolith with stepped terraces & micro-chiseled strata',
-    defaultCamera: { distance: 7.4, azimuth: 0.72, elevation: 0.36, target: [0, 0.45, 0] },
+    defaultCamera: { distance: 11.8, azimuth: 0.72, elevation: 0.26, target: [0, 1.45, 0] },
+    featuredOrder: 2,
   },
   obsidian_reliquary: {
     title: 'Obsidian Carved Reliquary',
     subtitle: '2.36M-triangle genus-1 braided ceremonial ring with recessed diamond filigree',
-    defaultCamera: { distance: 8.6, azimuth: 0.65, elevation: 0.48, target: [0, 0.0, 0] },
+    defaultCamera: { distance: 10.6, azimuth: 0.65, elevation: 0.50, target: [0, 0.0, 0] },
+    featuredOrder: 3,
   },
 };
 
@@ -33,6 +47,8 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
   '.wasm': 'application/wasm',
   '.wgsl': 'text/plain; charset=utf-8',
   '.vgm': 'application/octet-stream',
@@ -147,6 +163,7 @@ async function listAssets() {
   for (const f of files.sort()) {
     if (!f.endsWith('.vgm')) continue;
     const id = f.slice(0, -4);
+    if (id.startsWith('ph_')) continue; // Internal multi-instance photogrammetry sub-assets served directly by ID
     try {
       const idx = await getAssetIndex(id);
       if (idx) {
@@ -172,6 +189,12 @@ async function listAssets() {
       console.warn(`[server] Skipping invalid asset ${f}:`, err.message);
     }
   }
+  results.sort((a, b) => {
+    const oa = ASSET_DISPLAY_NAMES[a.id]?.featuredOrder ?? 99;
+    const ob = ASSET_DISPLAY_NAMES[b.id]?.featuredOrder ?? 99;
+    if (oa !== ob) return oa - ob;
+    return a.id.localeCompare(b.id);
+  });
   return results;
 }
 
@@ -429,6 +452,34 @@ export function createVgmServer(options = {}) {
           res.end();
         } else {
           fs.createReadStream(idx.filePath).pipe(res);
+        }
+        return;
+      }
+
+      // 4b. Static companion world files under `/assets/:name.(jpg|jpeg|png|json|bin)`
+      const assetFileMatch = pathname.match(/^\/assets\/([a-zA-Z0-9_-]+\.(?:jpg|jpeg|png|json|bin))$/);
+      if (assetFileMatch) {
+        const filePath = path.join(ASSETS_DIR, assetFileMatch[1]);
+        try {
+          const ext = path.extname(filePath).toLowerCase();
+          const data = await fsp.readFile(filePath);
+          const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+          if (ext === '.bin' || ext === '.json') {
+            sendCompressedIfAccepted(req, res, data, contentType, {
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            });
+          } else {
+            res.writeHead(200, {
+              'Content-Type': contentType,
+              'Content-Length': String(data.length),
+              'Cache-Control': 'public, max-age=31536000, immutable',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(data);
+          }
+        } catch {
+          res.writeHead(404);
+          res.end('Asset file not found');
         }
         return;
       }

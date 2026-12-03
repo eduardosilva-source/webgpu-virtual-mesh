@@ -9,6 +9,9 @@ namespace vgm {
 
 constexpr uint32_t VGM_MAGIC = 0x324D4756u; // "VGM2" little-endian
 constexpr uint32_t VGM_VERSION = 2u;
+constexpr uint32_t VGM_FLAG_SOLARIS_WORLD = 1u;  // Self-contained C++ Hydraulic-Erosion Open World
+constexpr uint32_t VGM_FLAG_BIG_SUR_WORLD = 2u;  // Real 1m USGS LiDAR + 4K Aerial Orthophoto World
+constexpr uint32_t VGM_FLAG_PHOTOGRAMMETRY = 3u; // Real CC0 Photogrammetry multi-instance rock/cliff
 constexpr uint32_t INVALID_PAGE = 0xFFFFu;
 constexpr uint32_t INVALID_GROUP = 0xFFFFFFFFu;
 constexpr uint32_t MAX_CLUSTER_TRIS = 128u;

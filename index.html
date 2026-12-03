@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>webgpu-virtual-mesh — Virtualized Micro-LOD Geometry for WebGPU</title>
+    <title>webgpu-virtual-mesh — Open-World Virtualized Geometry on WebGPU</title>
     <link rel="stylesheet" href="/src/demo/styles.css" />
   </head>
   <body>
@@ -23,14 +23,23 @@
         <div id="compare-metrics-pill"></div>
       </div>
 
-      <!-- Top-Left Title & Live Telemetry HUD -->
+      <!-- Top-Center Explainer Banner (visible during "Freeze & Fly Up" X-Ray inspection!) -->
+      <div id="freeze-banner" class="hidden">
+        <div class="freeze-dot"></div>
+        <div class="freeze-copy">
+          <strong>FROZEN WINDSHIELD VIEW</strong> — Everything outside the cyan cone or hidden behind coastal cliffs was <b>culled live on the GPU</b>. Drag to orbit!
+        </div>
+        <button id="btn-resume-drive" class="btn-cyan-sm">Resume Driving (F)</button>
+      </div>
+
+      <!-- Top-Left Brand & Plain-English Live Telemetry HUD -->
       <header id="hud-top-left">
         <div class="brand-row">
           <div class="brand-dot"></div>
           <h1>webgpu-virtual-mesh</h1>
           <span id="gpu-badge" class="badge">WebGPU</span>
         </div>
-        <p id="asset-subtitle" class="subtitle">Loading virtualized geometry...</p>
+        <p id="asset-subtitle" class="subtitle">Loading virtualized open world...</p>
 
         <div class="telemetry-grid">
           <div class="metric-card">
@@ -54,52 +63,83 @@
           </div>
 
           <div class="metric-card">
-            <div class="metric-label">Streaming &amp; Bus</div>
+            <div class="metric-label">Streamed On Demand</div>
             <div class="metric-value" id="m-stream">--</div>
             <div class="metric-sub" id="m-stream-sub">--</div>
           </div>
         </div>
       </header>
 
-      <!-- Bottom-Left Quick Mode Bar + Hints -->
+      <!-- Bottom-Left X-Ray Lens Bar + Hints -->
       <div id="hud-bottom-left">
         <div class="vis-pills" id="vis-pills">
-          <button data-vis="0" class="active">1 · Studio PBR</button>
-          <button data-vis="1">2 · Micro-LOD Clusters</button>
-          <button data-vis="2">3 · LOD Depth</button>
+          <button data-vis="0" class="active" id="btn-vis-0">1 · Racing World</button>
+          <button data-vis="1">2 · Meshlet Mosaic</button>
+          <button data-vis="2">3 · Detail Distance</button>
           <button data-vis="3">4 · Wireframe</button>
-          <button data-vis="4">5 · Stream Pulse</button>
+          <button data-vis="4">5 · Stream Radar</button>
           <button data-vis="5">6 · Normals</button>
         </div>
         <div class="legend-row hidden" id="lod-legend">
-          <span class="leg"><i style="background:#3df0fa"></i>LOD 0 (Native)</span>
+          <span class="leg"><i style="background:#3df0fa"></i>LOD 0 (Native Close)</span>
           <span class="leg"><i style="background:#38e08f"></i>LOD 1</span>
           <span class="leg"><i style="background:#ade63d"></i>LOD 2</span>
           <span class="leg"><i style="background:#fac72e"></i>LOD 3</span>
           <span class="leg"><i style="background:#fa732e"></i>LOD 4</span>
-          <span class="leg"><i style="background:#eb3361"></i>LOD 5+</span>
+          <span class="leg"><i style="background:#eb3361"></i>LOD 5+ (Distant)</span>
         </div>
-        <div class="hint-line">
-          Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · <code>F</code> Freeze LOD · <code>Space</code> Auto-Orbit
+        <div class="hint-line" id="hint-line">
+          <code>W A S D</code> / Arrows: Drive · <code>Shift</code> Nitro · <code>Space</code> Drift · <code>F</code> Freeze &amp; Fly Up · <code>1–6</code> X-Ray Lenses
         </div>
       </div>
 
-      <!-- Right Collapsible Controls Panel -->
+      <!-- Bottom-Right Open-World Racing Cockpit & "See What's Loaded" Hero CTA -->
+      <div id="racing-hud" class="hidden">
+        <div class="speed-header">
+          <div class="speed-main">
+            <span id="car-speed">0</span>
+            <span class="speed-unit">KM/H</span>
+          </div>
+          <div class="gear-col">
+            <span class="gear-badge" id="car-gear">G1</span>
+            <span class="drive-pill ai" id="drive-mode-pill">AI DEMO LAP</span>
+          </div>
+        </div>
+        <div class="rpm-track"><div class="rpm-fill" id="car-rpm"></div></div>
+        <div class="sector-row">
+          <span id="car-sector">Coastal Promenade</span>
+          <span id="car-lap">LAP 1</span>
+        </div>
+
+        <div class="cam-row" id="world-cam-pills">
+          <button data-cam="chase" class="active">Chase</button>
+          <button data-cam="hood">Hood</button>
+          <button data-cam="helicopter">Heli</button>
+          <button data-cam="orbit">Free Orbit</button>
+          <button id="btn-toggle-ai" title="Switch between AI Demo Lap and Manual WASD Driving">AI On</button>
+        </div>
+
+        <button id="btn-freeze-fly" class="btn-hero-xray">
+          ⚡ Freeze &amp; Fly Up — See What's Loaded (F)
+        </button>
+      </div>
+
+      <!-- Right Collapsible Inspector Drawer -->
       <aside id="control-panel">
         <div class="panel-header">
-          <span>Inspector</span>
+          <span>Inspector &amp; Worlds</span>
           <button id="btn-collapse" title="Toggle Inspector">−</button>
         </div>
         <div id="panel-body">
           <section class="ctrl-section">
-            <label class="section-title">Hero Asset</label>
+            <label class="section-title">World / Hero Asset</label>
             <select id="sel-asset"></select>
           </section>
 
           <section class="ctrl-section">
-            <label class="section-title">Camera Views</label>
+            <label class="section-title" id="presets-label">Scenic Views &amp; Sectors</label>
             <div class="preset-grid" id="camera-presets"></div>
-            <div class="row-gap">
+            <div class="row-gap" id="orbit-btn-wrap">
               <button id="btn-orbit" class="btn-secondary full">Auto-Orbit Flythrough</button>
             </div>
           </section>
@@ -113,9 +153,9 @@
 
             <label class="section-title" style="margin-top: 10px">
               GPU Resident Pool Budget
-              <span class="val-readout" id="val-budget">24 MB</span>
+              <span class="val-readout" id="val-budget">32 MB</span>
             </label>
-            <input type="range" id="rng-budget" min="4" max="64" step="2" value="24" />
+            <input type="range" id="rng-budget" min="4" max="64" step="2" value="32" />
           </section>
 
           <section class="ctrl-section">
