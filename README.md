@@ -31,9 +31,10 @@ Evaluated across `basalt_citadel.vgm` (**3,145,728 tris**) and `obsidian_reliqua
 | **Cycle 0 — `v0-baseline`** | 29.61 dB | 0.9018 | 17 px | 20.13% | 3.77× | 74,103 B/f | 0 |
 | **Cycle 1 — Two-Phase Hi-Z** | 30.99 dB | 0.9336 | 15 px | **9.71%** | **6.81×** | **592 B/f** | 0 |
 | **Cycle 5 — Per-Group DAG v2** | **37.32 dB** | 0.9696 | 1 px | 13.49% | 3.96× | 28,720 B/f | 0 |
-| **Cycle 6 — 8B Compact + Anti-Ping-Pong** | 36.40 dB | **0.9736** | **0 px** | 13.76% | 4.40× | **1,718 B/f** | **0** |
+| **Cycle 6 — 8B Compact + Anti-Ping-Pong** | 36.40 dB | 0.9736 | **0 px** | 13.76% | 4.40× | 1,718 B/f | **0** |
+| **Cycle 7 — 16-Bit Lattice (93% 8B/vert)** | **39.58 dB** | **0.9830** | **0 px** | 15.05% | 4.31× | **592 B/f** | **0** |
 
-*Best single-viewpoint fidelity on Cycle 6: `citadel_spire_closeup` reaches **45.19 dB PSNR / 0.9978 SSIM / 0 cracks** while rendering only **7.8% of source triangles** (`244K / 3.15M` tris). Under the extreme **4 MB** 4G stress test, VRAM stayed strictly capped at `3.46 / 4.00 MB` across `39` live LRU evictions with `0` WebGPU validation errors. See [EXPERIMENTS.md](EXPERIMENTS.md) for the full per-cycle journal.*
+*Highlights on Cycle 7: `citadel_spire_closeup` reaches **53.75 dB PSNR / 0.9996 SSIM / 0 cracks** while rendering only **7.9% of source triangles** (`248K / 3.15M` tris), and `citadel_terrace_grazing` reaches **44.45 dB PSNR / 0.9973 SSIM / 0 cracks** at **8.9% active triangles** — with **exact 592 B/frame steady-state CPU→GPU bus transfer across all 6 viewpoints**. Under the extreme **4 MB** 4G stress test, VRAM stayed strictly capped at `3.42 / 4.00 MB` across `46` live LRU evictions with `0` WebGPU validation errors. See [EXPERIMENTS.md](EXPERIMENTS.md) for the full per-cycle journal.*
 
 ---
 

@@ -147,7 +147,7 @@ fn vs_main(
     cavity = f32((w1 >> 24u) & 0xFFu) / 255.0;
   }
 
-  let invMax = 1.0 / 262143.0;
+  let invMax = 1.0 / 65535.0;
   let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invMax;
   let worldPos = uniforms.aabbMinAndPageStride.xyz + normPos * uniforms.aabbExtentAndTotalClusters.xyz;
 

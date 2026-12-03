@@ -1134,12 +1134,12 @@ inline DagBuildStats buildAndWriteVgm(
     flatClusterMeta.reserve(totalClusters);
 
     uint32_t totalDagTris = 0;
+    uint32_t totalCompactClusters = 0;
     for (uint32_t pid = 0; pid < pages.size(); ++pid) {
         auto& page = pages[pid];
         page.clusterStart = static_cast<uint32_t>(flatClusterMeta.size());
         page.payloadWords.reserve(maxPageBytes / 4);
 
-        uint32_t compactClusters = 0, wideClusters = 0;
         for (const auto& ref : page.clusterRefs) {
             ClusterBuild& cl = levels[ref.first][ref.second];
             cl.clusterDataOff = static_cast<uint32_t>(page.payloadWords.size());
@@ -1158,7 +1158,6 @@ inline DagBuildStats buildAndWriteVgm(
                                 (maxZ - minZ > LOCAL_DELTA_MAX);
 
             if (isWide) {
-                wideClusters++;
                 // Wide format: 3 x u32 = 12 bytes/vert on exact 18-bit global lattice
                 for (uint32_t gv : cl.globalVerts) {
                     uint32_t gx, gy, gz;
@@ -1171,7 +1170,7 @@ inline DagBuildStats buildAndWriteVgm(
                     page.payloadWords.push_back(w2);
                 }
             } else {
-                compactClusters++;
+                totalCompactClusters++;
                 // Compact format: 2-word cluster grid origin + 2 x u32 = 8 bytes/vert on exact 18-bit lattice!
                 uint32_t h0, h1;
                 packClusterOrigin18(minX, minY, minZ, h0, h1);
@@ -1231,8 +1230,6 @@ inline DagBuildStats buildAndWriteVgm(
             assert(meta.parentError >= meta.ownError);
             flatClusterMeta.push_back(meta);
         }
-        (void)compactClusters;
-        (void)wideClusters;
 
         if (page.payloadWords.size() * 4 > maxPageBytes) {
             throw std::runtime_error("Internal error: page payload exceeded maxPageBytes!");
@@ -1311,8 +1308,10 @@ inline DagBuildStats buildAndWriteVgm(
     out.close();
 
     double avgGDeps = static_cast<double>(flatGroupDeps.size()) / std::max(1u, totalGroups);
+    double compactPct = 100.0 * static_cast<double>(totalCompactClusters) / std::max(1u, totalClusters);
     std::cout << "  Per-group DAG:   " << totalGroups << " groups, avg "
-              << std::fixed << std::setprecision(2) << avgGDeps << " parent groups/group!\n";
+              << std::fixed << std::setprecision(2) << avgGDeps << " parent groups/group | "
+              << compactPct << "% compact 8B/vert clusters (" << totalCompactClusters << "/" << totalClusters << ")\n";
 
     stats.totalDagClusters = totalClusters;
     stats.totalDagTris = totalDagTris;

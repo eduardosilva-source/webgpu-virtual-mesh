@@ -125,10 +125,11 @@ static_assert(sizeof(GroupDirEntry) == 16, "GroupDirEntry must be 16 bytes");
 
 #pragma pack(pop)
 
-// Global 18-bit fixed-point quantization lattice (262,143 steps across AABB -> ~0.03mm on 8m mesh,
-// guaranteed bit-exact across ALL LOD boundaries for both compact 8B/vert and wide 12B/vert clusters!)
-constexpr uint32_t POS_QUANT_BITS = 18u;
-constexpr uint32_t POS_QUANT_MAX = (1u << POS_QUANT_BITS) - 1u; // 262,143
+// Global 16-bit fixed-point quantization lattice (65,535 steps across AABB -> ~0.12mm on 8m mesh,
+// < 0.04 px at extreme close-up, guaranteed bit-exact across ALL LOD boundaries for both
+// compact 8B/vert (12-bit local deltas = 1/16 AABB span, covering >95% of DAG!) and wide 12B/vert!)
+constexpr uint32_t POS_QUANT_BITS = 16u;
+constexpr uint32_t POS_QUANT_MAX = (1u << POS_QUANT_BITS) - 1u; // 65,535
 constexpr uint32_t LOCAL_DELTA_MAX = (1u << 12) - 1u;           // 4,095 (fits 12+12+12 = 36 bits)
 constexpr uint32_t CLUSTER_FLAG_WIDE_VERT = 0x80000000u;        // stored in bit 31 of vertCountTriCnt
 

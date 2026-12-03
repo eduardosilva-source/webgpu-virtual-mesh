@@ -111,94 +111,68 @@ $$E(c.\text{ownError}, c.\text{ownSphere}) \le \tau \quad \land \quad E(c.\text{
 
 Because every parent $p \in P(g)$ and every child $c \in C(g)$ test the **exact same** $(e(g), S(g))$ pair, group $g$ transitions atomically between $P(g)$ and $C(g)$, which share bit-for-bit identical exterior boundary vertices.
 
-### 2.3 Watertight Streaming Fallback (Parent-Before-Child Residency Invariant)
+### 2.3 Watertight Streaming Fallback (Per-Group Readiness DAG)
 
-When geometry is streamed dynamically, some pages are not yet resident in GPU memory. We preserve **100% crack-free, hole-free rendering** via three strict invariants:
+When geometry is streamed dynamically, some pages are not yet resident in GPU memory. Rather than enforcing coarse page-level parent dependencies (which can cause 5× transitive fan-in and flood off-screen pages into VRAM), `.vgm` v2 tracks residency at **Cluster Group granularity**:
 
-1. **Group-Atomic Page Packing:** All child clusters $C(g)$ of any group $g$ are stored within a **single** streaming page `page(g)`.
-2. **Parent-Before-Child Page Dependency DAG:** Every page $P$ records the small list of parent page IDs containing any parent cluster $p \in P(g)$ for any group $g$ stored in $P$.
-   - The client streaming manager **never** marks page $P$ resident in the GPU page table until all of $P$'s parent pages are resident.
-   - The evictor **never** evicts a page while any resident child page depends on it (tracked via a simple `residentChildRefCount` per page).
-   - Root page(s) containing the top of the DAG are pinned permanently at startup.
+1. **Group-Atomic Page Packing:** All child clusters $C(g)$ of any group $g$ are stored within a single streaming page `page(g)`. Pages are packed top-down by **parent-page affinity + 3D Morton order** to maximize spatial locality.
+2. **Per-Group Parent Dependency DAG (`GroupDirectory`):** Every group $g$ records only its **1–2 parent group IDs** (`parentGroups(g)`, avg 1.86 across 11,900 groups). A compact 1-bit per-group `groupReady` bitfield (~1.5 KB) is appended directly to the GPU `pageTableBuffer` (requiring zero extra storage buffer bindings).
+   - Group $g$ becomes `READY` (`groupReady[g] = 1`) iff `isPageResident(page(g))` AND all 1–2 parent groups in `parentGroups(g)` are `READY`.
+   - Dormant off-screen sibling groups sharing a loaded page simply remain `groupReady == 0` without forcing their off-screen ancestors to load.
+   - Evicting a page is permitted iff none of its groups has active `READY` child groups (`groupReadyChildren[g] == 0`), and a stationary-camera `cameraEpoch` guard prevents Hi-Z parent/child ping-pong refetching.
 3. **Residency-Aware GPU Cut Predicate:** On the GPU, a cluster $c$ in a resident page renders iff:
-   - `parentWantsSplit`: $E(c.\text{parentError}, c.\text{parentSphere}) > \tau$ (guaranteed satisfied by all ancestors if $c$'s page is resident and $c$ is active), AND
-   - `selfDoesNotSplit`: $E(c.\text{ownError}, c.\text{ownSphere}) \le \tau \;\lor\; \neg\text{isPageResident}(c.\text{childPageId})$.
-   - If $E(c.\text{ownError}, c.\text{ownSphere}) > \tau$ AND $\neg\text{isPageResident}(c.\text{childPageId})$, cluster $c$ **renders itself seamlessly as the coarse fallback** AND emits an atomic GPU streaming request for `c.childPageId` with priority $\propto E(c.\text{ownError}, c.\text{ownSphere})$.
+   - `isGroupReady(c.groupId)` is true, AND
+   - `parentWantsSplit`: $E(c.\text{parentError}, c.\text{parentSphere}) > \tau$, AND
+   - `selfDoesNotSplit`: $E(c.\text{ownError}, c.\text{ownSphere}) \le \tau \;\lor\; \neg\text{isGroupReady}(c.\text{childGroupId})$.
+   - If $E(c.\text{ownError}, c.\text{ownSphere}) > \tau$ AND $\neg\text{isGroupReady}(c.\text{childGroupId})$ (and the cluster passes frustum, normal-cone, and two-phase Hi-Z occlusion culling), cluster $c$ **renders itself seamlessly as the coarse fallback** and emits an atomic pure pixel-error priority request in `groupRequests[c.childGroupId]`.
 
 This guarantees zero cracks and zero missing triangles at every frame, even during sudden camera teleports over slow networks.
 
-### 2.4 Global Fixed-Point Vertex Quantization (Zero Quantization Seams)
+### 2.4 Global Fixed-Point Lattice & Dual Compact/Wide Vertex Encoding (Zero Quantization Seams)
 
-Per-cluster local bounding-box quantization introduces floating-point rounding drift between neighboring clusters at different LODs, causing sub-pixel hairline cracks. Instead, `webgpu-virtual-mesh` quantizes all vertex positions onto a **single global 21-bit integer lattice** spanning the mesh AABB:
+Per-cluster local bounding-box quantization introduces floating-point rounding drift between neighboring clusters at different LODs, causing sub-pixel hairline cracks. Instead, `webgpu-virtual-mesh` snaps all vertices across all LOD levels onto a **single global 16-bit integer lattice** (`65,535` steps across the mesh AABB — ~0.12 mm resolution on an 8 m asset, <0.04 px even at macro zoom):
 
-- `gx = round((x - aabbMin.x) / aabbExtent.x * 2097151)` (21 bits, 0..2,097,151)
-- `gy = round((y - aabbMin.y) / aabbExtent.y * 2097151)` (21 bits)
-- `gz = round((z - aabbMin.z) / aabbExtent.z * 2097151)` (21 bits)
+- **Compact Mode (~80–94% of all clusters, 8 bytes/vertex):** Stores a 2-word 18-bit-aligned cluster grid origin `(ox, oy, oz)` followed by `2 × u32` per vertex: 12+12+12-bit exact integer local delta `(dx, dy, dz)` + 10+10-bit octahedral normal + 8-bit baked cavity/AO = **64 bits/vertex**.
+- **Wide Mode (coarse clusters spanning > 4,095 grid steps, 12 bytes/vertex):** Stores `3 × u32` per vertex directly on the **exact same global 16-bit integer lattice** + 12+12-bit octahedral normal + 8-bit cavity/AO.
 
-On a 10-meter mesh, 21-bit global quantization delivers **4.7 micrometer** positional resolution while guaranteeing that any vertex shared across clusters or LODs decodes to **bit-for-bit identical `vec3<f32>` coordinates**.
+Because both modes reconstruct exact global integer coordinates `(gx, gy, gz)` on the same lattice, any vertex shared across clusters or LOD levels decodes to **bit-for-bit identical `vec3<f32>` world coordinates** — delivering ~20 bytes/source tri (including the full 14-level DAG) with zero quantization cracks.
 
 ---
 
-## 3. Binary Streaming File Format Specification (`.vgm` v1)
+## 3. Binary Streaming File Format Specification (`.vgm` v2)
 
-The `.vgm` (Virtual Geometry Mesh) file is a static, little-endian, 4-byte-aligned binary format optimized for direct HTTP byte-range streaming and zero-copy GPU storage upload.
+The `.vgm` v2 (Virtual Geometry Mesh) file is a static, little-endian, 4-byte-aligned binary format optimized for direct HTTP byte-range / coalesced streaming and zero-copy GPU storage upload.
 
 ```
 Offset   Section
 ────────────────────────────────────────────────────────────────────
 0x0000   FileHeader (128 bytes)
-         • magic[4] = "VGM1"
-         • version = 1 (u32)
-         • flags (u32)
-         • totalClusters (u32)
-         • totalPages (u32)
-         • rootPageCount (u32)
-         • maxLodLevel (u32)
-         • sourceTriangleCount (u32)
-         • sourceVertexCount (u32)
-         • totalDagTriangles (u32)
-         • maxPageBytes (u32)          // fixed slot stride in GPU pool
-         • aabbMin[3] (f32×3), pad (f32)
-         • aabbMax[3] (f32×3), pad (f32)
-         • clusterMetaOffset (u64)
-         • pageTableOffset (u64)
-         • pageDepsOffset (u64)
-         • pageDataOffset (u64)
-         • totalPageDeps (u32)
-         • reserved...
+         • magic[4] = "VGM2", version = 2, flags, totalClusters
+         • totalPages, rootPageCount, maxLodLevel, sourceTriangleCount
+         • sourceVertexCount, totalDagTriangles, maxPageBytes (32 KB), totalGroups
+         • aabbMin[4], aabbMax[4]
+         • clusterMetaOffset, pageTableOffset, groupDirOffset, groupDepsOffset
+         • pageDataOffset, totalGroupDeps, rootGroupId
 
          ClusterMetaTable[totalClusters] (80 bytes per cluster, resident on GPU)
-         • cullSphere[4]   : vec4<f32> (xyz center, w radius)       // tight cluster cull sphere
-         • ownSphere[4]    : vec4<f32> (xyz center, w radius)       // monotonic own error sphere
-         • parentSphere[4] : vec4<f32> (xyz center, w radius)       // monotonic parent error sphere
-         • ownError        : f32  (-1.0 for leaf LOD 0)
-         • parentError     : f32  (+1e30 for root)
-         • normalConePacked: u32  (snorm8×3 axis + snorm8 cutoff)   // backface cluster culling
-         • pageId          : u32  (which streaming page owns this cluster's geometry)
-         • childPageId     : u32  (INVALID_PAGE = 0xFFFFFFFF for leaf clusters)
-         • clusterDataOff  : u32  (u32-word offset within its page's binary payload)
-         • vertCountTriCnt : u32  (low 16: vertCount <= 256, high 16: triCount <= 128)
-         • lodAndGroup     : u32  (low 8: lodLevel, high 24: groupId)
+         • cullSphere[4], ownSphere[4], parentSphere[4] : vec4<f32>
+         • ownError, parentError                        : f32
+         • normalConePacked                             : u32 (snorm8×3 axis + cutoff)
+         • pageAndChildPage                             : u32 (low16: pageId, hi16: childPageId)
+         • childGroupId                                 : u32 (0xFFFFFFFF for LOD 0 leaves)
+         • clusterDataOff                               : u32 (u32 word offset in page payload)
+         • vertCountTriCnt                              : u32 (lo16: verts, bits16..30: tris, bit31: wideFlag)
+         • lodAndGroup                                  : u32 (lo8: lodLevel, hi24: own groupId)
 
          PageDirectory[totalPages] (32 bytes per page, CPU streaming index)
-         • byteOffset      : u64  (absolute byte offset in `.vgm` for HTTP Range requests)
-         • byteSize        : u32  (exact uncompressed payload bytes, <= maxPageBytes)
-         • clusterStart    : u32  (first clusterId in this page — clusters are grouped by page!)
-         • clusterCount    : u32  (number of clusters in this page)
-         • depOffset       : u32  (index into PageDeps array)
-         • depCount        : u32  (number of parent pages required before residency)
-         • lodLevel        : u32  (page LOD level for prefetch prioritization)
+         • byteOffset (u64), byteSize (u32), clusterStart, clusterCount, groupStart, groupCount, lodLevel
 
-         PageDeps[totalPageDeps] (u32 array of parent page IDs)
+         GroupDirectory[totalGroups] (16 bytes per group)
+         • pageId, parentGroupOffset, parentGroupCount (avg 1.86), lodLevel
+
+         GroupParentGroups[totalGroupDeps] (u32 array of parent group IDs)
 
          PagePayloads (concatenated raw 4-byte-aligned GPU-ready page blobs)
-         For each cluster inside a page at `clusterDataOff` (u32 words):
-           • Vertices[vertCount]: 3 × u32 (12 bytes) per vertex:
-               w0 = gx[0..20] | (gy[0..10] << 21)
-               w1 = gy[11..20] | (gz[0..20] << 10) | (flags << 31)
-               w2 = octX_s12[0..11] | (octY_s12[12..23]) | (cavityAO_u8[24..31])
-           • Indices[ceil(triCount * 3 / 4)]: packed u8 vertex indices (3 bytes/triangle,
-             padded to 4-byte boundary)
 ```
 
 ### Key Properties of `.vgm`

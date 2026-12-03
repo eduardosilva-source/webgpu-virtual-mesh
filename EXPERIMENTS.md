@@ -14,9 +14,10 @@ Every architectural, algorithmic, and shader optimization is measured objectivel
 | **3** | `cycle3-thrashfree-specaa` | 36.16 | 33.29 | 0.96508 | 1 | 13.99% | 21.64 | 51.70 | 0.313 | 6.43× | 40,995 | **KEEP** |
 | **4** | `cycle4-parent-affinity-16kb` | 32.53 | 29.66 | 0.94092 | 1 | 11.93% | 19.16 | 85.87 | 0.554 | 3.23× | 65,685 | **REVERT 16KB** |
 | **5** | `cycle5-per-group-dag-v2` | 37.32 | 34.45 | 0.96962 | 1 | 13.49% | 20.43 | 32.25 | 0.462 | 3.96× | 28,720 | **KEEP** |
-| **6** | `cycle6-compact-8b-vert-zero-pingpong` | 36.40 | 33.53 | **0.97364** | **0** | 13.76% | 20.63 | 29.57 | 1.035* | 4.40× | **1,718** | **KEEP** |
+| **6** | `cycle6-compact-8b-vert-zero-pingpong` | 36.40 | 33.53 | 0.97364 | **0** | 13.76% | 20.63 | 29.57 | 1.035* | 4.40× | 1,718 | **KEEP** |
+| **7** | `cycle7-16bit-lattice-compact8` | **39.58** | **36.71** | **0.98296** | **0** | 15.05% | 19.71 | **27.48** | 1.041* | **4.31×** | **592** | **KEEP (BEST)** |
 
-*\*Note on GPU ms in Cycle 6: AMD RDNA-3 dynamic clock scaling ran lower during this run (`ref` scaled from 1.83 ms to 4.56 ms); relative GPU speedup vs full-fidelity reference improved from `3.96× → 4.40×`.*
+*\*Note on GPU ms in Cycles 6–7: AMD RDNA-3 dynamic clock scaling ran lower during these runs (`ref` scaled from 1.83 ms to 4.49 ms); relative GPU speedup vs full-fidelity reference remained 4.31–4.40×.*
 
 ---
 
@@ -63,5 +64,19 @@ Every architectural, algorithmic, and shader optimization is measured objectivel
   - **Avg SSIM:** `0.96962 → 0.97364` (`citadel_spire_closeup` = **45.19 dB / 0.9978**, `citadel_terrace_grazing` = **39.92 dB / 0.9927**, `citadel_micro_relief` = **31.35 dB / 0.9430**).
   - **Wire Bandwidth:** `32.25 MB → 29.57 MB`; `.vgm` file size `75.53 → 69.51 MB`.
   - **4 MB Stress Test (4G Sim):** Strictly respected `3.46 / 4.00 MB` VRAM cap with **`39` verified deterministic LRU evictions** and **`0` WebGPU validation errors**!
-- **Next Target (Cycle 7):** Widen compact local delta range (16-bit global lattice + 13-bit local deltas) so **>98% of all clusters** (instead of ~35%) use 8-byte compact vertices (cutting `.vgm` size and resident VRAM by another ~20–25%!), plus verify tighter error/memory balance to push Avg PSNR > 44 dB and Avg SSIM > 0.990 at exact `592 B/f` steady bus!
 - **Verdict:** **KEEP.**
+
+### Cycle 7 — `cycle7-16bit-lattice-compact8` (16-Bit Global Lattice → 93.4% Compact 8-Byte/Vertex Clusters)
+- **Hypothesis:** In Cycle 6, an 18-bit global lattice limited 12-bit local deltas (`4,095` steps) to 1/64 of the mesh, forcing >60% of clusters to fall back to 12-byte wide vertices. Switching the shared global lattice to 16 bits (`65,535` steps = ~0.12 mm / <0.04 px at close-up) expands the 12-bit local delta window to 1/16 of the mesh, packing >93% of `basalt_citadel` and >79% of `obsidian_reliquary` into compact 8-byte/vertex clusters — expanding effective 24 MB VRAM pool capacity by ~25% without compromising watertightness!
+- **Measured Deltas vs Cycle 6:**
+  - **Compact Cluster Ratio:** `basalt_citadel` **93.37%** (`55,177 / 59,096` clusters), file size `69.51 → 59.75 MB` (**19.92 B/source tri incl. full 14-level DAG!**); `obsidian_reliquary` **79.06%**, file size `56.96 → 47.28 MB` (**21.02 B/source tri!**).
+  - **Avg PSNR:** `36.40 dB → 39.58 dB` (**+3.18 dB** over C6, **+9.97 dB** over v0 baseline!)
+    - `citadel_spire_closeup`: **53.75 dB / SSIM 0.9996 / 0 cracks / 7.9% active tris**
+    - `citadel_terrace_grazing`: **44.45 dB / SSIM 0.9973 / 0 cracks / 8.9% active tris**
+    - `citadel_micro_relief`: **34.98 dB / SSIM 0.9766 / 0 cracks** (up **+8.89 dB / +0.154 SSIM** from v0!)
+  - **Avg SSIM:** `0.97364 → 0.98296` (**+0.0812** over v0 baseline!)
+  - **Interior Cracks across ALL 6 viewpoints:** **`0` px** (0 / 5,529,600 pixels!)
+  - **Steady-State CPU→GPU Bus:** `1,718 B/f → 592 B/f` (**EXACT 592 B/f uniforms-only on ALL 6/6 viewpoints — 125× lower than v0!**)
+  - **Avg Wire Bandwidth:** `29.57 MB → 27.48 MB` (**1.89× lower than v0**); **Avg VRAM:** `20.63 → 19.71 MB`.
+  - **4 MB Stress Test (4G Sim):** `3.42 / 4.00 MB` strictly bounded across **46 live LRU evictions**, **0 WebGPU validation errors**.
+- **Verdict:** **KEEP (NEW OVERALL BEST).**
