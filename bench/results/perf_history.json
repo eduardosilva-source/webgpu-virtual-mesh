@@ -1828,5 +1828,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "c51a-full",
+    "timestamp": "2026-12-03T23:13:17.242Z",
+    "steadyAvgGpuMs": 1.437,
+    "steadyAvgFps": 695.7,
+    "steadyPassAvg": {
+      "cullMs": 0,
+      "shadowMs": 0,
+      "prezMs": 0.599,
+      "gtaoMs": 0.096,
+      "mainMs": 0.376,
+      "volMs": 0.076,
+      "postMs": 0.094
+    },
+    "flightAvgGpuP50Ms": 1.5,
+    "flightAvgGpuP95Ms": 3,
+    "flightAvgGpuFps": 632.4,
+    "flightAvgRafP50Ms": 33.33,
+    "flightAvgRafP95Ms": 33.83,
+    "flightMaxRafMs": 35.2,
+    "flightAvgCpuP50Ms": 1.1,
+    "flightAvgCpuP95Ms": 1.77,
+    "flightMaxCpuMs": 3.1,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 108,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]
