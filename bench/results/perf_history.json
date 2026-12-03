@@ -1198,5 +1198,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "cycle43-zerogc-topo-cpu",
+    "timestamp": "2026-12-03T17:28:49.193Z",
+    "steadyAvgGpuMs": 2.33,
+    "steadyAvgFps": 429.1,
+    "steadyPassAvg": {
+      "cullMs": 0.396,
+      "shadowMs": 0,
+      "prezMs": 1.166,
+      "gtaoMs": 0.223,
+      "mainMs": 0.374,
+      "volMs": 0.078,
+      "postMs": 0.088
+    },
+    "flightAvgGpuP50Ms": 2.03,
+    "flightAvgGpuP95Ms": 3.37,
+    "flightAvgGpuFps": 470.9,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 33.97,
+    "flightMaxRafMs": 36.4,
+    "flightAvgCpuP50Ms": 1.33,
+    "flightAvgCpuP95Ms": 2.1,
+    "flightMaxCpuMs": 3.3,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 116.12,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

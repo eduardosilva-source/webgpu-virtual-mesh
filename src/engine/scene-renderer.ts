@@ -2633,23 +2633,24 @@ export class VirtualMeshSceneRenderer {
   beginFeedbackReadbacks(slotIdx: number, submittedFrame: number): void {
     if (slotIdx < 0 || !this.feedbackRing) return;
     // Single-IPC two-phase coalesced frame feedback:
-    //   1 single mapAsync/unmap across ALL 15 assets -> Phase 1 updates pageLastUsed (invalidates
-    //   SharedGpuPageArena admission cache ONCE/frame), Phase 2 runs exact-block admission!
+    //   1 single mapAsync/unmap across ALL assets -> Phase 1 updates pageLastUsed + collects protected ancestor
+    //   stamps across ALL slices so SharedGpuPageArena builds its exact-span admission cache ONCE per frame!
     this.feedbackRing.beginAsyncReadback(slotIdx, (snaps) => {
       if (this.destroyed) return;
       const n = Math.min(this.groups.length, snaps.length);
       for (let i = 0; i < n; i++) {
-        this.groups[i].pool.updateLastUsedFromGpu(snaps[i].pageLastUsed, submittedFrame);
-      }
-      for (let i = 0; i < n; i++) {
         const s = snaps[i];
-        this.groups[i].streaming.onGpuFeedback(
+        this.groups[i].pool.updateLastUsedFromGpu(s.pageLastUsed, submittedFrame);
+        this.groups[i].streaming.collectFeedbackDemand(
           s.groupRequests,
           s.pageLastUsed,
           submittedFrame,
           s.stats.requestedPages,
           true
         );
+      }
+      for (let i = 0; i < n; i++) {
+        this.groups[i].streaming.finishFeedbackAdmission(submittedFrame);
       }
     });
   }

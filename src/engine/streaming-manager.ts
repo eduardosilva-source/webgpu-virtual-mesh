@@ -62,12 +62,28 @@ export class StreamingManager {
   private readyDeferCounts = new Map<number, number>();
   private protectedAncestors = new Set<number>();
 
-  // Zero-GC flat-array scratch buffers for main-thread onGpuFeedback() (replaces per-frame Map hashing!)
+  // Zero-GC flat-array scratch buffers for main-thread onGpuFeedback() (replaces per-frame Set/Map/Object hashing!)
   private visitedGroupPrio: Uint32Array;
   private visitedGroupList: number[] = [];
+  private groupPageIds: Uint32Array;
+  private groupParentOff: Uint32Array;
+  private groupParentFlat: Uint32Array;
+  private dagTopoOrder: 0 | 1 | -1 = 0; // 1 = all pg < g (reverse scan), -1 = all pg > g (forward scan), 0 = fallback
   private rawPageDemandArr: Uint32Array;
   private rawPageDemandList: number[] = [];
   private newMissingScratch: Array<{ pageId: number; lod: number; prio: number }> = [];
+  private missingKeysScratch: Float64Array;
+  private missingKeysCount = 0;
+  private pendingAlreadyCommitted = 0;
+  private pendingHasDemand = false;
+  private protectedStampArr: Uint32Array;
+  private protectedStampGen = 1;
+  private admittedStampArr: Uint32Array;
+  private admittedStampGen = 1;
+  private cachedInFlightReadyBlocks = 0;
+  private cachedCommittedBlocks = 0;
+  private blocksCacheDirty = true;
+  private poolPageBlocks: Uint16Array | null = null;
 
   private totalNetworkBytes = 0;
   private totalWireBytes = 0;
@@ -89,35 +105,66 @@ export class StreamingManager {
     this.totalWireBytes = meta.initialWireBytes;
     this.lastKnownPriorities = new Uint32Array(meta.header.totalPages);
     this.visitedGroupPrio = new Uint32Array(meta.header.totalGroups);
+    const totalG = meta.header.totalGroups;
+    this.groupPageIds = new Uint32Array(totalG);
+    this.groupParentOff = new Uint32Array(totalG + 1);
+    let totalDeps = 0;
+    for (let g = 0; g < totalG; g++) {
+      this.groupPageIds[g] = meta.groups[g].pageId;
+      totalDeps += meta.groups[g].parentGroups.length;
+    }
+    this.groupParentFlat = new Uint32Array(totalDeps);
+    let allEarlier = true;
+    let allLater = true;
+    let dOff = 0;
+    for (let g = 0; g < totalG; g++) {
+      this.groupParentOff[g] = dOff;
+      const pg = meta.groups[g].parentGroups;
+      for (let k = 0; k < pg.length; k++) {
+        const p = pg[k];
+        this.groupParentFlat[dOff++] = p;
+        if (p >= g) allEarlier = false;
+        if (p <= g) allLater = false;
+      }
+    }
+    this.groupParentOff[totalG] = dOff;
+    this.dagTopoOrder = allEarlier ? 1 : allLater ? -1 : 0;
     this.rawPageDemandArr = new Uint32Array(meta.header.totalPages);
+    this.missingKeysScratch = new Float64Array(meta.header.totalPages);
+    this.protectedStampArr = new Uint32Array(meta.header.totalPages);
+    this.admittedStampArr = new Uint32Array(meta.header.totalPages);
     if ('committedBlocksProvider' in pool && 'pageBlocks' in pool) {
       const p = pool as unknown as {
         pageBlocks: Uint16Array;
         committedBlocksProvider: (() => number) | null;
         inFlightReadyBlocksProvider: (() => number) | null;
       };
-      const pb = p.pageBlocks;
-      p.inFlightReadyBlocksProvider = () => {
-        let blocks = 0;
-        for (const pid of this.inFlightPages) blocks += pb[pid];
+      this.poolPageBlocks = p.pageBlocks;
+      const refreshBlocks = () => {
+        if (!this.blocksCacheDirty) return;
+        const pb = this.poolPageBlocks!;
+        let inFlReady = 0;
+        for (const pid of this.inFlightPages) inFlReady += pb[pid];
         for (const pid of this.readyToInstall.keys()) {
-          if (!this.inFlightPages.has(pid) && this.pageDemandPriorities.has(pid)) blocks += pb[pid];
+          if (!this.inFlightPages.has(pid) && this.pageDemandPriorities.has(pid)) inFlReady += pb[pid];
         }
-        return blocks;
-      };
-      p.committedBlocksProvider = () => {
-        // Exact 4 KB block count across ALL inFlight + demanded readyToInstall + approved-queued demand (no double-count!)
-        let blocks = 0;
-        for (const pid of this.inFlightPages) blocks += pb[pid];
-        for (const pid of this.readyToInstall.keys()) {
-          if (!this.inFlightPages.has(pid) && this.pageDemandPriorities.has(pid)) blocks += pb[pid];
-        }
+        let queued = 0;
         for (const pid of this.pageDemandPriorities.keys()) {
           if (!this.inFlightPages.has(pid) && !this.readyToInstall.has(pid) && !this.pool.isResident(pid)) {
-            blocks += pb[pid];
+            queued += pb[pid];
           }
         }
-        return blocks;
+        this.cachedInFlightReadyBlocks = inFlReady;
+        this.cachedCommittedBlocks = inFlReady + queued;
+        this.blocksCacheDirty = false;
+      };
+      p.inFlightReadyBlocksProvider = () => {
+        refreshBlocks();
+        return this.cachedInFlightReadyBlocks;
+      };
+      p.committedBlocksProvider = () => {
+        refreshBlocks();
+        return this.cachedCommittedBlocks;
       };
     }
   }
@@ -148,6 +195,7 @@ export class StreamingManager {
     for (let i = 0; i < pageIds.length; i++) {
       this.inFlightPages.add(pageIds[i]);
     }
+    this.blocksCacheDirty = true;
   }
 
   clearExternalInFlight(pageIds: number[], aborted = false): void {
@@ -155,6 +203,7 @@ export class StreamingManager {
       this.inFlightPages.delete(pageIds[i]);
     }
     if (aborted) this.batchesAborted++;
+    this.blocksCacheDirty = true;
   }
 
   onExternalBatchDecoded(
@@ -170,11 +219,13 @@ export class StreamingManager {
       this.pagesStreamed++;
     }
     this.batchesCompleted++;
+    this.blocksCacheDirty = true;
   }
 
   dispatchExternalRangeSingle(pageId: number): void {
     if (this.inFlightPages.has(pageId)) return;
     this.inFlightPages.add(pageId);
+    this.blocksCacheDirty = true;
     this.dispatchBatch([pageId]);
   }
 
@@ -182,7 +233,13 @@ export class StreamingManager {
     return this.readyToInstall.size;
   }
 
-  onGpuFeedback(
+  /**
+   * Phase 1 of zero-GC GPU feedback: scans missing groups, walks ancestor cones, stamps protected resident
+   * pages directly into a flat Uint32Array (zero Set allocs), and sorts missing candidates with native V8
+   * TypedArray.sort(). Calling Phase 1 on ALL slices before Phase 2 lets SharedGpuPageArena build its
+   * exact-span admission cache ONCE per frame across all assets!
+   */
+  collectFeedbackDemand(
     groupRequests: Uint32Array,
     pageLastUsed: Uint32Array,
     currentFrame = 0,
@@ -191,84 +248,199 @@ export class StreamingManager {
   ): void {
     if (this.destroyed) return;
     this.lastFeedbackFrame = Math.max(this.lastFeedbackFrame, currentFrame);
+    this.pendingHasDemand = false;
+    this.missingKeysCount = 0;
+    this.pendingAlreadyCommitted = 0;
 
     if (!skipUpdateLastUsed) {
       this.pool.updateLastUsedFromGpu(pageLastUsed, currentFrame);
     }
 
+    const useStampPool = 'setProtectedStamp' in this.pool && 'filterAdmissiblePacked' in this.pool;
+    const pGen = ++this.protectedStampGen;
+    if (pGen >= 0x7fffffff) {
+      this.protectedStampArr.fill(0);
+      this.protectedStampGen = 1;
+    }
+    const curPGen = this.protectedStampGen;
+
     // Zero-scan fast-path when GPU reported 0 missing groups!
     if (reportedRequestedGroups === 0) {
-      const emptyProtected = new Set<number>();
-      this.protectedAncestors = emptyProtected;
-      // Always clear slice protection/committed state on SharedGpuPageArena so old stop's ancestors stay evictable!
-      this.pool.filterAdmissibleCandidates([], 0, currentFrame, emptyProtected);
+      if (useStampPool) {
+        (this.pool as unknown as { setProtectedStamp: (s: Uint32Array | null, g: number) => void }).setProtectedStamp(
+          this.protectedStampArr,
+          curPGen
+        );
+      } else {
+        this.protectedAncestors.clear();
+      }
       this.lastDemandCount = 0;
       if (this.pageDemandPriorities.size > 0) {
         this.pageDemandPriorities.clear();
+        this.blocksCacheDirty = true;
       }
       return;
     }
 
-    // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone (zero-GC flat Uint32Array!)
+    // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone!
+    // When DAG groups are topologically ordered (pg < g or pg > g), a single non-recursive linear pass
+    // visits every group at most ONCE with its final max priority (exact O(V + E), zero re-walks!).
     const visitedPrio = this.visitedGroupPrio;
     const visitedList = this.visitedGroupList;
     const rawDemand = this.rawPageDemandArr;
     const rawList = this.rawPageDemandList;
     visitedList.length = 0;
     rawList.length = 0;
-    const protectedRes = new Set<number>();
+    const protectedRes = useStampPool ? null : this.protectedAncestors;
+    if (protectedRes) protectedRes.clear();
+    const protStamp = this.protectedStampArr;
     const totalGroups = this.meta.header.totalGroups;
 
-    // 4-way unrolled sparse scan with exact early-exit once all reportedRequestedGroups are found!
-    const targetNonZero = reportedRequestedGroups > 0 ? reportedRequestedGroups : 0x7fffffff;
-    let foundNonZero = 0;
-    let gid = 0;
-    const end4 = totalGroups & ~3;
-    for (; gid < end4; gid += 4) {
-      const p0 = groupRequests[gid];
-      const p1 = groupRequests[gid + 1];
-      const p2 = groupRequests[gid + 2];
-      const p3 = groupRequests[gid + 3];
-      if ((p0 | p1 | p2 | p3) === 0) continue;
-      if (p0 !== 0) {
-        foundNonZero++;
-        if (!this.pool.isGroupReady(gid)) {
-          this.addGroupDemandWithAncestors(gid, p0, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
-        }
-      }
-      if (p1 !== 0) {
-        foundNonZero++;
-        if (!this.pool.isGroupReady(gid + 1)) {
-          this.addGroupDemandWithAncestors(gid + 1, p1, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
-        }
-      }
-      if (p2 !== 0) {
-        foundNonZero++;
-        if (!this.pool.isGroupReady(gid + 2)) {
-          this.addGroupDemandWithAncestors(gid + 2, p2, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
-        }
-      }
-      if (p3 !== 0) {
-        foundNonZero++;
-        if (!this.pool.isGroupReady(gid + 3)) {
-          this.addGroupDemandWithAncestors(gid + 3, p3, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
-        }
-      }
-      if (foundNonZero >= targetNonZero) break;
-    }
-    if (foundNonZero < targetNonZero) {
-      for (; gid < totalGroups; gid++) {
-        const prio = groupRequests[gid];
+    if (this.dagTopoOrder === 1) {
+      // All parents have pg < g: scan fine-to-coarse (totalGroups - 1 down to 0) in ONE flat pass!
+      const gPages = this.groupPageIds;
+      const pOff = this.groupParentOff;
+      const pFlat = this.groupParentFlat;
+      const pool = this.pool;
+      for (let g = totalGroups - 1; g >= 0; g--) {
+        const reqP = groupRequests[g];
+        const propP = visitedPrio[g];
+        if (propP !== 0) visitedPrio[g] = 0;
+        const prio = reqP > propP ? reqP : propP;
         if (prio === 0) continue;
-        foundNonZero++;
-        if (!this.pool.isGroupReady(gid)) {
-          this.addGroupDemandWithAncestors(gid, prio, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
+        if (pool.isGroupReady(g)) {
+          const pid = gPages[g];
+          if (protectedRes) protectedRes.add(pid);
+          else protStamp[pid] = curPGen;
+          continue;
+        }
+        const pid = gPages[g];
+        if (!pool.isResident(pid)) {
+          const existingP = rawDemand[pid];
+          if (prio > existingP) {
+            if (existingP === 0) rawList.push(pid);
+            rawDemand[pid] = prio;
+          }
+        } else if (protectedRes) {
+          protectedRes.add(pid);
+        } else {
+          protStamp[pid] = curPGen;
+        }
+        const pStart = pOff[g];
+        const pEnd = pOff[g + 1];
+        const parentPrio = prio < 0x0fffffff ? prio + 1 : 0x0fffffff;
+        for (let k = pStart; k < pEnd; k++) {
+          const pg = pFlat[k];
+          if (pool.isGroupReady(pg)) {
+            const ppid = gPages[pg];
+            if (protectedRes) protectedRes.add(ppid);
+            else protStamp[ppid] = curPGen;
+          } else if (parentPrio > visitedPrio[pg]) {
+            visitedPrio[pg] = parentPrio;
+          }
+        }
+      }
+    } else if (this.dagTopoOrder === -1) {
+      // All parents have pg > g: scan fine-to-coarse (0 up to totalGroups - 1) in ONE flat pass!
+      const gPages = this.groupPageIds;
+      const pOff = this.groupParentOff;
+      const pFlat = this.groupParentFlat;
+      const pool = this.pool;
+      for (let g = 0; g < totalGroups; g++) {
+        const reqP = groupRequests[g];
+        const propP = visitedPrio[g];
+        if (propP !== 0) visitedPrio[g] = 0;
+        const prio = reqP > propP ? reqP : propP;
+        if (prio === 0) continue;
+        if (pool.isGroupReady(g)) {
+          const pid = gPages[g];
+          if (protectedRes) protectedRes.add(pid);
+          else protStamp[pid] = curPGen;
+          continue;
+        }
+        const pid = gPages[g];
+        if (!pool.isResident(pid)) {
+          const existingP = rawDemand[pid];
+          if (prio > existingP) {
+            if (existingP === 0) rawList.push(pid);
+            rawDemand[pid] = prio;
+          }
+        } else if (protectedRes) {
+          protectedRes.add(pid);
+        } else {
+          protStamp[pid] = curPGen;
+        }
+        const pStart = pOff[g];
+        const pEnd = pOff[g + 1];
+        const parentPrio = prio < 0x0fffffff ? prio + 1 : 0x0fffffff;
+        for (let k = pStart; k < pEnd; k++) {
+          const pg = pFlat[k];
+          if (pool.isGroupReady(pg)) {
+            const ppid = gPages[pg];
+            if (protectedRes) protectedRes.add(ppid);
+            else protStamp[ppid] = curPGen;
+          } else if (parentPrio > visitedPrio[pg]) {
+            visitedPrio[pg] = parentPrio;
+          }
+        }
+      }
+    } else {
+      // General fallback: 4-way unrolled sparse scan with exact early-exit + memoized DAG walk
+      const targetNonZero = reportedRequestedGroups > 0 ? reportedRequestedGroups : 0x7fffffff;
+      let foundNonZero = 0;
+      let gid = 0;
+      const end4 = totalGroups & ~3;
+      for (; gid < end4; gid += 4) {
+        const p0 = groupRequests[gid];
+        const p1 = groupRequests[gid + 1];
+        const p2 = groupRequests[gid + 2];
+        const p3 = groupRequests[gid + 3];
+        if ((p0 | p1 | p2 | p3) === 0) continue;
+        if (p0 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid)) {
+            this.addGroupDemandWithAncestors(gid, p0, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
+          }
+        }
+        if (p1 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid + 1)) {
+            this.addGroupDemandWithAncestors(gid + 1, p1, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
+          }
+        }
+        if (p2 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid + 2)) {
+            this.addGroupDemandWithAncestors(gid + 2, p2, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
+          }
+        }
+        if (p3 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid + 3)) {
+            this.addGroupDemandWithAncestors(gid + 3, p3, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
+          }
         }
         if (foundNonZero >= targetNonZero) break;
       }
+      if (foundNonZero < targetNonZero) {
+        for (; gid < totalGroups; gid++) {
+          const prio = groupRequests[gid];
+          if (prio === 0) continue;
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid)) {
+            this.addGroupDemandWithAncestors(gid, prio, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
+          }
+          if (foundNonZero >= targetNonZero) break;
+        }
+      }
     }
 
-    this.protectedAncestors = protectedRes;
+    if (useStampPool) {
+      (this.pool as unknown as { setProtectedStamp: (s: Uint32Array | null, g: number) => void }).setProtectedStamp(
+        protStamp,
+        curPGen
+      );
+    }
 
     // 2. Cancel completely stale in-flight batches FIRST so they don't eat capacity budget!
     if (this.activeBatches.size > 0 && rawList.length > 0) {
@@ -285,61 +457,150 @@ export class StreamingManager {
           this.activeBatches.delete(batch.id);
           for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
           this.batchesAborted++;
+          this.blocksCacheDirty = true;
         }
       }
     }
 
-    // 3. Exact-capacity admission planning: ONLY approve as many new pages as have verified slots!
+    // 3. Collect & sort missing candidates in zero-GC packed Float64Array (native V8 TypedArray.sort!)
     let alreadyCommitted = 0;
-    const newMissing = this.newMissingScratch;
-    newMissing.length = 0;
     const lastKnown = this.lastKnownPriorities;
-    for (let i = 0; i < rawList.length; i++) {
-      const pid = rawList[i];
-      const prio = rawDemand[pid];
-      lastKnown[pid] = prio;
-      if (this.pool.isResident(pid)) continue;
-      if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
-        alreadyCommitted++;
-      } else {
-        newMissing.push({ pageId: pid, lod: this.meta.pages[pid].lodLevel, prio });
+    const pagesMeta = this.meta.pages;
+    if (useStampPool) {
+      const keys = this.missingKeysScratch;
+      let mCount = 0;
+      for (let i = 0; i < rawList.length; i++) {
+        const pid = rawList[i];
+        const prio = rawDemand[pid];
+        lastKnown[pid] = prio;
+        if (this.pool.isResident(pid)) continue;
+        if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
+          alreadyCommitted++;
+        } else {
+          // Exact 48-bit key inside 53-bit Float64: prio(28) | lod(4) | (65535 - pageId)(16)
+          keys[mCount++] = prio * 1048576 + (pagesMeta[pid].lodLevel & 15) * 65536 + (65535 - pid);
+        }
       }
+      if (mCount > 1) {
+        keys.subarray(0, mCount).sort();
+      }
+      this.missingKeysCount = mCount;
+    } else {
+      const newMissing = this.newMissingScratch;
+      newMissing.length = 0;
+      for (let i = 0; i < rawList.length; i++) {
+        const pid = rawList[i];
+        const prio = rawDemand[pid];
+        lastKnown[pid] = prio;
+        if (this.pool.isResident(pid)) continue;
+        if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
+          alreadyCommitted++;
+        } else {
+          newMissing.push({ pageId: pid, lod: pagesMeta[pid].lodLevel, prio });
+        }
+      }
+      newMissing.sort((a, b) => {
+        if (b.prio !== a.prio) return b.prio - a.prio;
+        if (b.lod !== a.lod) return b.lod - a.lod;
+        return a.pageId - b.pageId;
+      });
     }
 
-    // Sort highest priority first, coarser ancestor LOD first on ties -> any admitted prefix is topologically valid!
-    newMissing.sort((a, b) => {
-      if (b.prio !== a.prio) return b.prio - a.prio;
-      if (b.lod !== a.lod) return b.lod - a.lod;
-      return a.pageId - b.pageId;
-    });
-
-    const admitted = this.pool.filterAdmissibleCandidates(
-      newMissing,
-      alreadyCommitted,
-      currentFrame,
-      protectedRes
-    );
-
-    const demandMap = this.pageDemandPriorities;
-    demandMap.clear();
-    for (let i = 0; i < rawList.length; i++) {
-      const pid = rawList[i];
-      const prio = rawDemand[pid];
-      if (admitted.has(pid) || this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
-        demandMap.set(pid, prio);
-      }
-      rawDemand[pid] = 0; // O(demanded) sparse reset!
-    }
     for (let i = 0; i < visitedList.length; i++) {
-      visitedPrio[visitedList[i]] = 0; // O(visited) sparse reset!
+      visitedPrio[visitedList[i]] = 0;
     }
-    rawList.length = 0;
     visitedList.length = 0;
-    newMissing.length = 0;
+    this.pendingAlreadyCommitted = alreadyCommitted;
+    this.pendingHasDemand = true;
+  }
 
+  /**
+   * Phase 2 of zero-GC GPU feedback: runs exact-capacity admission against the shared arena cache,
+   * updates demandMap & O(1) block counters, and wakes the network queue!
+   */
+  finishFeedbackAdmission(currentFrame = 0): void {
+    if (this.destroyed || !this.pendingHasDemand) return;
+    this.pendingHasDemand = false;
+
+    const rawDemand = this.rawPageDemandArr;
+    const rawList = this.rawPageDemandList;
+    const demandMap = this.pageDemandPriorities;
+    const useStampPool = 'setProtectedStamp' in this.pool && 'filterAdmissiblePacked' in this.pool;
+
+    if (useStampPool) {
+      const aGen = ++this.admittedStampGen;
+      if (aGen >= 0x7fffffff) {
+        this.admittedStampArr.fill(0);
+        this.admittedStampGen = 1;
+      }
+      const curAGen = this.admittedStampGen;
+      const admitArr = this.admittedStampArr;
+      (
+        this.pool as unknown as {
+          filterAdmissiblePacked: (
+            keys: Float64Array,
+            count: number,
+            committed: number,
+            frame: number,
+            outStamp: Uint32Array,
+            outGen: number
+          ) => void;
+        }
+      ).filterAdmissiblePacked(
+        this.missingKeysScratch,
+        this.missingKeysCount,
+        this.pendingAlreadyCommitted,
+        currentFrame,
+        admitArr,
+        curAGen
+      );
+
+      demandMap.clear();
+      for (let i = 0; i < rawList.length; i++) {
+        const pid = rawList[i];
+        const prio = rawDemand[pid];
+        if (admitArr[pid] === curAGen || this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
+          demandMap.set(pid, prio);
+        }
+        rawDemand[pid] = 0;
+      }
+    } else {
+      const newMissing = this.newMissingScratch;
+      const admitted = this.pool.filterAdmissibleCandidates(
+        newMissing,
+        this.pendingAlreadyCommitted,
+        currentFrame,
+        this.protectedAncestors
+      );
+      demandMap.clear();
+      for (let i = 0; i < rawList.length; i++) {
+        const pid = rawList[i];
+        const prio = rawDemand[pid];
+        if (admitted.has(pid) || this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
+          demandMap.set(pid, prio);
+        }
+        rawDemand[pid] = 0;
+      }
+      newMissing.length = 0;
+    }
+
+    rawList.length = 0;
+    this.missingKeysCount = 0;
     this.lastDemandCount = demandMap.size;
+    this.blocksCacheDirty = true;
 
     this.pumpNetworkQueue();
+  }
+
+  onGpuFeedback(
+    groupRequests: Uint32Array,
+    pageLastUsed: Uint32Array,
+    currentFrame = 0,
+    reportedRequestedGroups = -1,
+    skipUpdateLastUsed = false
+  ): void {
+    this.collectFeedbackDemand(groupRequests, pageLastUsed, currentFrame, reportedRequestedGroups, skipUpdateLastUsed);
+    this.finishFeedbackAdmission(currentFrame);
   }
 
   private addGroupDemandWithAncestors(
@@ -349,7 +610,9 @@ export class StreamingManager {
     visitedGroupList: number[],
     rawPageDemand: Uint32Array,
     rawPageDemandList: number[],
-    protectedResident: Set<number>
+    protectedResident: Set<number> | null,
+    protectedStamp: Uint32Array,
+    protectedGen: number
   ): void {
     const prev = visitedGroupPrio[gid];
     if (prio <= prev) return; // O(V + E) memoization!
@@ -363,8 +626,10 @@ export class StreamingManager {
         if (existingP === 0) rawPageDemandList.push(g.pageId);
         rawPageDemand[g.pageId] = prio;
       }
-    } else {
+    } else if (protectedResident) {
       protectedResident.add(g.pageId);
+    } else {
+      protectedStamp[g.pageId] = protectedGen;
     }
 
     // Walk ONLY this visible group's own 1-2 parent groups (NEVER off-screen sibling groups!)
@@ -379,10 +644,14 @@ export class StreamingManager {
           visitedGroupList,
           rawPageDemand,
           rawPageDemandList,
-          protectedResident
+          protectedResident,
+          protectedStamp,
+          protectedGen
         );
-      } else {
+      } else if (protectedResident) {
         protectedResident.add(this.meta.groups[pg].pageId);
+      } else {
+        protectedStamp[this.meta.groups[pg].pageId] = protectedGen;
       }
     }
   }
@@ -427,6 +696,8 @@ export class StreamingManager {
       return this.lastUploadStats;
     }
 
+    const useStampPool = 'setProtectedStamp' in this.pool;
+    const protArg = useStampPool ? undefined : this.protectedAncestors;
     const hasEpochStamp = 'stampRejectedEpoch' in this.pool;
     const stats = hasEpochStamp
       ? (
@@ -440,8 +711,8 @@ export class StreamingManager {
               stampRejectedEpoch?: boolean
             ) => PoolUploadStats;
           }
-        ).installPagesBatch(toInstall, currentFrame, false, this.protectedAncestors, false)
-      : this.pool.installPagesBatch(toInstall, currentFrame, false, this.protectedAncestors);
+        ).installPagesBatch(toInstall, currentFrame, false, protArg, false)
+      : this.pool.installPagesBatch(toInstall, currentFrame, false, protArg);
 
     if (hasEpochStamp && stats.rejectedPageIds && stats.rejectedPageIds.length > 0) {
       const rejSet = new Set(stats.rejectedPageIds);
@@ -478,6 +749,9 @@ export class StreamingManager {
     }
 
     this.lastUploadStats = stats;
+    if (stats.pagesInstalled > 0 || (stats.pagesRejected ?? 0) > 0) {
+      this.blocksCacheDirty = true;
+    }
     if (stats.pagesInstalled > 0) {
       this.lastInstallFrame = currentFrame;
     }
@@ -701,6 +975,9 @@ export class StreamingManager {
     this.readyToInstall.clear();
     this.readyDeferCounts.clear();
     this.protectedAncestors.clear();
+    this.blocksCacheDirty = true;
+    this.pendingHasDemand = false;
+    this.missingKeysCount = 0;
     this.totalNetworkBytes = this.meta.initialBytesDownloaded;
     this.totalWireBytes = this.meta.initialWireBytes;
     this.pagesStreamed = 0;
