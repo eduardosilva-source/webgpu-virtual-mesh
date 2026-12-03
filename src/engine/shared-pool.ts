@@ -64,6 +64,7 @@ export class SharedGpuPageArena {
 
   // Zero-GC O(1)-amortized lazy-sorted BatchVictimContext (no per-entry object allocs, lazy Step 3/4 sorting!)
   private batchBuilt = false;
+  private batchCurrentFrame = 0;
   private evictionsSinceBatchBuild = 0;
   private batchInstallSettled = false;
   private victimMark = new Uint32Array(4096);
@@ -84,6 +85,8 @@ export class SharedGpuPageArena {
 
   // Cached exact-span admission state shared across all slices within the same frame!
   private staleMark = new Uint8Array(4096);
+  private admitPeelQueue: ResidentEntry[] = [];
+  private admitPeelGen = 1;
   private admitCacheVersion = -1;
   private admitCacheFrame = -1;
   private admitCacheSettled = false;
@@ -320,6 +323,7 @@ export class SharedGpuPageArena {
 
   private buildVictimBatch(currentFrame: number): void {
     this.batchBuilt = true;
+    this.batchCurrentFrame = currentFrame;
     this.evictionsSinceBatchBuild = 0;
     this.batchInstallSettled = currentFrame - this.lastCameraChangeFrame > 150;
 
@@ -394,6 +398,47 @@ export class SharedGpuPageArena {
     if (this.staleSizesSorted.length > 1) {
       this.staleSizesSorted.sort((a, b) => a - b);
     }
+  }
+
+  /**
+   * Bottom-up DAG cascade: when evicting a stale child page drops a stale parent page's
+   * active children to 0 inside the current install batch, immediately unlock that parent
+   * onto the tail of the live victim pool so whole off-screen subtrees evict in 1 frame!
+   */
+  onParentBecameEvictable(e: ResidentEntry): void {
+    if (!this.batchBuilt || e.pinned) return;
+    const vGen = this.victimGen;
+    if (e.id >= this.victimMark.length || this.victimMark[e.id] === vGen) return;
+    const s = e.slice;
+    if (s.isProtected(e.pageId)) return;
+
+    const currentFrame = this.batchCurrentFrame;
+    const loadFrame = s.pageLoadFrame[e.pageId];
+    const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
+    const refFrame = s.lastFeedbackGpuFrame;
+    const lastUsed = s.pageLastUsedFrame[e.pageId];
+    const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+    if (age < 5 || (currentFrame > 16 && loadAge < 8)) return;
+
+    e.candStale = true;
+    e.candAge = age;
+    e.candPrio = s.pagePriority[e.pageId];
+    this.victimMark[e.id] = vGen;
+    this.staleAll.push(e);
+
+    let bucket = this.staleBuckets.get(e.numBlocks);
+    if (!bucket) {
+      bucket = [];
+      this.staleBuckets.set(e.numBlocks, bucket);
+    }
+    if (bucket.length === 0) {
+      this.staleBucketCursors.set(e.numBlocks, 0);
+      this.staleSizesSorted.push(e.numBlocks);
+      if (this.staleSizesSorted.length > 1) {
+        this.staleSizesSorted.sort((a, b) => a - b);
+      }
+    }
+    bucket.push(e);
   }
 
   private ensureStaleBucketSorted(nb: number, bucket: ResidentEntry[]): void {
@@ -717,7 +762,7 @@ export class SharedGpuPageArena {
     if (cacheValid && protectedResidentPages && protectedResidentPages.size > 0) {
       for (const pid of protectedResidentPages) {
         const e = slice.pageToEntry[pid];
-        if (e && e.id < this.staleMark.length && this.staleMark[e.id] !== 0) {
+        if (e && e.id < this.staleMark.length && this.staleMark[e.id] === 1) {
           cacheValid = false;
           break;
         }
@@ -736,12 +781,15 @@ export class SharedGpuPageArena {
     this.admitBaseLargeSpans.length = 0;
     this.admitBaseActive.length = 0;
 
+    const peelQueue = this.admitPeelQueue;
+    peelQueue.length = 0;
+    let hasStaleParent = false;
+
     for (let i = 0; i < entryLen; i++) {
       const e = this.entries[i];
       if (!e || e.pinned) continue;
       const s = e.slice;
       if (s.isProtected(e.pageId)) continue;
-      if (!s.isPageEvictable(e.pageId)) continue;
 
       const loadFrame = s.pageLoadFrame[e.pageId];
       const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
@@ -749,13 +797,87 @@ export class SharedGpuPageArena {
       const refFrame = s.lastFeedbackGpuFrame;
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+      const evictNow = s.isPageEvictable(e.pageId);
       if (age >= 6) {
         if (currentFrame > 16 && loadAge < 10) continue;
-        this.staleMark[e.id] = 1;
-      } else if (!admitSettled && loadAge >= 14 && s.meta.pages[e.pageId].lodLevel === 0) {
+        const fromPrevCam =
+          this.lastCameraChangeFrame > 0 &&
+          loadFrame <= this.lastCameraChangeFrame &&
+          lastUsed <= this.lastCameraChangeFrame + 1;
+        if (evictNow) {
+          this.staleMark[e.id] = 1;
+          peelQueue.push(e);
+        } else if (fromPrevCam && s.meta.pages[e.pageId].lodLevel <= 2) {
+          // Peel localized stale parent subtrees (LOD 1..2) left over from a PREVIOUS camera viewpoint
+          this.staleMark[e.id] = 2;
+          hasStaleParent = true;
+        }
+      } else if (evictNow && !admitSettled && loadAge >= 14 && s.meta.pages[e.pageId].lodLevel === 0) {
         this.admitBaseActive.push({ blocks: e.numBlocks, prio: s.pagePriority[e.pageId] });
       }
     }
+
+    // Zero-GC bottom-up topological peel over stale off-screen DAG subtrees so tight-pool
+    // teleports admit the full evictable subtree in 1 wave instead of peeling 1 LOD/RTT!
+    if (hasStaleParent && peelQueue.length > 0) {
+      let pGen = ++this.admitPeelGen;
+      if (pGen >= 0x7fffffff) {
+        for (let si = 0; si < this.slices.length; si++) {
+          this.slices[si].peelGroupGen.fill(0);
+        }
+        this.admitPeelGen = 1;
+        pGen = 1;
+      }
+      const mark = this.staleMark;
+      let head = 0;
+      while (head < peelQueue.length) {
+        const e = peelQueue[head++];
+        const s = e.slice;
+        const pRem = s.peelRemChildren;
+        const pGGen = s.peelGroupGen;
+        const gReady = s.groupReady;
+        const gReadyCh = s.groupReadyChildren;
+        const pagesMeta = s.meta.pages;
+        const groupsMeta = s.meta.groups;
+        const pToE = s.pageToEntry;
+        const grps = pagesMeta[e.pageId].groups;
+        for (let i = 0; i < grps.length; i++) {
+          const gid = grps[i];
+          if (gReady[gid] !== 1) continue;
+          const pGroups = groupsMeta[gid].parentGroups;
+          for (let k = 0; k < pGroups.length; k++) {
+            const pg = pGroups[k];
+            let rem = pGGen[pg] === pGen ? pRem[pg] : gReadyCh[pg];
+            if (rem > 0) {
+              rem--;
+              pGGen[pg] = pGen;
+              pRem[pg] = rem;
+              if (rem === 0) {
+                const ppid = groupsMeta[pg].pageId;
+                const pe = pToE[ppid];
+                if (pe && mark[pe.id] === 2) {
+                  const pGrps = pagesMeta[ppid].groups;
+                  let allZero = true;
+                  for (let j = 0; j < pGrps.length; j++) {
+                    const og = pGrps[j];
+                    const oRem = pGGen[og] === pGen ? pRem[og] : gReadyCh[og];
+                    if (oRem > 0) {
+                      allZero = false;
+                      break;
+                    }
+                  }
+                  if (allZero) {
+                    mark[pe.id] = 1;
+                    peelQueue.push(pe);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    peelQueue.length = 0;
 
     // Exact Contiguous Span Admission splitting O(1) exact-4-block holes from >4-block spans!
     const owners = this.blockOwner;
@@ -764,7 +886,7 @@ export class SharedGpuPageArena {
     let run = 0;
     for (let i = 0; i < total; i++) {
       const o = owners[i];
-      if (o === -1 || mark[o] !== 0) {
+      if (o === -1 || mark[o] === 1) {
         run++;
       } else if (run > 0) {
         if (run === 4) this.admitBaseExact4++;
@@ -1166,6 +1288,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
   readonly groupReady: Uint8Array;
   readonly groupReadyChildren: Uint32Array;
+  readonly peelRemChildren: Uint32Array;
+  readonly peelGroupGen: Uint32Array;
+  readonly tightPoolSettleFrames = 8;
   readonly pageTableCombinedCpu: Uint32Array;
   readonly groupBitWords: Uint32Array;
 
@@ -1223,6 +1348,8 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
     this.groupReady = new Uint8Array(totalGroups);
     this.groupReadyChildren = new Uint32Array(totalGroups);
+    this.peelRemChildren = new Uint32Array(totalGroups);
+    this.peelGroupGen = new Uint32Array(totalGroups);
 
     const combinedTableWords = totalPages + this.groupBitWordsCount;
     this.pageTableCombinedCpu = new Uint32Array(combinedTableWords);
@@ -1339,7 +1466,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     queue.length = 0;
   }
 
-  private deactivatePageGroups(pid: number): void {
+  private deactivatePageGroups(pid: number, notifyUnlockedParents = false): void {
     const grps = this.meta.pages[pid].groups;
     for (let i = 0; i < grps.length; i++) {
       const gid = grps[i];
@@ -1348,8 +1475,16 @@ export class SharedGpuPagePoolSlice implements IPagePool {
         this.setGroupReadyBit(gid, false);
         const parents = this.meta.groups[gid].parentGroups;
         for (let k = 0; k < parents.length; k++) {
-          if (this.groupReadyChildren[parents[k]] > 0) {
-            this.groupReadyChildren[parents[k]]--;
+          const pg = parents[k];
+          if (this.groupReadyChildren[pg] > 0) {
+            this.groupReadyChildren[pg]--;
+            if (notifyUnlockedParents && this.groupReadyChildren[pg] === 0) {
+              const ppid = this.meta.groups[pg].pageId;
+              const pe = this.pageToEntry[ppid];
+              if (pe && !pe.pinned && this.isPageEvictable(ppid)) {
+                this.arena.onParentBecameEvictable(pe);
+              }
+            }
           }
         }
       }
@@ -1358,7 +1493,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
   onGlobalEvict(entry: ResidentEntry, cameraEpoch: number): void {
     const pid = entry.pageId;
-    this.deactivatePageGroups(pid);
+    this.deactivatePageGroups(pid, true);
     this.pageToEntry[pid] = null;
     this.pageLastUsedFrame[pid] = 0;
     this.pageLoadFrame[pid] = 0;
@@ -1371,6 +1506,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   }
 
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void {
+    this.arena.observeFrame(feedbackFrame);
     let changed = feedbackFrame > this.lastFeedbackGpuFrame;
     this.lastFeedbackGpuFrame = Math.max(this.lastFeedbackGpuFrame, feedbackFrame);
     const n = Math.min(gpuLastUsed.length, this.pageLastUsedFrame.length);

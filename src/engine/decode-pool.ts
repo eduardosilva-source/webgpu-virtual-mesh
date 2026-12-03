@@ -16,6 +16,7 @@ interface PendingJob {
   slot: WorkerSlot;
   resolve: (res: DecodeWorkerResponse) => void;
   reject: (err: unknown) => void;
+  onFetched?: () => void;
   cleanupAbort?: () => void;
   aborted?: boolean;
 }
@@ -46,7 +47,7 @@ export class DecodeWorkerPool {
   private initialized = false;
   readonly available: boolean;
 
-  constructor(private readonly maxWorkers = 6) {
+  constructor(private readonly maxWorkers = 10) {
     this.available = typeof Worker !== 'undefined' && typeof window !== 'undefined';
   }
 
@@ -64,6 +65,12 @@ export class DecodeWorkerPool {
         const res = ev.data;
         const job = this.jobs.get(res.jobId);
         if (!job) return;
+        if (res.type === 'fetched') {
+          if (!job.aborted) {
+            job.onFetched?.();
+          }
+          return;
+        }
         this.jobs.delete(res.jobId);
         job.slot.inFlight = Math.max(0, job.slot.inFlight - 1);
         job.cleanupAbort?.();
@@ -118,7 +125,11 @@ export class DecodeWorkerPool {
     return url;
   }
 
-  private runJob(req: DecodeWorkerRequest, signal?: AbortSignal): Promise<DecodeWorkerResponse> {
+  private runJob(
+    req: DecodeWorkerRequest,
+    signal?: AbortSignal,
+    onFetched?: () => void
+  ): Promise<DecodeWorkerResponse> {
     if (signal?.aborted) {
       return Promise.reject(new DOMException('Aborted', 'AbortError'));
     }
@@ -127,7 +138,7 @@ export class DecodeWorkerPool {
     slot.inFlight++;
 
     return new Promise<DecodeWorkerResponse>((resolve, reject) => {
-      const job: PendingJob = { slot, resolve, reject };
+      const job: PendingJob = { slot, resolve, reject, onFetched };
       if (signal) {
         const onAbort = () => {
           if (job.aborted) return;
@@ -147,7 +158,8 @@ export class DecodeWorkerPool {
   async fetchAndDecodeVzb5(
     url: string,
     aabbExtent: Vec3,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onFetched?: () => void
   ): Promise<DecodedVzb5Fetch> {
     const jobId = this.nextJobId++;
     const res = (await this.runJob(
@@ -157,7 +169,8 @@ export class DecodeWorkerPool {
         url: this.resolveUrl(url),
         aabbExtent,
       },
-      signal
+      signal,
+      onFetched
     )) as Vzb5WorkerResult;
 
     const count = res.pageIds.length;
@@ -178,7 +191,8 @@ export class DecodeWorkerPool {
   async fetchAndDecodeVgmm(
     url: string,
     extents: Record<string, Vec3>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onFetched?: () => void
   ): Promise<DecodedVgmmGroup[]> {
     const jobId = this.nextJobId++;
     const res = (await this.runJob(
@@ -188,7 +202,8 @@ export class DecodeWorkerPool {
         url: this.resolveUrl(url),
         extents,
       },
-      signal
+      signal,
+      onFetched
     )) as VgmmWorkerResult;
 
     const out: DecodedVgmmGroup[] = new Array(res.groups.length);
@@ -217,7 +232,7 @@ let sharedPool: DecodeWorkerPool | null = null;
 
 export function getSharedDecodePool(): DecodeWorkerPool {
   if (!sharedPool) {
-    sharedPool = new DecodeWorkerPool(6);
+    sharedPool = new DecodeWorkerPool(10);
   }
   return sharedPool;
 }

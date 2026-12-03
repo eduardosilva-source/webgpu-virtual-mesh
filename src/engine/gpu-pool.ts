@@ -22,7 +22,7 @@ export interface IPagePool {
 
   isResident(pageId: number): boolean;
   isGroupReady(groupId: number): boolean;
-  notifyCameraOrLodChanged(): void;
+  notifyCameraOrLodChanged(currentFrame?: number): void;
   hasFreeSlots(): boolean;
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void;
   canAccommodate(incomingPageId: number, incomingPrio: number): boolean;
@@ -105,6 +105,14 @@ export class GpuPagePool implements IPagePool {
   private dirtyBitWordMark: Uint8Array;
   private scratchU32 = new Uint32Array(1);
 
+  // Zero-GC scratch buffers for bottom-up multi-level stale DAG subtree admission peel
+  private peelPageState: Uint8Array;
+  private peelRemChildren: Uint32Array;
+  private peelGroupGen: Uint32Array;
+  private peelGen = 1;
+  private peelQueue: number[] = [];
+  readonly tightPoolSettleFrames = 7;
+
   private stagingBuffer: GPUBuffer;
   private readonly stagingCapacityBytes: number;
 
@@ -147,6 +155,9 @@ export class GpuPagePool implements IPagePool {
 
     this.dirtyPageMark = new Uint8Array(totalPages);
     this.dirtyBitWordMark = new Uint8Array(this.groupBitWordsCount);
+    this.peelPageState = new Uint8Array(totalPages);
+    this.peelRemChildren = new Uint32Array(totalGroups);
+    this.peelGroupGen = new Uint32Array(totalGroups);
 
     for (let s = this.maxSlots - 1; s >= 0; s--) {
       this.freeSlots.push(s);
@@ -205,6 +216,7 @@ export class GpuPagePool implements IPagePool {
   }
 
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void {
+    this.lastObservedFrame = Math.max(this.lastObservedFrame, feedbackFrame);
     this.lastFeedbackGpuFrame = Math.max(this.lastFeedbackGpuFrame, feedbackFrame);
     const n = Math.min(gpuLastUsed.length, this.pageLastUsedFrame.length);
     for (let i = 0; i < n; i++) {
@@ -290,9 +302,12 @@ export class GpuPagePool implements IPagePool {
     return true;
   }
 
-  notifyCameraOrLodChanged(): void {
+  notifyCameraOrLodChanged(currentFrame?: number): void {
     this.cameraEpoch++;
-    this.lastCameraChangeFrame = this.lastObservedFrame;
+    if (currentFrame !== undefined && currentFrame > this.lastObservedFrame) {
+      this.lastObservedFrame = currentFrame;
+    }
+    this.lastCameraChangeFrame = Math.max(this.lastObservedFrame, this.lastFeedbackGpuFrame);
   }
 
   hasFreeSlots(): boolean {
@@ -319,34 +334,121 @@ export class GpuPagePool implements IPagePool {
     let freeBudget = this.freeSlots.length;
     // Compare GPU pageLastUsedFrame strictly against lastFeedbackGpuFrame (ZERO async readback lag bias!)
     const refFrame = this.lastFeedbackGpuFrame;
-    const cameraSettled = currentFrame - this.lastCameraChangeFrame > 24;
+    const admitSettled = currentFrame - this.lastCameraChangeFrame > 24;
 
-    // Count genuinely evictable stale slots (off-screen/occluded >= 5 GPU frames)
-    // + sorted active evictable priorities (only while camera is still actively settling!)
+    // Count genuinely evictable stale slots (including multi-level dead off-screen DAG subtrees
+    // via zero-GC bottom-up topological peel!) + sorted active evictable priorities!
+    // Admission stays slightly stricter (+1 age / +2 loadAge / 3.5x prio) than evictOneLru so
+    // every admitted 4G batch is guaranteed to land with 0 drops!
     let staleEvictable = 0;
     const activeEvictablePrios: number[] = [];
+    const peelState = this.peelPageState;
+    const peelQueue = this.peelQueue;
+    peelQueue.length = 0;
+    let hasStaleParent = false;
+    const touchedStalePages: number[] = [];
 
     for (let slot = 0; slot < this.maxSlots; slot++) {
       const pid = this.slotToPage[slot];
       if (pid < 0) continue;
+      if (this.pinned[pid]) continue;
       if (protectedResidentPages?.has(pid)) continue;
-      if (!this.isPageEvictable(pid)) continue;
 
       const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
-      // Brief grace period (6 frames = 2x feedback ring depth) so GPU feedback observes newly installed pages
       if (currentFrame > 16 && loadAge < 6) continue;
 
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      if (age >= 3) {
-        staleEvictable++;
-      } else if (!cameraSettled && loadAge >= 10) {
+      const evictNow = this.isPageEvictable(pid);
+      const fromPrevCam =
+        this.lastCameraChangeFrame > 0 &&
+        this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
+        lastUsed <= this.lastCameraChangeFrame + 1;
+      if (age >= 4) {
+        if (evictNow) {
+          // Never speculatively book a current-camera lod>0 ancestor slot while its children are in-flight!
+          if (this.meta.pages[pid].lodLevel === 0 || fromPrevCam || alreadyCommittedCount === 0) {
+            staleEvictable++;
+            peelState[pid] = 1;
+            peelQueue.push(pid);
+            touchedStalePages.push(pid);
+          }
+        } else if (fromPrevCam && this.meta.pages[pid].lodLevel <= 2) {
+          // Peel localized stale parent subtrees (LOD 1..2) left over from a PREVIOUS camera viewpoint
+          // in 1 wave; never speculatively peel shared coarse LOD >= 3 roots!
+          peelState[pid] = 2;
+          hasStaleParent = true;
+          touchedStalePages.push(pid);
+        }
+      } else if (evictNow && !admitSettled && loadAge >= 12 && this.meta.pages[pid].lodLevel === 0) {
         activeEvictablePrios.push(this.pagePriority[pid]);
       }
     }
 
+    // Bottom-up peel: when evicting stale leaf pages frees their stale off-screen parent pages
+    // in the same install batch, count the entire dead subtree in 1 wave instead of 1 LOD/RTT!
+    if (hasStaleParent && peelQueue.length > 0) {
+      let pGen = ++this.peelGen;
+      if (pGen >= 0x7fffffff) {
+        this.peelGroupGen.fill(0);
+        this.peelGen = 1;
+        pGen = 1;
+      }
+      const pRem = this.peelRemChildren;
+      const pGGen = this.peelGroupGen;
+      const gReady = this.groupReady;
+      const gReadyCh = this.groupReadyChildren;
+      const pagesMeta = this.meta.pages;
+      const groupsMeta = this.meta.groups;
+      let head = 0;
+      while (head < peelQueue.length) {
+        const pid = peelQueue[head++];
+        const grps = pagesMeta[pid].groups;
+        for (let i = 0; i < grps.length; i++) {
+          const gid = grps[i];
+          if (gReady[gid] === 0) continue;
+          const pGroups = groupsMeta[gid].parentGroups;
+          for (let k = 0; k < pGroups.length; k++) {
+            const pg = pGroups[k];
+            let rem = pGGen[pg] === pGen ? pRem[pg] : gReadyCh[pg];
+            if (rem > 0) {
+              rem--;
+              pGGen[pg] = pGen;
+              pRem[pg] = rem;
+              if (rem === 0) {
+                const ppid = groupsMeta[pg].pageId;
+                if (peelState[ppid] === 2) {
+                  const pGrps = pagesMeta[ppid].groups;
+                  let allZero = true;
+                  for (let j = 0; j < pGrps.length; j++) {
+                    const og = pGrps[j];
+                    const oRem = pGGen[og] === pGen ? pRem[og] : gReadyCh[og];
+                    if (oRem > 0) {
+                      allZero = false;
+                      break;
+                    }
+                  }
+                  if (allZero) {
+                    peelState[ppid] = 1;
+                    staleEvictable++;
+                    peelQueue.push(ppid);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for (let i = 0; i < touchedStalePages.length; i++) {
+      peelState[touchedStalePages[i]] = 0;
+    }
+    peelQueue.length = 0;
+
     // Reserve capacity already spoken for by in-flight / ready-to-install pages
-    let remCommitted = alreadyCommittedCount;
+    // (plus small safety cushion when evicting at full cap so mid-flight disocclusions never drop!)
+    const capMargin = freeBudget === 0 ? (staleEvictable > 16 ? 8 : staleEvictable > 4 ? 2 : 0) : 0;
+    let remCommitted = alreadyCommittedCount + capMargin;
     const usedFree = Math.min(freeBudget, remCommitted);
     freeBudget -= usedFree;
     remCommitted -= usedFree;
@@ -375,7 +477,7 @@ export class GpuPagePool implements IPagePool {
         allowed.add(pageId);
         continue;
       }
-      if (activeCursor < activeEvictablePrios.length && prio > activeEvictablePrios[activeCursor] * 3.0) {
+      if (activeCursor < activeEvictablePrios.length && prio > activeEvictablePrios[activeCursor] * 3.5) {
         activeCursor++;
         allowed.add(pageId);
         continue;
@@ -408,7 +510,8 @@ export class GpuPagePool implements IPagePool {
     let bestPage = -1;
     let bestScore = Infinity;
     const refFrame = this.lastFeedbackGpuFrame;
-    const cameraSettled = currentFrame - this.lastCameraChangeFrame > 24;
+    // Allow already-admitted 4G waves to complete active priority swaps cleanly even after admitSettled (> 24f)!
+    const installSettled = currentFrame - this.lastCameraChangeFrame > 120;
 
     for (let slot = 0; slot < this.maxSlots; slot++) {
       const pid = this.slotToPage[slot];
@@ -420,11 +523,11 @@ export class GpuPagePool implements IPagePool {
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
 
-      // Never evict a page before 3-slot async GPU feedback has had a chance to observe it (6 frames)
-      if (currentFrame > 16 && loadAge < 6) {
+      // Never evict a page before 3-slot async GPU feedback has had a chance to observe it (4 frames)
+      if (currentFrame > 16 && loadAge < 4) {
         continue;
       }
-      if (age < 3 && (cameraSettled || loadAge < 10 || incomingPrio <= 0 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
+      if (age < 3 && (installSettled || loadAge < 8 || incomingPrio <= 0 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
         continue;
       }
 

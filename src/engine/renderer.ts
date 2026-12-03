@@ -930,7 +930,7 @@ export class VirtualMeshRenderer {
   invalidateHiZ(): void {
     this.prevHizValid = false;
     this.cameraMovingFrames = 24;
-    this.pool?.notifyCameraOrLodChanged();
+    this.pool?.notifyCameraOrLodChanged(this.frameIndex);
   }
 
   private writeUniforms(
@@ -1095,7 +1095,7 @@ export class VirtualMeshRenderer {
     const moved = this.camera.update(dtSec, width / height, snapCamera);
     if (moved) {
       this.cameraMovingFrames = 20;
-      this.pool.notifyCameraOrLodChanged();
+      this.pool.notifyCameraOrLodChanged(this.frameIndex);
     } else if (this.cameraMovingFrames > 0) {
       this.cameraMovingFrames--;
     }

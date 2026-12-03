@@ -22,6 +22,7 @@ interface ActiveGlobalBatch {
   id: number;
   items: Array<{ member: CoordinatedMember; pageIds: number[] }>;
   controller: AbortController;
+  networkActive: boolean;
 }
 
 /**
@@ -35,6 +36,8 @@ interface ActiveGlobalBatch {
 export class MultiAssetStreamCoordinator {
   private members = new Map<string, CoordinatedMember>();
   private activeBatches = new Map<number, ActiveGlobalBatch>();
+  private activeNetBatches = 0;
+  private completedWaveBatches = 0;
   private nextBatchId = 1;
   private pumpScheduled = false;
   private destroyed = false;
@@ -42,7 +45,9 @@ export class MultiAssetStreamCoordinator {
   maxConcurrentBatches = 6;
   pilotBatchPages = 14;
   rampBatchPages = 28;
+  ramp2BatchPages = 48;
   maxPagesPerBatch = 72;
+  bulkMaxPagesPerBatch = 108;
   transportMode: TransportMode = 'coalesced';
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
 
@@ -57,14 +62,24 @@ export class MultiAssetStreamCoordinator {
     this.members.clear();
   }
 
+  private releaseNetworkSlot(batch: ActiveGlobalBatch): void {
+    if (batch.networkActive) {
+      batch.networkActive = false;
+      this.activeNetBatches = Math.max(0, this.activeNetBatches - 1);
+    }
+  }
+
   abortAll(): void {
     for (const b of this.activeBatches.values()) {
+      this.releaseNetworkSlot(b);
       b.controller.abort();
       for (const it of b.items) {
         it.member.streaming.clearExternalInFlight(it.pageIds);
       }
     }
     this.activeBatches.clear();
+    this.activeNetBatches = 0;
+    this.completedWaveBatches = 0;
   }
 
   /**
@@ -81,6 +96,7 @@ export class MultiAssetStreamCoordinator {
         }
       }
       if (!anyWanted) {
+        this.releaseNetworkSlot(batch);
         batch.controller.abort();
         this.activeBatches.delete(batch.id);
         for (const it of batch.items) {
@@ -105,7 +121,8 @@ export class MultiAssetStreamCoordinator {
 
   private pump(): void {
     if (this.destroyed) return;
-    if (this.activeBatches.size >= this.maxConcurrentBatches) return;
+    const maxTotalActive = this.maxConcurrentBatches + 3;
+    if (this.activeNetBatches >= this.maxConcurrentBatches || this.activeBatches.size >= maxTotalActive) return;
 
     // In explicit HTTP Range mode, delegate single-page Range requests directly in global priority order
     const allCands: GlobalCandidate[] = [];
@@ -137,6 +154,17 @@ export class MultiAssetStreamCoordinator {
       return a.pageId - b.pageId;
     });
 
+    // Coalesce tiny fine-detail trickles (< 8 pages) while HTTP requests are already in flight:
+    // avoids burning 38ms 4G RTTs and poor 1-page zstd ratios; flushes immediately on completion!
+    if (
+      this.transportMode !== 'range' &&
+      this.activeNetBatches > 0 &&
+      allCands.length < 8 &&
+      allCands[0].tier > 0
+    ) {
+      return;
+    }
+
     // Pre-sum remaining encoded byte size for byte-balanced parallel 4G wave scheduling:
     // eliminates uneven straggler tail batches across the 6 HTTP connections while preserving >= 360 KB
     // per non-pilot batch for full cross-asset zstd l=3 SoA compression!
@@ -147,7 +175,11 @@ export class MultiAssetStreamCoordinator {
     }
 
     let cursor = 0;
-    while (this.activeBatches.size < this.maxConcurrentBatches && cursor < allCands.length) {
+    while (
+      this.activeNetBatches < this.maxConcurrentBatches &&
+      this.activeBatches.size < maxTotalActive &&
+      cursor < allCands.length
+    ) {
       if (this.transportMode === 'range') {
         const c = allCands[cursor++];
         c.member.streaming.dispatchExternalRangeSingle(c.pageId);
@@ -157,7 +189,10 @@ export class MultiAssetStreamCoordinator {
       }
 
       const rem = allCands.length - cursor;
-      const freeSlots = this.maxConcurrentBatches - this.activeBatches.size;
+      const freeSlots = this.maxConcurrentBatches - this.activeNetBatches;
+      if (this.activeBatches.size === 0) {
+        this.completedWaveBatches = 0;
+      }
       const isPilot =
         this.activeBatches.size === 0 &&
         rem > this.pilotBatchPages &&
@@ -166,13 +201,26 @@ export class MultiAssetStreamCoordinator {
         this.activeBatches.size === 1 &&
         rem > this.rampBatchPages &&
         allCands[cursor].tier <= 1;
+      const isRamp2 =
+        this.activeBatches.size === 2 &&
+        this.completedWaveBatches === 0 &&
+        rem > this.ramp2BatchPages &&
+        allCands[cursor].tier <= 1;
+      // Progressive slow-start on Wave 1 (14 -> 28 -> 48 -> 72) for instant early pop-in PSNR & Hi-Z refinement,
+      // then ramp to 108-page bulk SoA batches on sustained Wave 2+ deep queues for fewer 4G RTTs & better zstd!
+      const bulkCap =
+        this.completedWaveBatches >= 2 && rem > 400
+          ? this.bulkMaxPagesPerBatch
+          : this.maxPagesPerBatch;
       const limit = isPilot
         ? this.pilotBatchPages
         : isRamp
         ? this.rampBatchPages
-        : this.maxPagesPerBatch;
+        : isRamp2
+        ? this.ramp2BatchPages
+        : bulkCap;
 
-      const useByteBalance = !isPilot && !isRamp && freeSlots > 1;
+      const useByteBalance = !isPilot && !isRamp && !isRamp2 && freeSlots > 1;
       const targetBytes = useByteBalance
         ? Math.max(360 * 1024, Math.ceil(remBytes / freeSlots))
         : 0x7fffffff;
@@ -218,8 +266,9 @@ export class MultiAssetStreamCoordinator {
   ): Promise<void> {
     const batchId = this.nextBatchId++;
     const controller = new AbortController();
-    const batch: ActiveGlobalBatch = { id: batchId, items, controller };
+    const batch: ActiveGlobalBatch = { id: batchId, items, controller, networkActive: true };
     this.activeBatches.set(batchId, batch);
+    this.activeNetBatches++;
 
     const q = items
       .map((it) => `${encodeURIComponent(it.member.assetId)}:${it.pageIds.join(',')}`)
@@ -235,7 +284,13 @@ export class MultiAssetStreamCoordinator {
           const id = items[i].member.assetId;
           extents[id] = items[i].member.streaming.meta.header.aabbExtent;
         }
-        const groups = await decodePool.fetchAndDecodeVgmm(url, extents, controller.signal);
+        const groups = await decodePool.fetchAndDecodeVgmm(url, extents, controller.signal, () => {
+          this.completedWaveBatches++;
+          this.releaseNetworkSlot(batch);
+          if (!this.destroyed) {
+            this.pump();
+          }
+        });
         if (this.destroyed || controller.signal.aborted) return;
         for (let i = 0; i < groups.length; i++) {
           const gr = groups[i];
@@ -329,6 +384,7 @@ export class MultiAssetStreamCoordinator {
         console.warn('[multi-stream] Batch fetch error:', err);
       }
     } finally {
+      this.releaseNetworkSlot(batch);
       // Only clear inFlightPages if this batch is still active (prevents an aborted batch from
       // wiping a newer batch's inFlightPages markers and triggering duplicate re-fetches!).
       if (this.activeBatches.delete(batchId)) {

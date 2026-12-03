@@ -33,6 +33,7 @@ interface ActiveBatch {
   pageIds: number[];
   controller: AbortController;
   startedAt: number;
+  networkActive: boolean;
 }
 
 /**
@@ -49,10 +50,13 @@ export class StreamingManager {
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
   maxConcurrentBatches = 6;
   maxPagesPerBatch = 72;
+  bulkMaxPagesPerBatch = 108;
   maxInstallsPerFrame = 256;
 
   private inFlightPages = new Set<number>();
   private activeBatches = new Map<number, ActiveBatch>();
+  private activeNetBatches = 0;
+  private completedWaveBatches = 0;
   private nextBatchId = 1;
 
   // Page-level demand derived strictly from visible missing groups + their narrow 1-2 ancestor cones!
@@ -93,6 +97,7 @@ export class StreamingManager {
   private batchesAborted = 0;
   private lastUploadStats: PoolUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0 };
   private lastDemandCount = 0;
+  private lastRawRequestedGroups = 0;
   private lastFeedbackFrame = 0;
   private lastInstallFrame = -100;
   private externalCoordinatorWake: (() => void) | null = null;
@@ -275,6 +280,7 @@ export class StreamingManager {
         this.protectedAncestors.clear();
       }
       this.lastDemandCount = 0;
+      this.lastRawRequestedGroups = 0;
       if (this.pageDemandPriorities.size > 0) {
         this.pageDemandPriorities.clear();
         this.blocksCacheDirty = true;
@@ -443,6 +449,7 @@ export class StreamingManager {
     }
 
     // 2. Cancel completely stale in-flight batches FIRST so they don't eat capacity budget!
+    this.lastRawRequestedGroups = rawList.length;
     if (this.activeBatches.size > 0 && rawList.length > 0) {
       for (const batch of this.activeBatches.values()) {
         let stillWanted = false;
@@ -453,6 +460,7 @@ export class StreamingManager {
           }
         }
         if (!stillWanted) {
+          this.releaseNetworkSlot(batch);
           batch.controller.abort();
           this.activeBatches.delete(batch.id);
           for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
@@ -463,7 +471,12 @@ export class StreamingManager {
     }
 
     // 3. Collect & sort missing candidates in zero-GC packed Float64Array (native V8 TypedArray.sort!)
-    let alreadyCommitted = 0;
+    // Count ALL currently committed (in-flight + readyToInstall) pages — NOT only those still in
+    // rawList — so pages occluded mid-flight still reserve their pool slot and never over-admit!
+    let alreadyCommitted = this.inFlightPages.size;
+    for (const pid of this.readyToInstall.keys()) {
+      if (!this.inFlightPages.has(pid)) alreadyCommitted++;
+    }
     const lastKnown = this.lastKnownPriorities;
     const pagesMeta = this.meta.pages;
     if (useStampPool) {
@@ -474,12 +487,9 @@ export class StreamingManager {
         const prio = rawDemand[pid];
         lastKnown[pid] = prio;
         if (this.pool.isResident(pid)) continue;
-        if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
-          alreadyCommitted++;
-        } else {
-          // Exact 48-bit key inside 53-bit Float64: prio(28) | lod(4) | (65535 - pageId)(16)
-          keys[mCount++] = prio * 1048576 + (pagesMeta[pid].lodLevel & 15) * 65536 + (65535 - pid);
-        }
+        if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) continue;
+        // Exact 48-bit key inside 53-bit Float64: prio(28) | lod(4) | (65535 - pageId)(16)
+        keys[mCount++] = prio * 1048576 + (pagesMeta[pid].lodLevel & 15) * 65536 + (65535 - pid);
       }
       if (mCount > 1) {
         keys.subarray(0, mCount).sort();
@@ -493,11 +503,8 @@ export class StreamingManager {
         const prio = rawDemand[pid];
         lastKnown[pid] = prio;
         if (this.pool.isResident(pid)) continue;
-        if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
-          alreadyCommitted++;
-        } else {
-          newMissing.push({ pageId: pid, lod: pagesMeta[pid].lodLevel, prio });
-        }
+        if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) continue;
+        newMissing.push({ pageId: pid, lod: pagesMeta[pid].lodLevel, prio });
       }
       newMissing.sort((a, b) => {
         if (b.prio !== a.prio) return b.prio - a.prio;
@@ -762,13 +769,21 @@ export class StreamingManager {
     return stats;
   }
 
+  private releaseNetworkSlot(batch: ActiveBatch): void {
+    if (batch.networkActive) {
+      batch.networkActive = false;
+      this.activeNetBatches = Math.max(0, this.activeNetBatches - 1);
+    }
+  }
+
   private pumpNetworkQueue(): void {
     if (this.destroyed) return;
     if (this.externalCoordinatorWake) {
       this.externalCoordinatorWake();
       return;
     }
-    if (this.activeBatches.size >= this.maxConcurrentBatches) return;
+    const maxTotalActive = this.maxConcurrentBatches + 3;
+    if (this.activeNetBatches >= this.maxConcurrentBatches || this.activeBatches.size >= maxTotalActive) return;
 
     const candidates: Array<{ pageId: number; lod: number; prio: number }> = [];
     for (const [pid, prio] of this.pageDemandPriorities.entries()) {
@@ -788,6 +803,17 @@ export class StreamingManager {
       return a.pageId - b.pageId;
     });
 
+    // Coalesce tiny fine-detail trickles (< 8 pages) while HTTP requests are already in flight:
+    // eliminates 1-page 4G RTT chains & poor zstd compression; flushes immediately on completion!
+    if (
+      this.transportMode !== 'range' &&
+      this.activeNetBatches > 0 &&
+      candidates.length < 8 &&
+      candidates[0].lod === 0
+    ) {
+      return;
+    }
+
     // Pre-sum remaining encoded byte size so parallel connections get equal byte-balanced waves
     // (eliminates 72+16+0+0 straggler tails on 4G while keeping >= 360 KB per batch for full zstd compression!)
     let remBytes = 0;
@@ -796,9 +822,16 @@ export class StreamingManager {
     }
 
     let cursor = 0;
-    while (this.activeBatches.size < this.maxConcurrentBatches && cursor < candidates.length) {
+    while (
+      this.activeNetBatches < this.maxConcurrentBatches &&
+      this.activeBatches.size < maxTotalActive &&
+      cursor < candidates.length
+    ) {
       const rem = candidates.length - cursor;
-      const freeSlots = this.maxConcurrentBatches - this.activeBatches.size;
+      const freeSlots = this.maxConcurrentBatches - this.activeNetBatches;
+      if (this.activeBatches.size === 0) {
+        this.completedWaveBatches = 0;
+      }
       const isPilot =
         this.transportMode !== 'range' &&
         this.activeBatches.size === 0 &&
@@ -809,7 +842,17 @@ export class StreamingManager {
         this.activeBatches.size === 1 &&
         rem > 36 &&
         candidates[cursor].lod > 0;
+      const isRamp2 =
+        this.transportMode !== 'range' &&
+        this.activeBatches.size === 2 &&
+        this.completedWaveBatches === 0 &&
+        rem > 60 &&
+        candidates[cursor].lod > 0;
 
+      const bulkCap =
+        this.completedWaveBatches >= 2 && rem > 400
+          ? this.bulkMaxPagesPerBatch
+          : this.maxPagesPerBatch;
       const batchLimit =
         this.transportMode === 'range'
           ? 1
@@ -817,10 +860,12 @@ export class StreamingManager {
           ? 14
           : isRamp
           ? 28
-          : this.maxPagesPerBatch;
+          : isRamp2
+          ? 48
+          : bulkCap;
 
       // Byte-balanced target across remaining free connections (floor 360 KB raw keeps full zstd efficiency!)
-      const useByteBalance = this.transportMode !== 'range' && !isPilot && !isRamp && freeSlots > 1;
+      const useByteBalance = this.transportMode !== 'range' && !isPilot && !isRamp && !isRamp2 && freeSlots > 1;
       const targetBytes = useByteBalance
         ? Math.max(360 * 1024, Math.ceil(remBytes / freeSlots))
         : 0x7fffffff;
@@ -853,8 +898,10 @@ export class StreamingManager {
       pageIds,
       controller,
       startedAt: performance.now(),
+      networkActive: true,
     };
     this.activeBatches.set(batchId, batch);
+    this.activeNetBatches++;
 
     if (this.transportMode === 'range') {
       this.fetchSinglePageRange(batch, pageIds[0]);
@@ -879,7 +926,14 @@ export class StreamingManager {
         const res = await decodePool.fetchAndDecodeVzb5(
           url,
           this.meta.header.aabbExtent,
-          batch.controller.signal
+          batch.controller.signal,
+          () => {
+            this.completedWaveBatches++;
+            this.releaseNetworkSlot(batch);
+            if (!this.destroyed && this.pageDemandPriorities.size > 0) {
+              this.pumpNetworkQueue();
+            }
+          }
         );
         if (this.destroyed || batch.controller.signal.aborted) return;
         this.totalWireBytes += res.wireBytes;
@@ -920,6 +974,7 @@ export class StreamingManager {
         console.warn('[streaming] Batch fetch error:', err);
       }
     } finally {
+      this.releaseNetworkSlot(batch);
       if (this.activeBatches.delete(batch.id)) {
         for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
       }
@@ -955,6 +1010,7 @@ export class StreamingManager {
         console.warn('[streaming] Range fetch error:', err);
       }
     } finally {
+      this.releaseNetworkSlot(batch);
       if (this.activeBatches.delete(batch.id)) {
         this.inFlightPages.delete(pageId);
       }
@@ -966,9 +1022,12 @@ export class StreamingManager {
 
   resetCountersAndAbort(): void {
     for (const b of this.activeBatches.values()) {
+      this.releaseNetworkSlot(b);
       b.controller.abort();
     }
     this.activeBatches.clear();
+    this.activeNetBatches = 0;
+    this.completedWaveBatches = 0;
     this.inFlightPages.clear();
     this.pageDemandPriorities.clear();
     this.lastKnownPriorities.fill(0);
@@ -985,6 +1044,7 @@ export class StreamingManager {
     this.batchesCompleted = 0;
     this.batchesAborted = 0;
     this.lastDemandCount = 0;
+    this.lastRawRequestedGroups = 0;
     this.lastInstallFrame = -100;
   }
 
@@ -998,10 +1058,21 @@ export class StreamingManager {
     ) {
       return false;
     }
-    // When the GPU pool is completely full, wait for freshly installed pages to finish their 8-frame
-    // feedback grace check so occluded pages finish settling before reporting steady-state convergence!
-    if (!this.pool.hasFreeSlots() && this.lastInstallFrame >= 0 && this.lastFeedbackFrame - this.lastInstallFrame < 10) {
-      return false;
+    // When the GPU pool is full, wait for fresh GPU feedback after the last install;
+    // only wait through the eviction grace window if the GPU is still requesting missing groups!
+    if (!this.pool.hasFreeSlots() && this.lastInstallFrame >= 0) {
+      if (this.lastFeedbackFrame <= this.lastInstallFrame) {
+        return false;
+      }
+      if (this.lastRawRequestedGroups > 0) {
+        const settleFrames =
+          'tightPoolSettleFrames' in this.pool
+            ? (this.pool as unknown as { tightPoolSettleFrames: number }).tightPoolSettleFrames
+            : 8;
+        if (this.lastFeedbackFrame - this.lastInstallFrame < settleFrames) {
+          return false;
+        }
+      }
     }
     return true;
   }
@@ -1025,9 +1096,12 @@ export class StreamingManager {
   destroy(): void {
     this.destroyed = true;
     for (const b of this.activeBatches.values()) {
+      this.releaseNetworkSlot(b);
       b.controller.abort();
     }
     this.activeBatches.clear();
+    this.activeNetBatches = 0;
+    this.completedWaveBatches = 0;
     this.inFlightPages.clear();
     this.readyToInstall.clear();
   }
