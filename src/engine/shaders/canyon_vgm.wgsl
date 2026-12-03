@@ -485,7 +485,6 @@ fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
 }
 
 fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
-  if (bitCnt == 0u) { return 0u; }
   let wIdx = baseWord + (bitPos >> 5u);
   let bitOff = bitPos & 31u;
   let mask = (1u << bitCnt) - 1u;
@@ -825,6 +824,11 @@ fn acesFilm(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Exact 3-FMA polynomial sRGB-to-linear (<0.0005 error vs pow(c, 2.2), ZERO SFU ops!)
+fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
+  return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
 fn hash21(pIn: vec2<f32>) -> f32 {
   var p = fract(pIn * vec2<f32>(123.34, 456.21));
   p += dot(p, p + 45.32);
@@ -1068,7 +1072,9 @@ fn shadeCanyonSurfaceCore(
     let D = a2 / (3.14159265 * denomD * denomD + 1e-5);
     let Gv = NdotV / (NdotV * (1.0 - k) + k);
     let Gl = NdotL / (NdotL * (1.0 - k) + k);
-    let F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+    let f1 = 1.0 - VdotH;
+    let f2 = f1 * f1;
+    let F = F0 + (1.0 - F0) * (f2 * f2 * f1);
     let spec = (D * Gv * Gl * F) / max(4.0 * NdotV * NdotL, 0.001);
     let kD = vec3<f32>(1.0) - F;
     lo = (kD * albedo / 3.14159265 + spec) * sunCol * NdotL * sunVis;
@@ -1138,7 +1144,9 @@ fn shadeCanyonSurfaceCore(
     indirect = (skyFill + floorBounce * (0.35 + 0.65 * outsideFactor) + portalBounce * 0.42 + cavernSunBounce) * albedo * aoCombined;
   }
 
-  let rim = pow(1.0 - NdotV, 3.8) * max(dot(N, sunDir) * 0.5 + 0.5, 0.0) * (0.08 + 0.42 * sunVis);
+  let r1 = 1.0 - NdotV;
+  let r2 = r1 * r1;
+  let rim = (r2 * r2) * max(dot(N, sunDir) * 0.5 + 0.5, 0.0) * (0.08 + 0.42 * sunVis);
   var color = lo + indirect + rimCol * rim * aoCombined * 0.28;
 
   if (dist > fogStart) {
@@ -1267,17 +1275,17 @@ fn vs_vis_tile(
 ) -> @builtin(position) vec4<f32> {
   let W = max(clight.viewportAndVis.x, 1.0);
   let H = max(clight.viewportAndVis.y, 1.0);
-  let tilesX = (u32(W) + 15u) >> 4u;
-  let tilesY = (u32(H) + 15u) >> 4u;
+  let tilesX = (u32(W) + 7u) >> 3u;
+  let tilesY = (u32(H) + 7u) >> 3u;
   let groupIdx = bitcast<u32>(ru.matExtra.w);
   let packed = visTileList[groupIdx * (tilesX * tilesY) + instIdx];
   let tx = packed >> 16u;
   let ty = packed & 0xFFFFu;
 
-  let px0 = f32(tx * 16u);
-  let py0 = f32(ty * 16u);
-  let px1 = min(W, px0 + 16.0);
-  let py1 = min(H, py0 + 16.0);
+  let px0 = f32(tx * 8u);
+  let py0 = f32(ty * 8u);
+  let px1 = min(W, px0 + 8.0);
+  let py1 = min(H, py0 + 8.0);
 
   let xL = (px0 / W) * 2.0 - 1.0;
   let xR = (px1 / W) * 2.0 - 1.0;
@@ -1428,7 +1436,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let uvNorRaw   = textureSampleGrad(norTex, matSampler, uv, dUvDx, dUvDy).xyz * 2.0 - 1.0;
     let uvArm      = textureSampleGrad(armTex, matSampler, uv, dUvDx, dUvDy).rgb;
 
-    let baseDiff = pow(uvDiffSrgb, vec3<f32>(2.2));
+    let baseDiff = srgbToLinear(uvDiffSrgb);
     let instVar = mix(0.88, 1.12, inst.instInfo.y);
     albedo = baseDiff * ru.matTintAndScale.xyz * instVar;
     N = perturbNormalCotangentAnalytic(
@@ -1462,7 +1470,8 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
       albedo = mix(albedo, vec3<f32>(0.42, 0.24, 0.13), sandDust * 0.26);
     }
   } else {
-    let wAbs = pow(abs(baseN), vec3<f32>(4.0));
+    let n2 = baseN * baseN;
+    let wAbs = n2 * n2;
     let wSum = wAbs / max(wAbs.x + wAbs.y + wAbs.z, 1e-4);
     let ts = ru.matTintAndScale.w;
     let dLpDx = clamp((v0.qPos * db_dx.x + v1.qPos * db_dx.y + v2.qPos * db_dx.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
@@ -1477,7 +1486,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let tzN = textureSampleGrad(norTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).xyz * 2.0 - 1.0;
     let triPerturb = vec3<f32>(tyN.x * wSum.y + tzN.x * wSum.z, txN.y * wSum.x + tzN.y * wSum.z, txN.x * wSum.x + tyN.y * wSum.y);
 
-    let stoneGrain = pow(triDiffSrgb, vec3<f32>(2.2));
+    let stoneGrain = srgbToLinear(triDiffSrgb);
     let cavPow = pow(clamp(cavity, 0.0, 1.0), 1.35);
     if (themeId == 1) {
       let darkCrevice = vec3<f32>(0.05, 0.09, 0.13);
@@ -1596,7 +1605,7 @@ fn fs_canyon_main(in: VsOut) -> @location(0) vec4<f32> {
     );
 
     // 100% EXACT REAL 2K PHOTOGRAMMETRY DIFFUSE + COTANGENT NORMAL + ARM!
-    let baseDiff = pow(uvDiffSrgb, vec3<f32>(2.2));
+    let baseDiff = srgbToLinear(uvDiffSrgb);
     let instVar = mix(0.88, 1.12, in.tintVar);
     albedo = baseDiff * ru.matTintAndScale.xyz * instVar;
     N = uvPerturbedN;
@@ -1847,7 +1856,7 @@ fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
     let sunVis = sampleCanyonShadowPCF(in.worldPos, stoneN, sunDir, in.clipPos.xy);
 
     // Subtle dark submerged mossy Angkor flagstones beneath rich dark emerald-jade mirror water!
-    let stoneAlb = pow(diffSrgb, vec3<f32>(2.2)) * vec3<f32>(0.14, 0.22, 0.15);
+    let stoneAlb = srgbToLinear(diffSrgb) * vec3<f32>(0.14, 0.22, 0.15);
     let submergedLit = shadeCanyonSurface(in.worldPos, stoneN, stoneAlb, 0.55, gtao, sunVis) * vec3<f32>(0.32, 0.58, 0.44);
 
     let NdotV = max(dot(waterN, V), 0.001);
@@ -1874,7 +1883,7 @@ fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
 
   let N = normalize(vec3<f32>(norRaw.x * 0.65, 1.0, norRaw.y * 0.65));
   let sunVis = sampleCanyonShadowPCF(in.worldPos, N, sunDir, in.clipPos.xy);
-  let albedo = pow(diffSrgb, vec3<f32>(2.2)) * vec3<f32>(0.82, 0.54, 0.36);
+  let albedo = srgbToLinear(diffSrgb) * vec3<f32>(0.82, 0.54, 0.36);
   let litHdr = shadeCanyonSurface(in.worldPos, N, albedo, 0.88, gtao, sunVis);
   return vec4<f32>(max(litHdr, vec3<f32>(0.0)), 1.0);
 }

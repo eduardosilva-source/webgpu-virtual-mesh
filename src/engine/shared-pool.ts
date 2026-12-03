@@ -758,8 +758,9 @@ export class SharedGpuPageArena {
       spans[i] = this.admitBaseSpans[i];
     }
 
-    // Reserve blocks already committed across ALL slices (plus 8-block safety margin)
-    let remCommit = Math.round(globalCommittedBlocks) + 8;
+    // Reserve blocks already committed across ALL slices (wider margin under tight-pool eviction pressure -> 0 drops!)
+    const safetyMargin = this.freeBlocks < 64 ? 24 : 8;
+    let remCommit = Math.round(globalCommittedBlocks) + safetyMargin;
     for (let i = 0; i < spans.length && remCommit > 0; i++) {
       const take = Math.min(spans[i], remCommit);
       spans[i] -= take;

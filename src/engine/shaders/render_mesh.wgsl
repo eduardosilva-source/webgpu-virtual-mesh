@@ -90,15 +90,14 @@ fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
 }
 
 fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
-  if (bitCnt == 0u) { return 0u; }
   let wIdx = baseWord + (bitPos >> 5u);
   let bitOff = bitPos & 31u;
   let mask = (1u << bitCnt) - 1u;
-  var val = pagePool[wIdx] >> bitOff;
-  if (bitOff + bitCnt > 32u) {
-    val |= pagePool[wIdx + 1u] << (32u - bitOff);
-  }
-  return val & mask;
+  let spans = (bitOff + bitCnt) > 32u;
+  let w0 = pagePool[wIdx] >> bitOff;
+  let w1 = pagePool[select(wIdx, wIdx + 1u, spans)];
+  let hi = select(0u, w1 << ((32u - bitOff) & 31u), spans);
+  return (w0 | hi) & mask;
 }
 
 @vertex

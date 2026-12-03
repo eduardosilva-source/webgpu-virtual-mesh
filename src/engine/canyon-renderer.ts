@@ -1316,8 +1316,8 @@ export class CanyonSanctumRenderer {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const visView = visTex.createView();
-    const tilesX = Math.max(1, (width + 15) >>> 4);
-    const tilesY = Math.max(1, (height + 15) >>> 4);
+    const tilesX = Math.max(1, (width + 7) >>> 3);
+    const tilesY = Math.max(1, (height + 7) >>> 3);
     const tileIndirectBuf = this.device.createBuffer({
       label: 'canyon-vis-tile-indirect',
       size: 32 * 16,

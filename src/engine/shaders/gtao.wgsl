@@ -37,19 +37,19 @@ fn ign(p: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// Pack linear view depth [0.1m .. 409.6m] with 16-bit log2 precision into .gb of rgba8unorm
-// so bilateral blur passes read 100% from half-res LDS cache with ZERO full-res depthTex reads!
-fn packLogZ16(z: f32) -> vec2<f32> {
-  let norm = clamp(log2(max(z, 0.1) * 10.0) * (1.0 / 12.0), 0.0, 1.0);
+// Pack linear view depth [0..256m] with 16-bit sqrt-space precision into .gb of rgba8unorm
+// (0.5mm precision at 1m, 7mm at 200m; ZERO log2/exp2 SFU ops in blur_gtao!)
+fn packDepth16(z: f32) -> vec2<f32> {
+  let norm = sqrt(clamp(z * (1.0 / 256.0), 0.0, 1.0));
   let q = u32(round(norm * 65535.0));
   return vec2<f32>(f32(q >> 8u) * (1.0 / 255.0), f32(q & 255u) * (1.0 / 255.0));
 }
 
-fn unpackLogZ16(gb: vec2<f32>) -> f32 {
+fn unpackDepth16(gb: vec2<f32>) -> f32 {
   let hi = round(gb.x * 255.0);
   let lo = round(gb.y * 255.0);
-  let norm = (hi * 256.0 + lo) * (1.0 / 65535.0);
-  return exp2(norm * 12.0) * 0.1;
+  let s = (hi * 256.0 + lo) * (1.0 / 65535.0);
+  return s * s * 256.0;
 }
 
 @compute @workgroup_size(8, 8)
@@ -98,10 +98,12 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let numSteps = 4;
 
   let aspect = params.sizeInfo.x / max(params.sizeInfo.y, 1.0);
+  // 60-degree FMA rotation recurrence: 1x (cos, sin) per pixel instead of 6x!
+  var rotX = cos(baseAngle);
+  var rotY = sin(baseAngle);
   var occSum = 0.0;
   for (var di = 0; di < numDirs; di = di + 1) {
-    let ang = baseAngle + (f32(di) / f32(numDirs)) * 6.2831853;
-    let dir = vec2<f32>(cos(ang), sin(ang) * aspect);
+    let dir = vec2<f32>(rotX, rotY * aspect);
     var maxSin = 0.0;
     for (var si = 1; si <= numSteps; si = si + 1) {
       let stepFrac = (f32(si) - 0.35 + jitter * 0.45) / f32(numSteps);
@@ -123,11 +125,15 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
     occSum += maxSin;
+    let nextX = rotX * 0.5 - rotY * 0.866025404;
+    let nextY = rotX * 0.866025404 + rotY * 0.5;
+    rotX = nextX;
+    rotY = nextY;
   }
 
   let rawAo = clamp(1.0 - (occSum / f32(numDirs)) * params.aoConfig.y, 0.08, 1.0);
   let ao = pow(rawAo, 1.35);
-  let lz = packLogZ16(viewDist);
+  let lz = packDepth16(viewDist);
   textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(ao, lz.x, lz.y, 1.0));
 }
 
@@ -154,13 +160,13 @@ fn blur_gtao(
   let s0 = textureLoad(aoInTex, c0, 0);
   let rowBase = perpLid * 14u;
   smBlurAo[rowBase + mainLid] = s0.r;
-  smBlurZ[rowBase + mainLid] = unpackLogZ16(s0.gb);
+  smBlurZ[rowBase + mainLid] = unpackDepth16(s0.gb);
 
   if (mainLid < 6u) {
     let c1 = clamp(baseCoord + perpOffset + dir * (i32(mainLid) + 5), vec2<i32>(0), aoSize - vec2<i32>(1));
     let s1 = textureLoad(aoInTex, c1, 0);
     smBlurAo[rowBase + mainLid + 8u] = s1.r;
-    smBlurZ[rowBase + mainLid + 8u] = unpackLogZ16(s1.gb);
+    smBlurZ[rowBase + mainLid + 8u] = unpackDepth16(s1.gb);
   }
 
   workgroupBarrier();
@@ -180,17 +186,17 @@ fn blur_gtao(
     let w = weights[k];
     let zL = smBlurZ[centerIdx - k];
     let dzL = (zL - z0) * invScaleZ;
-    let dwL = exp(-dzL * dzL * 2.5) * w;
+    let dwL = exp2(-dzL * dzL * 3.6067376) * w;
     acc += smBlurAo[centerIdx - k] * dwL;
     wSum += dwL;
 
     let zR = smBlurZ[centerIdx + k];
     let dzR = (zR - z0) * invScaleZ;
-    let dwR = exp(-dzR * dzR * 2.5) * w;
+    let dwR = exp2(-dzR * dzR * 3.6067376) * w;
     acc += smBlurAo[centerIdx + k] * dwR;
     wSum += dwR;
   }
 
-  let lz = packLogZ16(z0);
+  let lz = packDepth16(z0);
   textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(acc / max(wSum, 1e-4), lz.x, lz.y, 1.0));
 }

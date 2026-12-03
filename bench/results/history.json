@@ -1145,5 +1145,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle28-tile8-sfufree-branchless",
+    "timestamp": "2026-12-03T13:11:22.243Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 16.39,
+      "avgResidentMB": 16.59,
+      "avgWireStreamedMB": 10.61,
+      "avgGpuTotalMs": 0.592,
+      "avgRefGpuTotalMs": 2.146,
+      "gpuSpeedupVsRef": 3.62,
+      "avgCpuP50Ms": 0.117,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 227.8,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 106,
+      "midFlightFallbackClusters": 1276,
+      "midFlightInteriorCrackPx": 9,
+      "midFlightPsnr": 20.34,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]
