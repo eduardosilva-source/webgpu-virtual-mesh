@@ -104,8 +104,15 @@ export class GpuFeedbackRing {
     return slotIdx;
   }
 
-  beginAsyncReadback(slotIdx: number, onComplete?: (snap: FeedbackSnapshot) => void): void {
-    if (slotIdx < 0 || this.destroyed) return;
+  beginAsyncReadback(
+    slotIdx: number,
+    onComplete?: (snap: FeedbackSnapshot) => void,
+    onDropped?: () => void
+  ): void {
+    if (slotIdx < 0 || this.destroyed) {
+      if (onDropped) onDropped();
+      return;
+    }
     const slot = this.slots[slotIdx];
     const myEpoch = this.epoch;
     slot.state = 'mapping';
@@ -116,6 +123,7 @@ export class GpuFeedbackRing {
         if (this.destroyed || myEpoch !== this.epoch) {
           slot.buffer.unmap();
           slot.state = 'idle';
+          if (onDropped) onDropped();
           return;
         }
         const mapped = slot.buffer.getMappedRange();
@@ -133,7 +141,10 @@ export class GpuFeedbackRing {
 
         const reqStart = this.reqOffset >>> 2;
         const useStart = this.useOffset >>> 2;
-        this.cpuGroupRequests.set(u32.subarray(reqStart, reqStart + this.totalGroups));
+        // Skip dead zero-array copy (~40KB/asset) whenever GPU reported 0 missing groups!
+        if (stats.requestedPages > 0) {
+          this.cpuGroupRequests.set(u32.subarray(reqStart, reqStart + this.totalGroups));
+        }
         this.cpuPageLastUsed.set(u32.subarray(useStart, useStart + this.totalPages));
 
         slot.buffer.unmap();
@@ -151,6 +162,7 @@ export class GpuFeedbackRing {
       })
       .catch(() => {
         slot.state = 'idle';
+        if (onDropped) onDropped();
       });
   }
 

@@ -476,11 +476,9 @@ struct DecodedVert {
 
 fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));
-  if (n.z < 0.0) {
-    let oldX = n.x;
-    n.x = (1.0 - abs(n.y)) * select(-1.0, 1.0, oldX >= 0.0);
-    n.y = (1.0 - abs(oldX)) * select(-1.0, 1.0, n.y >= 0.0);
-  }
+  let t = max(-n.z, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.y += select(t, -t, n.y >= 0.0);
   return normalize(n);
 }
 

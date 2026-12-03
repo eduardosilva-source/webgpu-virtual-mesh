@@ -4,7 +4,7 @@ import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
 import visClassifyWgsl from './shaders/vis_classify.wgsl?raw';
 import volumetricLightWgsl from './shaders/volumetric_light.wgsl?raw';
 
-import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
+import { GpuFeedbackRing, type FeedbackSnapshot, type GpuFrameStats } from './feedback.ts';
 import { SharedGpuPageArena, type SharedGpuPagePoolSlice } from './shared-pool.ts';
 import {
   extractFrustumPlanesWebGPU,
@@ -2461,15 +2461,41 @@ export class CanyonSanctumRenderer {
     pending: Array<{ g: CanyonAssetGroup; slot: number }>,
     submittedFrame: number
   ): void {
-    for (const { g, slot } of pending) {
-      g.feedback.beginAsyncReadback(slot, (snap) => {
+    if (pending.length === 0) return;
+    // Two-phase coalesced frame feedback:
+    //   Phase 1 updates pageLastUsed across ALL assets before Phase 2 runs admission,
+    //   so SharedGpuPageArena builds its eviction span table ONCE/frame instead of 14x/frame!
+    let remaining = pending.length;
+    const arrived: Array<{ g: CanyonAssetGroup; snap: FeedbackSnapshot }> = [];
+    const flushBatch = () => {
+      if (this.destroyed || arrived.length === 0) return;
+      for (let i = 0; i < arrived.length; i++) {
+        const { g, snap } = arrived[i];
+        g.pool.updateLastUsedFromGpu(snap.pageLastUsed, submittedFrame);
+      }
+      for (let i = 0; i < arrived.length; i++) {
+        const { g, snap } = arrived[i];
         g.streaming.onGpuFeedback(
           snap.groupRequests,
           snap.pageLastUsed,
           submittedFrame,
-          snap.stats.requestedPages
+          snap.stats.requestedPages,
+          true
         );
-      });
+      }
+    };
+    for (let i = 0; i < pending.length; i++) {
+      const { g, slot } = pending[i];
+      g.feedback.beginAsyncReadback(
+        slot,
+        (snap) => {
+          arrived.push({ g, snap });
+          if (--remaining === 0) flushBatch();
+        },
+        () => {
+          if (--remaining === 0) flushBatch();
+        }
+      );
     }
   }
 

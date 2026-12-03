@@ -158,12 +158,15 @@ export class StreamingManager {
     groupRequests: Uint32Array,
     pageLastUsed: Uint32Array,
     currentFrame = 0,
-    reportedRequestedGroups = -1
+    reportedRequestedGroups = -1,
+    skipUpdateLastUsed = false
   ): void {
     if (this.destroyed) return;
     this.lastFeedbackFrame = Math.max(this.lastFeedbackFrame, currentFrame);
 
-    this.pool.updateLastUsedFromGpu(pageLastUsed, currentFrame);
+    if (!skipUpdateLastUsed) {
+      this.pool.updateLastUsedFromGpu(pageLastUsed, currentFrame);
+    }
 
     // Zero-scan fast-path when GPU reported 0 missing groups!
     if (reportedRequestedGroups === 0) {
