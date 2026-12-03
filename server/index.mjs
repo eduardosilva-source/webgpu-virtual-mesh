@@ -734,8 +734,9 @@ export function createVgmServer(options = {}) {
           'Access-Control-Allow-Origin': '*',
           'X-Uncompressed-Bytes': String(cached.rawLen),
           'Content-Length': String(cached.wireBuf.length),
-          ETag: idx.etag,
-          'Cache-Control': 'public, max-age=31536000, immutable',
+          Vary: 'Accept-Encoding',
+          ETag: `W/"vmt2-v5-${encKey}-${idx.size}-${idx.mtimeMs}"`,
+          'Cache-Control': 'no-cache',
         };
         if (encKey !== 'raw') headers['Content-Encoding'] = encKey;
         res.writeHead(200, headers);
@@ -822,9 +823,10 @@ export function createVgmServer(options = {}) {
           multiBuf,
           'application/octet-stream',
           {
-            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Cache-Control': 'no-cache',
+            Vary: 'Accept-Encoding',
             'X-Page-Count': String(totalPagesReq),
-            'X-Vgm-Codec': 'vgmm3',
+            'X-Vgm-Codec': 'vgmm3-v5',
             'X-Raw-Geometry-Bytes': String(totalRawBytes),
             ...(compress ? {} : { 'X-No-Compress': '1' }),
           },
@@ -872,9 +874,10 @@ export function createVgmServer(options = {}) {
           vzbBuf,
           'application/octet-stream',
           {
-            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Cache-Control': 'no-cache',
+            Vary: 'Accept-Encoding',
             'X-Page-Count': String(sortedIds.length),
-            'X-Vgm-Codec': 'vzb5',
+            'X-Vgm-Codec': 'vzb5-v5',
             'X-Raw-Geometry-Bytes': String(rawDecodedBytes),
             ...(compress ? {} : { 'X-No-Compress': '1' }),
           },
@@ -919,8 +922,8 @@ export function createVgmServer(options = {}) {
             'Content-Range': `bytes ${start}-${end}/${idx.size}`,
             'Accept-Ranges': 'bytes',
             'Content-Length': String(chunkLen),
-            ETag: idx.etag,
-            'Cache-Control': 'public, max-age=31536000, immutable',
+            ETag: `W/"vgm3-v5-${idx.size}-${idx.mtimeMs}"`,
+            'Cache-Control': 'no-cache',
             'Access-Control-Allow-Origin': '*',
           });
           fs.createReadStream(idx.filePath, { start, end }).pipe(res);
@@ -931,8 +934,8 @@ export function createVgmServer(options = {}) {
           'Content-Type': 'application/octet-stream',
           'Accept-Ranges': 'bytes',
           'Content-Length': String(idx.size),
-          ETag: idx.etag,
-          'Cache-Control': 'public, max-age=31536000, immutable',
+          ETag: `W/"vgm3-v5-${idx.size}-${idx.mtimeMs}"`,
+          'Cache-Control': 'no-cache',
           'Access-Control-Allow-Origin': '*',
         });
         if (req.method === 'HEAD') {

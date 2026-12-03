@@ -768,7 +768,7 @@ export class VirtualMeshRenderer {
       return null;
     }
 
-    const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta`);
+    const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta?v=5`);
     if (!resp.ok) {
       throw new Error(`Failed to fetch asset metadata for ${assetId}: HTTP ${resp.status}`);
     }
@@ -1392,7 +1392,7 @@ export class VirtualMeshRenderer {
 
     for (let i = 0; i < lod0Pages.length; i += 128) {
       const slice = lod0Pages.slice(i, i + 128);
-      const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${slice.join(',')}&compress=0`;
+      const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${slice.join(',')}&compress=0&v=5`;
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`Reference fetch failed: HTTP ${resp.status}`);
       const buf = await resp.arrayBuffer();

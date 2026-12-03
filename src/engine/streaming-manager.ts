@@ -411,7 +411,7 @@ export class StreamingManager {
 
   private async fetchCoalescedBatch(batch: ActiveBatch): Promise<void> {
     const sim = this.buildSimQuery();
-    const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${batch.pageIds.join(',')}${sim ? '&' + sim : ''}`;
+    const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${batch.pageIds.join(',')}&v=5${sim ? '&' + sim : ''}`;
     try {
       const decodePool = getSharedDecodePool();
       if (decodePool.available) {
@@ -472,7 +472,7 @@ export class StreamingManager {
     const start = entry.byteOffset;
     const end = entry.byteOffset + entry.byteSize - 1;
     const sim = this.buildSimQuery();
-    const url = `/assets/${encodeURIComponent(this.meta.assetId)}.vgm${sim ? '?' + sim : ''}`;
+    const url = `/assets/${encodeURIComponent(this.meta.assetId)}.vgm?v=5${sim ? '&' + sim : ''}`;
     try {
       const resp = await fetch(url, {
         headers: { Range: `bytes=${start}-${end}` },

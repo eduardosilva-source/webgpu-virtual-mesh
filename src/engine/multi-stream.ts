@@ -202,7 +202,7 @@ export class MultiAssetStreamCoordinator {
       .map((it) => `${encodeURIComponent(it.member.assetId)}:${it.pageIds.join(',')}`)
       .join(';');
     const sim = this.buildSimQuery();
-    const url = `/api/batch?q=${q}${sim ? '&' + sim : ''}`;
+    const url = `/api/batch?q=${q}&v=5${sim ? '&' + sim : ''}`;
 
     try {
       const decodePool = getSharedDecodePool();
