@@ -398,6 +398,8 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(1) @binding(5) var floorDiffTex: texture_2d<f32>;
 @group(1) @binding(6) var floorNorTex: texture_2d<f32>;
 @group(1) @binding(7) var tileSampler: sampler;
+@group(1) @binding(8) var visTex: texture_2d<u32>;
+@group(1) @binding(9) var<storage, read> visTileList: array<u32>;
 
 struct DecodedVert {
   valid: bool,
@@ -607,13 +609,44 @@ fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
   return ru.viewProj * vec4<f32>(worldPos, 1.0);
 }
 
-// 1. Depth-Only Virtualized Shadow Map & Pre-Z Vertex Shader!
+// 1. Depth-Only Virtualized Shadow Map Vertex Shader!
 @vertex
 fn vs_canyon_depth(
   @builtin(vertex_index) vertexIndex: u32,
   @builtin(instance_index) instanceIndex: u32
 ) -> @builtin(position) vec4<f32> {
   return pullClusterPosOnly(vertexIndex, instanceIndex);
+}
+
+// 1b. Single-Pass Hardware Visibility Buffer Vertex + Fragment Shader!
+// Writes ONE compact r32uint ID = (groupId+1 << 27) | (visClusterIdx << 7) | triIdx + depth32float
+// in a single position-only geometry pass — eliminating BOTH Pre-Z duplication AND 2x2 micro-triangle quad overshading!
+struct VisRasterOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) @interpolate(flat) visId: u32,
+};
+
+@vertex
+fn vs_canyon_vis(
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32
+) -> VisRasterOut {
+  var out: VisRasterOut;
+  out.clipPos = pullClusterPosOnly(vertexIndex, instanceIndex);
+  let triIdx = vertexIndex / 3u;
+  let groupIdPlus1 = (bitcast<u32>(ru.matExtra.w) + 1u) & 31u;
+  out.visId = (groupIdPlus1 << 27u) | ((instanceIndex & 0xFFFFFu) << 7u) | (triIdx & 0x7Fu);
+  return out;
+}
+
+@fragment
+fn fs_canyon_vis(in: VisRasterOut) -> @location(0) u32 {
+  return in.visId;
+}
+
+@fragment
+fn fs_vis_zero() -> @location(0) u32 {
+  return 0u;
 }
 
 struct VsOut {
@@ -823,13 +856,15 @@ fn evalHorizonHaze(dir: vec3<f32>, sunDir: vec3<f32>, themeId: i32) -> vec3<f32>
   return mix(base, hTint, pow(1.0 - up, 4.2) * 0.88) + vec3<f32>(1.65, 0.92, 0.40) * pow(sunDot, 6.0) * 0.48;
 }
 
-// Exact screen-space cotangent-frame normal mapping (zero extra vertex tangent buffer needed!)
-fn perturbNormalCotangent(N: vec3<f32>, worldPos: vec3<f32>, uv: vec2<f32>, mapN: vec3<f32>) -> vec3<f32> {
-  let dp1 = dpdx(worldPos);
-  let dp2 = dpdy(worldPos);
-  let duv1 = dpdx(uv);
-  let duv2 = dpdy(uv);
-
+// Exact analytical cotangent-frame normal mapping (works in deferred VisBuffer with zero dpdx/dpdy!)
+fn perturbNormalCotangentAnalytic(
+  N: vec3<f32>,
+  dp1: vec3<f32>,
+  dp2: vec3<f32>,
+  duv1: vec2<f32>,
+  duv2: vec2<f32>,
+  mapN: vec3<f32>
+) -> vec3<f32> {
   let dp2perp = cross(dp2, N);
   let dp1perp = cross(N, dp1);
   let T = dp2perp * duv1.x + dp1perp * duv2.x;
@@ -838,6 +873,11 @@ fn perturbNormalCotangent(N: vec3<f32>, worldPos: vec3<f32>, uv: vec2<f32>, mapN
   let tNorm = T * invmax;
   let bNorm = B * invmax;
   return normalize(tNorm * mapN.x + bNorm * mapN.y + N * mapN.z);
+}
+
+// Exact screen-space cotangent-frame normal mapping (zero extra vertex tangent buffer needed!)
+fn perturbNormalCotangent(N: vec3<f32>, worldPos: vec3<f32>, uv: vec2<f32>, mapN: vec3<f32>) -> vec3<f32> {
+  return perturbNormalCotangentAnalytic(N, dpdx(worldPos), dpdy(worldPos), dpdx(uv), dpdy(uv), mapN);
 }
 
 fn ignScreen(p: vec2<f32>) -> f32 {
@@ -877,14 +917,15 @@ fn sampleCanyonShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>, c
   return mix(1.0, sum * 0.2, inBox);
 }
 
-// Shared film-grade Multi-World PBR + Multi-Bounce GI lighting core!
-fn shadeCanyonSurface(
+// Shared film-grade Multi-World PBR + Multi-Bounce GI lighting core (takes analytic or screen-space normal variance!)
+fn shadeCanyonSurfaceCore(
   worldPos: vec3<f32>,
   N: vec3<f32>,
   albedo: vec3<f32>,
   roughnessIn: f32,
   aoCombined: f32,
-  sunVis: f32
+  sunVis: f32,
+  normalVariance: f32
 ) -> vec3<f32> {
   let camPos = clight.camPosAndTime.xyz;
   let timeSec = clight.camPosAndTime.w;
@@ -895,9 +936,7 @@ fn shadeCanyonSurface(
   let sunDir = normalize(clight.sunDirAndShadow.xyz);
 
   // Geometric specular anti-aliasing keeps 100M-tri micro-facets razor-stable with zero sparkle noise!
-  let dndu = dpdx(N);
-  let dndv = dpdy(N);
-  let variance = clamp(0.24 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.30);
+  let variance = clamp(normalVariance, 0.0, 0.30);
   let roughness = sqrt(clamp(roughnessIn * roughnessIn + variance, 0.06, 0.96));
 
   let NdotV = max(dot(N, V), 0.001);
@@ -1014,6 +1053,370 @@ fn shadeCanyonSurface(
     color = mix(color, dustCol, fogAmt);
   }
   return color;
+}
+
+fn shadeCanyonSurface(
+  worldPos: vec3<f32>,
+  N: vec3<f32>,
+  albedo: vec3<f32>,
+  roughnessIn: f32,
+  aoCombined: f32,
+  sunVis: f32
+) -> vec3<f32> {
+  let dndu = dpdx(N);
+  let dndv = dpdy(N);
+  let variance = 0.24 * (dot(dndu, dndu) + dot(dndv, dndv));
+  return shadeCanyonSurfaceCore(worldPos, N, albedo, roughnessIn, aoCombined, sunVis, variance);
+}
+
+// =========================================================================
+// DEFERRED VISIBILITY-BUFFER 16x16 TILE MATERIAL RESOLVE (100% QUAD EFFICIENCY!)
+// =========================================================================
+struct TriVertAttr {
+  worldPos: vec3<f32>,
+  worldNormal: vec3<f32>,
+  localPos: vec3<f32>,
+  uv: vec2<f32>,
+  cavity: f32,
+};
+
+fn evalHomogBary(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, ndc: vec2<f32>) -> vec3<f32> {
+  let q0 = c0.xy - ndc * c0.w;
+  let q1 = c1.xy - ndc * c1.w;
+  let q2 = c2.xy - ndc * c2.w;
+  let a0 = q1.x * q2.y - q1.y * q2.x;
+  let a1 = q2.x * q0.y - q2.y * q0.x;
+  let a2 = q0.x * q1.y - q0.y * q1.x;
+  let s = a0 + a1 + a2;
+  let invS = select(0.0, 1.0 / s, abs(s) > 1e-12);
+  return vec3<f32>(a0, a1, a2) * invS;
+}
+
+fn decodeSingleClusterVert(
+  dataBaseWord: u32,
+  localVert: u32,
+  vertBits: u32,
+  minX: u32, minY: u32, minZ: u32,
+  bx: u32, by: u32, bz: u32,
+  norBits: u32, cavBits: u32,
+  hasUvs: bool, minU: u32, minV: u32, bu: u32, bv: u32,
+  invPosMax: f32,
+  inst: CanyonInstance
+) -> TriVertAttr {
+  var vBitPos = localVert * vertBits;
+  let gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
+  vBitPos += bx;
+  let gy = minY + readPoolBits(dataBaseWord, vBitPos, by);
+  vBitPos += by;
+  let gz = minZ + readPoolBits(dataBaseWord, vBitPos, bz);
+  vBitPos += bz;
+
+  let nxQ = readPoolBits(dataBaseWord, vBitPos, norBits);
+  vBitPos += norBits;
+  let nyQ = readPoolBits(dataBaseWord, vBitPos, norBits);
+  vBitPos += norBits;
+  let nBias = f32(1u << (norBits - 1u));
+  let nScale = nBias - 1.0;
+  let localN = decodeOctNormal((f32(nxQ) - nBias) / nScale, (f32(nyQ) - nBias) / nScale);
+
+  var cavity = 1.0;
+  if (cavBits > 0u) {
+    let cavMax = f32((1u << cavBits) - 1u);
+    cavity = f32(readPoolBits(dataBaseWord, vBitPos, cavBits)) / cavMax;
+    vBitPos += cavBits;
+  }
+  var uv = vec2<f32>(0.0);
+  if (hasUvs) {
+    let uQ = i32(minU + readPoolBits(dataBaseWord, vBitPos, bu)) - 32768;
+    let vQ = i32(minV + readPoolBits(dataBaseWord, vBitPos + bu, bv)) - 32768;
+    uv = vec2<f32>(f32(uQ), f32(vQ)) * (1.0 / 2048.0);
+  }
+
+  let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invPosMax;
+  let localPos = ru.aabbMinAndPageStride.xyz + normPos * ru.aabbExtentAndTotalClusters.xyz;
+
+  var out: TriVertAttr;
+  out.localPos = localPos;
+  out.worldPos = (inst.model * vec4<f32>(localPos, 1.0)).xyz;
+  out.worldNormal = normalize((inst.normalMat * vec4<f32>(localN, 0.0)).xyz);
+  out.uv = uv;
+  out.cavity = cavity;
+  return out;
+}
+
+@vertex
+fn vs_vis_tile(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) instIdx: u32
+) -> @builtin(position) vec4<f32> {
+  let W = max(clight.viewportAndVis.x, 1.0);
+  let H = max(clight.viewportAndVis.y, 1.0);
+  let tilesX = (u32(W) + 15u) >> 4u;
+  let tilesY = (u32(H) + 15u) >> 4u;
+  let groupIdx = bitcast<u32>(ru.matExtra.w);
+  let packed = visTileList[groupIdx * (tilesX * tilesY) + instIdx];
+  let tx = packed >> 16u;
+  let ty = packed & 0xFFFFu;
+
+  let px0 = f32(tx * 16u);
+  let py0 = f32(ty * 16u);
+  let px1 = min(W, px0 + 16.0);
+  let py1 = min(H, py0 + 16.0);
+
+  let xL = (px0 / W) * 2.0 - 1.0;
+  let xR = (px1 / W) * 2.0 - 1.0;
+  let yT = 1.0 - (py0 / H) * 2.0;
+  let yB = 1.0 - (py1 / H) * 2.0;
+
+  let corners = array<vec2<f32>, 6>(
+    vec2<f32>(xL, yT),
+    vec2<f32>(xL, yB),
+    vec2<f32>(xR, yB),
+    vec2<f32>(xL, yT),
+    vec2<f32>(xR, yB),
+    vec2<f32>(xR, yT)
+  );
+  let p = corners[vid];
+  return vec4<f32>(p.x, p.y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> {
+  let px = vec2<i32>(clipPos.xy);
+  let visRaw = textureLoad(visTex, px, 0).r;
+  let groupIdx = bitcast<u32>(ru.matExtra.w);
+  if (visRaw == 0u || ((visRaw >> 27u) - 1u) != groupIdx) {
+    discard;
+  }
+
+  let visIdx = (visRaw >> 7u) & 0xFFFFFu;
+  let triIdx = visRaw & 0x7Fu;
+  let vis = rVisible[visIdx];
+  let cl = rClusters[vis.clusterId];
+  let inst = rInstances[vis.instIdx];
+  let hasUvs = (ru.params1.w & 1u) != 0u;
+  let visMode = ru.params0.y;
+
+  let pageStrideWords = bitcast<u32>(ru.aabbMinAndPageStride.w);
+  let clusterBaseWord = vis.pageSlot * pageStrideWords + cl.clusterDataOff;
+  let h0 = rPagePool[clusterBaseWord + 0u];
+  let h1 = rPagePool[clusterBaseWord + 1u];
+  let h2 = rPagePool[clusterBaseWord + 2u];
+  var minU = 0u;
+  var minV = 0u;
+  var bu = 0u;
+  var bv = 0u;
+  if (hasUvs) {
+    let h3 = rPagePool[clusterBaseWord + 3u];
+    let h4 = rPagePool[clusterBaseWord + 4u];
+    minU = h3 & 0xFFFFu;
+    minV = h3 >> 16u;
+    bu = h4 & 31u;
+    bv = (h4 >> 5u) & 31u;
+  }
+  let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
+
+  let minX = h0 & 0xFFFFu;
+  let minY = h0 >> 16u;
+  let minZ = h1 & 0xFFFFu;
+  let bx = (h1 >> 16u) & 31u;
+  let by = (h1 >> 21u) & 31u;
+  let bz = (h1 >> 26u) & 31u;
+  let idxBits = h2 & 15u;
+  let triDeltaBits = (h2 >> 4u) & 15u;
+  let norBits = (h2 >> 8u) & 15u;
+  let cavBits = (h2 >> 12u) & 15u;
+  let triBitOff = h2 >> 16u;
+
+  let triBits = idxBits + 2u * triDeltaBits;
+  let tBitPos = triBitOff + triIdx * triBits;
+  let i0 = readPoolBits(dataBaseWord, tBitPos, idxBits);
+  let i1 = i0 + readPoolBits(dataBaseWord, tBitPos + idxBits, triDeltaBits);
+  let i2 = i0 + readPoolBits(dataBaseWord, tBitPos + idxBits + triDeltaBits, triDeltaBits);
+
+  let vertBits = bx + by + bz + 2u * norBits + cavBits + bu + bv;
+  let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);
+
+  let v0 = decodeSingleClusterVert(dataBaseWord, i0, vertBits, minX, minY, minZ, bx, by, bz, norBits, cavBits, hasUvs, minU, minV, bu, bv, invPosMax, inst);
+  let v1 = decodeSingleClusterVert(dataBaseWord, i1, vertBits, minX, minY, minZ, bx, by, bz, norBits, cavBits, hasUvs, minU, minV, bu, bv, invPosMax, inst);
+  let v2 = decodeSingleClusterVert(dataBaseWord, i2, vertBits, minX, minY, minZ, bx, by, bz, norBits, cavBits, hasUvs, minU, minV, bu, bv, invPosMax, inst);
+
+  let c0 = ru.viewProj * vec4<f32>(v0.worldPos, 1.0);
+  let c1 = ru.viewProj * vec4<f32>(v1.worldPos, 1.0);
+  let c2 = ru.viewProj * vec4<f32>(v2.worldPos, 1.0);
+
+  let W = max(clight.viewportAndVis.x, 1.0);
+  let H = max(clight.viewportAndVis.y, 1.0);
+  let screenUv = clamp(clipPos.xy / vec2<f32>(W, H), vec2<f32>(0.001), vec2<f32>(0.999));
+  let ndc = vec2<f32>(screenUv.x * 2.0 - 1.0, 1.0 - screenUv.y * 2.0);
+  let dX = 2.0 / W;
+  let dY = -2.0 / H;
+
+  let bRaw = evalHomogBary(c0, c1, c2, ndc);
+  let bRx  = evalHomogBary(c0, c1, c2, ndc + vec2<f32>(dX, 0.0));
+  let bDy  = evalHomogBary(c0, c1, c2, ndc + vec2<f32>(0.0, dY));
+  let db_dx = bRx - bRaw;
+  let db_dy = bDy - bRaw;
+  var b = clamp(bRaw, vec3<f32>(0.0), vec3<f32>(1.0));
+  b = b / max(b.x + b.y + b.z, 1e-6);
+
+  let worldPos = v0.worldPos * b.x + v1.worldPos * b.y + v2.worldPos * b.z;
+  let localPos = v0.localPos * b.x + v1.localPos * b.y + v2.localPos * b.z;
+  let baseN    = normalize(v0.worldNormal * b.x + v1.worldNormal * b.y + v2.worldNormal * b.z);
+  let cavity   = v0.cavity * b.x + v1.cavity * b.y + v2.cavity * b.z;
+  let sunDir   = normalize(clight.sunDirAndShadow.xyz);
+
+  let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
+  let sunVis = sampleCanyonShadowPCF(worldPos, baseN, sunDir, clipPos.xy);
+
+  var N = baseN;
+  var albedo = vec3<f32>(0.35);
+  var roughness = 0.78;
+  var matAo = 1.0;
+  let themeId = i32(round(clight.themeParams.x));
+
+  if (hasUvs) {
+    let uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
+    let dUvDx = clamp(v0.uv * db_dx.x + v1.uv * db_dx.y + v2.uv * db_dx.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+    let dUvDy = clamp(v0.uv * db_dy.x + v1.uv * db_dy.y + v2.uv * db_dy.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+    let dWpDx = v0.worldPos * db_dx.x + v1.worldPos * db_dx.y + v2.worldPos * db_dx.z;
+    let dWpDy = v0.worldPos * db_dy.x + v1.worldPos * db_dy.y + v2.worldPos * db_dy.z;
+
+    let uvDiffSrgb = textureSampleGrad(diffTex, matSampler, uv, dUvDx, dUvDy).rgb;
+    let uvNorRaw   = textureSampleGrad(norTex, matSampler, uv, dUvDx, dUvDy).xyz * 2.0 - 1.0;
+    let uvArm      = textureSampleGrad(armTex, matSampler, uv, dUvDx, dUvDy).rgb;
+
+    let baseDiff = pow(uvDiffSrgb, vec3<f32>(2.2));
+    let instVar = mix(0.88, 1.12, inst.instInfo.y);
+    albedo = baseDiff * ru.matTintAndScale.xyz * instVar;
+    N = perturbNormalCotangentAnalytic(
+      baseN,
+      dWpDx,
+      dWpDy,
+      dUvDx,
+      dUvDy,
+      normalize(vec3<f32>(uvNorRaw.xy * 1.15, max(uvNorRaw.z, 0.2)))
+    );
+    matAo = mix(0.45, 1.0, uvArm.r);
+    roughness = clamp(uvArm.g * ru.matExtra.x, 0.20, 0.95);
+
+    if (themeId == 1) {
+      let snowMask = smoothstep(0.54, 0.86, clamp(N.y, 0.0, 1.0)) * smoothstep(1.4, 3.8, worldPos.y);
+      let snowDrift = 0.78 + 0.22 * vnoise2(worldPos.xz * 0.28);
+      albedo = mix(albedo, vec3<f32>(0.74, 0.84, 0.94) * snowDrift, snowMask * 0.86);
+      roughness = mix(roughness, 0.48, snowMask * 0.75);
+      let wetZone = smoothstep(2.4, 0.15, worldPos.y);
+      albedo *= mix(1.0, 0.48, wetZone);
+      roughness = mix(roughness, 0.16, wetZone * 0.82);
+    } else if (themeId == 2) {
+      let mossNoise = 0.72 + 0.28 * vnoise2(worldPos.xz * 0.42);
+      let mossMask = smoothstep(0.42, 0.82, clamp(N.y, 0.0, 1.0)) * mossNoise;
+      albedo = mix(albedo, vec3<f32>(0.055, 0.165, 0.038), mossMask * 0.62);
+      let dampZone = smoothstep(2.0, 0.1, worldPos.y);
+      albedo *= mix(1.0, 0.62, dampZone);
+      roughness = clamp(mix(roughness * 0.78, 0.20, dampZone * 0.75), 0.16, 0.90);
+    } else {
+      let sandDust = smoothstep(0.58, 0.92, clamp(N.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.42, 0.24, 0.13), sandDust * 0.26);
+    }
+  } else {
+    let wAbs = pow(abs(baseN), vec3<f32>(4.0));
+    let wSum = wAbs / max(wAbs.x + wAbs.y + wAbs.z, 1e-4);
+    let ts = ru.matTintAndScale.w;
+    let dLpDx = clamp((v0.localPos * db_dx.x + v1.localPos * db_dx.y + v2.localPos * db_dx.z) * ts, vec3<f32>(-0.25), vec3<f32>(0.25));
+    let dLpDy = clamp((v0.localPos * db_dy.x + v1.localPos * db_dy.y + v2.localPos * db_dy.z) * ts, vec3<f32>(-0.25), vec3<f32>(0.25));
+
+    let txD = textureSampleGrad(diffTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).rgb;
+    let tyD = textureSampleGrad(diffTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).rgb;
+    let tzD = textureSampleGrad(diffTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).rgb;
+    let triDiffSrgb = txD * wSum.x + tyD * wSum.y + tzD * wSum.z;
+    let txN = textureSampleGrad(norTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).xyz * 2.0 - 1.0;
+    let tyN = textureSampleGrad(norTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).xyz * 2.0 - 1.0;
+    let tzN = textureSampleGrad(norTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).xyz * 2.0 - 1.0;
+    let triPerturb = vec3<f32>(tyN.x * wSum.y + tzN.x * wSum.z, txN.y * wSum.x + tzN.y * wSum.z, txN.x * wSum.x + tyN.y * wSum.y);
+
+    let stoneGrain = pow(triDiffSrgb, vec3<f32>(2.2));
+    let cavPow = pow(clamp(cavity, 0.0, 1.0), 1.35);
+    if (themeId == 1) {
+      let darkCrevice = vec3<f32>(0.05, 0.09, 0.13);
+      let carvedMarble = stoneGrain * ru.matTintAndScale.xyz * 1.48;
+      let frostEdge = vec3<f32>(0.68, 0.82, 0.92) * ru.matTintAndScale.xyz;
+      albedo = mix(darkCrevice, carvedMarble, smoothstep(0.08, 0.62, cavPow));
+      albedo = mix(albedo, frostEdge, smoothstep(0.65, 0.96, cavity) * 0.45);
+      let rimeMask = smoothstep(0.52, 0.90, clamp(baseN.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.76, 0.87, 0.96), rimeMask * 0.54);
+      N = normalize(baseN + triPerturb * 0.22);
+      matAo = mix(0.24, 1.0, cavPow);
+      roughness = clamp(ru.matExtra.x - 0.28 * smoothstep(0.52, 0.95, cavity), 0.18, 0.78);
+    } else if (themeId == 2) {
+      let darkCrevice = vec3<f32>(0.032, 0.052, 0.038);
+      let carvedStone = stoneGrain * ru.matTintAndScale.xyz * 1.52;
+      let wornBronze = vec3<f32>(0.34, 0.44, 0.34) * ru.matTintAndScale.xyz;
+      albedo = mix(darkCrevice, carvedStone, smoothstep(0.08, 0.65, cavPow));
+      albedo = mix(albedo, wornBronze, smoothstep(0.66, 0.95, cavity) * 0.44);
+      let mossCap = smoothstep(0.46, 0.86, clamp(baseN.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.055, 0.18, 0.042), mossCap * 0.56);
+      N = normalize(baseN + triPerturb * 0.28);
+      matAo = mix(0.20, 1.0, cavPow);
+      roughness = clamp(ru.matExtra.x - 0.24 * smoothstep(0.50, 0.92, cavity), 0.22, 0.82);
+    } else {
+      let darkCrevice = vec3<f32>(0.08, 0.055, 0.042);
+      let carvedStone = stoneGrain * ru.matTintAndScale.xyz * 1.55;
+      let wornEdge = vec3<f32>(0.58, 0.44, 0.30) * ru.matTintAndScale.xyz;
+      albedo = mix(darkCrevice, carvedStone, smoothstep(0.08, 0.65, cavPow));
+      albedo = mix(albedo, wornEdge, smoothstep(0.68, 0.96, cavity) * 0.42);
+      let dustMask = smoothstep(0.55, 0.92, clamp(baseN.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.46, 0.27, 0.15), dustMask * 0.28);
+      N = normalize(baseN + triPerturb * 0.26);
+      matAo = mix(0.22, 1.0, cavPow);
+      roughness = clamp(ru.matExtra.x - 0.22 * smoothstep(0.55, 0.95, cavity), 0.28, 0.88);
+    }
+  }
+
+  let dNDx = v0.worldNormal * db_dx.x + v1.worldNormal * db_dx.y + v2.worldNormal * db_dx.z;
+  let dNDy = v0.worldNormal * db_dy.x + v1.worldNormal * db_dy.y + v2.worldNormal * db_dy.z;
+  let normVar = 0.24 * (dot(dNDx, dNDx) + dot(dNDy, dNDy));
+  let aoCombined = clamp(gtao * matAo, 0.08, 1.0);
+  let litHdr = shadeCanyonSurfaceCore(worldPos, N, albedo, roughness, aoCombined, sunVis, normVar);
+
+  if (visMode == 0u) {
+    return vec4<f32>(max(litHdr, vec3<f32>(0.0)), 1.0);
+  }
+
+  let ndl = (0.30 + 0.70 * max(dot(baseN, sunDir), 0.0)) * mix(0.45, 1.0, gtao);
+  let pbrSrgb = pow(acesFilm(litHdr * 1.05), vec3<f32>(1.0 / 2.2));
+  var rgb = pbrSrgb;
+
+  if (visMode == 1u) {
+    let clHashId = vis.clusterId ^ (vis.instIdx * 1664525u + ru.params1.z * 37u);
+    let h = hashU32(clHashId * 2654435761u + 17u);
+    let hue = f32(h & 0xFFFFu) / 65535.0;
+    let sat = 0.60 + 0.28 * (f32((h >> 16u) & 0xFFu) / 255.0);
+    let val = 0.74 + 0.22 * (f32((h >> 24u) & 0xFFu) / 255.0);
+    rgb = hsvToRgb(hue, sat, val) * ndl * mix(0.68, 1.05, cavity);
+  } else if (visMode == 2u) {
+    let lodLevel = cl.lodAndGroup & 0xFFu;
+    rgb = lodHeatmapColor(lodLevel) * ndl * mix(0.68, 1.05, cavity);
+  } else if (visMode == 3u) {
+    let dBary = max(abs(db_dx) + abs(db_dy), vec3<f32>(1e-5));
+    let edgeDist = smoothstep(vec3<f32>(0.0), dBary * 0.95, b);
+    let edgeFactor = 1.0 - min(min(edgeDist.x, edgeDist.y), edgeDist.z);
+    let derivMag = clamp(length(dBary) * 1.65, 0.0, 1.0);
+    let wireCol = mix(vec3<f32>(0.22, 0.94, 1.0), vec3<f32>(1.0, 0.68, 0.20), derivMag);
+    rgb = mix(pbrSrgb * 0.72, wireCol, edgeFactor * 0.78);
+  } else if (visMode == 4u) {
+    let pageId = cl.pageAndChildPage & 0xFFFFu;
+    let loadFrame = rPageLoadFrames[pageId];
+    let curFrame = ru.params0.x;
+    let age = select(1000u, curFrame - loadFrame, curFrame >= loadFrame);
+    let pulse = exp(-f32(age) / 48.0);
+    let isRoot = pageId == 0u;
+    let pageTint = select(vec3<f32>(0.12, 0.96, 1.0), vec3<f32>(0.98, 0.52, 0.14), isRoot);
+    rgb = mix(pbrSrgb * 0.68, pageTint * 1.35, clamp(pulse * 0.92 + select(0.0, 0.22, isRoot), 0.0, 1.0));
+  } else {
+    rgb = N * 0.5 + 0.5;
+  }
+  return vec4<f32>(rgb, 1.0);
 }
 
 @fragment
@@ -1205,11 +1608,16 @@ fn vs_canyon_floor(@builtin(vertex_index) vid: u32) -> FloorOut {
 
 @fragment
 fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
+  // Exact visibility guard: skip any pixel owned by virtualized geometry!
+  let visRaw = textureLoad(visTex, vec2<i32>(in.clipPos.xy), 0).r;
   let uv = in.worldPos.xz * 0.14;
   let diffSrgb = textureSample(floorDiffTex, tileSampler, uv).rgb;
   let norRaw = textureSample(floorNorTex, tileSampler, uv).xyz * 2.0 - 1.0;
   let screenUv = clamp(in.clipPos.xy / max(clight.viewportAndVis.xy, vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
   let gtao = textureSample(gtaoTex, clampSampler, screenUv).r;
+  if (visRaw != 0u) {
+    discard;
+  }
   let sunDir = normalize(clight.sunDirAndShadow.xyz);
   let themeId = i32(round(clight.themeParams.x));
   let timeSec = clight.camPosAndTime.w;
