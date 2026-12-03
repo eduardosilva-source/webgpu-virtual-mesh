@@ -100,7 +100,6 @@ export class GpuFeedbackRing {
     encoder.copyBufferToBuffer(statsBuffer, statsSrcOffset, slot.buffer, this.statsOffset, this.statsBytes);
     encoder.copyBufferToBuffer(groupRequestBuffer, 0, slot.buffer, this.reqOffset, this.reqBytes);
     encoder.copyBufferToBuffer(pageLastUsedBuffer, 0, slot.buffer, this.useOffset, this.useBytes);
-    encoder.clearBuffer(groupRequestBuffer, 0, this.reqBytes);
 
     return slotIdx;
   }

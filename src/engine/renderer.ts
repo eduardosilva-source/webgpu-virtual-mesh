@@ -1159,6 +1159,11 @@ export class VirtualMeshRenderer {
     const recordTs = querySlotIdx >= 0;
     const totalWg = Math.ceil(this.meta.header.totalClusters / 64);
 
+    // Clear per-frame group requests BEFORE Phase 1 culling so stats.requestedPages is 100% exact every frame!
+    if (this.pageRequestBuffer) {
+      encoder.clearBuffer(this.pageRequestBuffer);
+    }
+
     // 1. Phase 1 Compute: Reset + Cull/Select + Prepare Phase 2 Indirect Dispatch
     const p1Compute = encoder.beginComputePass({
       label: 'vgm-p1-cull',

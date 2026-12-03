@@ -1,6 +1,6 @@
 import { getSharedDecodePool } from './decode-pool.ts';
 import type { Vec3 } from './math.ts';
-import { decodeVzb5Batch, VZB5_MAGIC } from './meshlet-decoder.ts';
+import { decodeVgm2BatchPacked, decodeVzb5Batch, VGM2_MAGIC, VZB5_MAGIC } from './meshlet-decoder.ts';
 import type { NetworkSimulationConfig, StreamingManager, TransportMode } from './streaming-manager.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
@@ -202,7 +202,7 @@ export class MultiAssetStreamCoordinator {
       .map((it) => `${encodeURIComponent(it.member.assetId)}:${it.pageIds.join(',')}`)
       .join(';');
     const sim = this.buildSimQuery();
-    const url = `/api/batch?q=${q}&v=5${sim ? '&' + sim : ''}`;
+    const url = `/api/batch?q=${q}&v=6${sim ? '&' + sim : ''}`;
 
     try {
       const decodePool = getSharedDecodePool();
@@ -213,7 +213,7 @@ export class MultiAssetStreamCoordinator {
           extents[id] = items[i].member.streaming.meta.header.aabbExtent;
         }
         const groups = await decodePool.fetchAndDecodeVgmm(url, extents, controller.signal);
-        if (this.destroyed) return;
+        if (this.destroyed || controller.signal.aborted) return;
         for (let i = 0; i < groups.length; i++) {
           const gr = groups[i];
           const member = this.members.get(gr.assetId);
@@ -228,12 +228,36 @@ export class MultiAssetStreamCoordinator {
 
       const contentLenHeader = resp.headers.get('content-length');
       const buf = await resp.arrayBuffer();
-      if (this.destroyed) return;
+      if (this.destroyed || controller.signal.aborted) return;
 
       const totalWire = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : buf.byteLength;
       const wireBytesTotal = Number.isFinite(totalWire) ? totalWire : buf.byteLength;
 
       const dv = new DataView(buf);
+      if (buf.byteLength >= 8 && dv.getUint32(0, true) === VGM2_MAGIC) {
+        const extents: Record<string, Vec3> = {};
+        for (let i = 0; i < items.length; i++) {
+          const id = items[i].member.assetId;
+          extents[id] = items[i].member.streaming.meta.header.aabbExtent;
+        }
+        const dec = decodeVgm2BatchPacked(buf, extents, wireBytesTotal);
+        for (let i = 0; i < dec.groups.length; i++) {
+          const gr = dec.groups[i];
+          const member = this.members.get(gr.assetId);
+          if (!member) continue;
+          const cnt = gr.pageIds.length;
+          const pages = new Array(cnt);
+          for (let j = 0; j < cnt; j++) {
+            pages[j] = {
+              pageId: gr.pageIds[j],
+              payload: new Uint8Array(dec.packedBuffer, gr.byteOffsets[j], gr.byteLengths[j]),
+            };
+          }
+          member.streaming.onExternalBatchDecoded(pages, gr.wireShare, gr.rawGeomBytes);
+        }
+        return;
+      }
+
       if (buf.byteLength < 8 || dv.getUint32(0, true) !== VGMM_MAGIC) {
         throw new Error('Invalid VGMM multi-asset batch response');
       }
@@ -282,9 +306,12 @@ export class MultiAssetStreamCoordinator {
         console.warn('[multi-stream] Batch fetch error:', err);
       }
     } finally {
-      this.activeBatches.delete(batchId);
-      for (const it of items) {
-        it.member.streaming.clearExternalInFlight(it.pageIds);
+      // Only clear inFlightPages if this batch is still active (prevents an aborted batch from
+      // wiping a newer batch's inFlightPages markers and triggering duplicate re-fetches!).
+      if (this.activeBatches.delete(batchId)) {
+        for (const it of items) {
+          it.member.streaming.clearExternalInFlight(it.pageIds);
+        }
       }
       if (!this.destroyed) {
         this.pump();

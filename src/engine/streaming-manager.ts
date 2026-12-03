@@ -492,7 +492,7 @@ export class StreamingManager {
           this.meta.header.aabbExtent,
           batch.controller.signal
         );
-        if (this.destroyed) return;
+        if (this.destroyed || batch.controller.signal.aborted) return;
         this.totalWireBytes += res.wireBytes;
         this.totalNetworkBytes += res.rawBytes;
         for (let i = 0; i < res.pages.length; i++) {
@@ -509,7 +509,7 @@ export class StreamingManager {
       const contentLenHeader = resp.headers.get('content-length');
       const rawGeomHeader = resp.headers.get('x-raw-geometry-bytes');
       const buf = await resp.arrayBuffer();
-      if (this.destroyed) return;
+      if (this.destroyed || batch.controller.signal.aborted) return;
 
       const wireBytes = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : buf.byteLength;
       const rawBytes = rawGeomHeader ? Number.parseInt(rawGeomHeader, 10) : buf.byteLength;
@@ -531,8 +531,9 @@ export class StreamingManager {
         console.warn('[streaming] Batch fetch error:', err);
       }
     } finally {
-      this.activeBatches.delete(batch.id);
-      for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
+      if (this.activeBatches.delete(batch.id)) {
+        for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
+      }
       if (!this.destroyed && this.pageDemandPriorities.size > 0) {
         this.pumpNetworkQueue();
       }
@@ -552,7 +553,7 @@ export class StreamingManager {
       });
       if (!resp.ok && resp.status !== 206) throw new Error(`HTTP ${resp.status}`);
       const buf = await resp.arrayBuffer();
-      if (this.destroyed) return;
+      if (this.destroyed || batch.controller.signal.aborted) return;
 
       const decoded = decodeVmz5SinglePage(new Uint8Array(buf), this.meta.header.aabbExtent);
       this.totalWireBytes += buf.byteLength;
@@ -565,8 +566,9 @@ export class StreamingManager {
         console.warn('[streaming] Range fetch error:', err);
       }
     } finally {
-      this.activeBatches.delete(batch.id);
-      this.inFlightPages.delete(pageId);
+      if (this.activeBatches.delete(batch.id)) {
+        this.inFlightPages.delete(pageId);
+      }
       if (!this.destroyed && this.pageDemandPriorities.size > 0) {
         this.pumpNetworkQueue();
       }

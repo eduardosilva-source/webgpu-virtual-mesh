@@ -1,5 +1,11 @@
 import type { Vec3 } from './math.ts';
-import { decodeVzb5BatchInto, measureVzb5DecodedBytes, VZB5_MAGIC } from './meshlet-decoder.ts';
+import {
+  decodeVgm2BatchPacked,
+  decodeVzb5BatchInto,
+  measureVzb5DecodedBytes,
+  VGM2_MAGIC,
+  VZB5_MAGIC,
+} from './meshlet-decoder.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
 
@@ -130,8 +136,25 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
       return;
     }
 
-    // VGMM multi-asset coalesced batch: parse all sub-batches & decode every VZB5 off-thread!
+    // VGM2 global cross-asset SoA batch (or legacy VGMM per-asset batch): decode off-thread into ONE packedBuffer!
     const dv = new DataView(buf);
+    if (buf.byteLength >= 8 && dv.getUint32(0, true) === VGM2_MAGIC) {
+      const dec = decodeVgm2BatchPacked(buf, msg.extents, wireBytes);
+      const transfers: Transferable[] = [dec.packedBuffer];
+      for (let g = 0; g < dec.groups.length; g++) {
+        const gr = dec.groups[g];
+        transfers.push(gr.pageIds.buffer, gr.byteOffsets.buffer, gr.byteLengths.buffer);
+      }
+      const res: VgmmWorkerResult = {
+        type: 'vgmm_ok',
+        jobId: msg.jobId,
+        groups: dec.groups,
+        packedBuffer: dec.packedBuffer,
+      };
+      (self as unknown as Worker).postMessage(res, transfers);
+      return;
+    }
+
     if (buf.byteLength < 8 || dv.getUint32(0, true) !== VGMM_MAGIC) {
       throw new Error('Invalid VGMM multi-asset batch response');
     }

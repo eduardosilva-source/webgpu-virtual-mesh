@@ -17,6 +17,7 @@ interface PendingJob {
   resolve: (res: DecodeWorkerResponse) => void;
   reject: (err: unknown) => void;
   cleanupAbort?: () => void;
+  aborted?: boolean;
 }
 
 export interface DecodedVzb5Fetch {
@@ -66,6 +67,7 @@ export class DecodeWorkerPool {
         this.jobs.delete(res.jobId);
         job.slot.inFlight = Math.max(0, job.slot.inFlight - 1);
         job.cleanupAbort?.();
+        if (job.aborted) return;
         if (res.type === 'err') {
           if (res.aborted) {
             job.reject(new DOMException('Aborted', 'AbortError'));
@@ -128,7 +130,11 @@ export class DecodeWorkerPool {
       const job: PendingJob = { slot, resolve, reject };
       if (signal) {
         const onAbort = () => {
+          if (job.aborted) return;
+          job.aborted = true;
+          job.cleanupAbort?.();
           slot.worker.postMessage({ type: 'abort', jobId } satisfies DecodeWorkerRequest);
+          job.reject(new DOMException('Aborted', 'AbortError'));
         };
         signal.addEventListener('abort', onAbort, { once: true });
         job.cleanupAbort = () => signal.removeEventListener('abort', onAbort);

@@ -2061,6 +2061,12 @@ export class CanyonSanctumRenderer {
     this.volCompParamF32[3] = 0.0;
     this.device.queue.writeBuffer(this.volCompParamBuf, 0, this.volCompParamF32);
 
+    // Clear per-frame group request buffers BEFORE culling so ctrl.requestedGroups is 100% exact every frame
+    // (never desynced when readback slots are busy or throttled!).
+    for (let i = 0; i < this.groups.length; i++) {
+      encoder.clearBuffer(this.groups[i].groupReqBuf);
+    }
+
     // =========================================================================
     // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
     // =========================================================================

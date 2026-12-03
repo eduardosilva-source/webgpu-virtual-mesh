@@ -1071,5 +1071,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle26-vgm2-global-soa",
+    "timestamp": "2026-12-03T12:57:29.968Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 16.39,
+      "avgResidentMB": 16.58,
+      "avgWireStreamedMB": 10.6,
+      "avgGpuTotalMs": 0.472,
+      "avgRefGpuTotalMs": 2.339,
+      "gpuSpeedupVsRef": 4.96,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 237.6,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 106,
+      "midFlightFallbackClusters": 1276,
+      "midFlightInteriorCrackPx": 9,
+      "midFlightPsnr": 20.34,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]
