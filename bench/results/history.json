@@ -2070,5 +2070,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle42-gpu-vis-resolve",
+    "timestamp": "2026-12-03T17:10:59.937Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 14.9,
+      "avgResidentMB": 15.25,
+      "avgWireStreamedMB": 9.73,
+      "avgGpuTotalMs": 0.47,
+      "avgRefGpuTotalMs": 2.269,
+      "gpuSpeedupVsRef": 4.83,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 193.6,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 120,
+      "midFlightFallbackClusters": 1273,
+      "midFlightInteriorCrackPx": 11,
+      "midFlightPsnr": 20.32,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

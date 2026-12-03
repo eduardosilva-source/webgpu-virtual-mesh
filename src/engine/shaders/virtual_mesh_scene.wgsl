@@ -66,27 +66,36 @@ struct VisibleInstCluster {
   clusterId: u32,
   pageSlot: u32,
   instAndTri: u32,      // (triCnt << 16u) | (instIdx & 0xFFFFu)
-  clusterBaseWord: u32, // slot * pageStrideWords + cl.clusterDataOff
+  dataBaseWord: u32,    // clusterBaseWord + select(3u, 5u, hasUvs)
+  h0: u32,              // minX | (minY << 16u)
+  h1: u32,              // minZ | (bx << 16u) | (by << 21u) | (bz << 26u)
+  h2Packed: u32,        // idxBits(4) | triDeltaBits(4) | vertBits(8) | triBitOff(16)
+  clusterBaseWord: u32, // base header word (used in fs_vis_tile only when hasUvs)
 };
 
 struct SceneControlBlock {
-  // Bucket 0: <= 64 tris (192 verts) -> [0 .. b0Cap)
+  // Bucket 0: <= 48 tris (144 verts) -> [0 .. b0Cap)
   b0VertexCount: u32,
   b0InstanceCount: atomic<u32>,
   b0FirstVertex: u32,
   b0FirstInstance: u32,
-  // Bucket 1: 65..96 tris (288 verts) -> [b1Base .. b2Base)
+  // Bucket 1: 49..84 tris (252 verts) -> [b1Base .. b2Base)
   b1VertexCount: u32,
   b1InstanceCount: atomic<u32>,
   b1FirstVertex: u32,
   b1FirstInstance: u32,
-  // Bucket 2: 97..128 tris (384 verts) -> [b2Base .. maxVisible)
+  // Bucket 2: 85..112 tris (336 verts) -> [b2Base .. b3Base)
   b2VertexCount: u32,
   b2InstanceCount: atomic<u32>,
   b2FirstVertex: u32,
   b2FirstInstance: u32,
+  // Bucket 3: 113..128 tris (384 verts) -> [b3Base .. maxVisible)
+  b3VertexCount: u32,
+  b3InstanceCount: atomic<u32>,
+  b3FirstVertex: u32,
+  b3FirstInstance: u32,
 
-  // GpuFrameStats at byte offset 48 (8 x u32 = 32 bytes; total 80 bytes)
+  // GpuFrameStats at byte offset 64 (8 x u32 = 32 bytes)
   visibleClusters: atomic<u32>,
   visibleTriangles: atomic<u32>,
   frustumCulled: atomic<u32>,
@@ -95,6 +104,9 @@ struct SceneControlBlock {
   requestedGroups: atomic<u32>,
   occludedCulled: atomic<u32>,
   pad1: atomic<u32>,
+
+  // 128-bit GPU instance Hi-Z visibility mask at byte offset 96 (4 x u32 = 16 bytes; total 112 bytes)
+  instHizMask: array<u32, 4>,
 };
 
 struct SceneSurface {
@@ -115,7 +127,7 @@ struct SceneSurface {
 @group(0) @binding(5) var<storage, read_write> ctrl: SceneControlBlock;
 @group(0) @binding(6) var<storage, read_write> groupRequests: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> pageLastUsed: array<u32>;
-@group(0) @binding(8) var<storage, read> cInstMvpRead: array<mat4x4<f32>>;
+@group(0) @binding(8) var<storage, read> cPagePool: array<u32>;
 @group(0) @binding(10) var<storage, read_write> cInstMvpNorm: array<mat4x4<f32>>;
 
 var<workgroup> smInstHizMask: array<atomic<u32>, 4>;
@@ -314,21 +326,26 @@ fn getVisibleInstMaxWgX(slot: u32) -> u32 {
 fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
   if (lid.x == 0u) {
     // firstInstance MUST be 0 for universal WebGPU 1.0 Core compatibility;
-    // encode bucket index in core firstVertex (0 / 512 / 1024) -> 1 unified pipeline, 0 switches!
-    ctrl.b0VertexCount = 96u;
+    // encode 4 tight buckets in core firstVertex (0 / 512 / 1024 / 1536) -> 1 unified pipeline, 0 switches!
+    ctrl.b0VertexCount = 144u;
     atomicStore(&ctrl.b0InstanceCount, 0u);
     ctrl.b0FirstVertex = 0u;
     ctrl.b0FirstInstance = 0u;
 
-    ctrl.b1VertexCount = 288u;
+    ctrl.b1VertexCount = 252u;
     atomicStore(&ctrl.b1InstanceCount, 0u);
     ctrl.b1FirstVertex = 512u;
     ctrl.b1FirstInstance = 0u;
 
-    ctrl.b2VertexCount = 384u;
+    ctrl.b2VertexCount = 336u;
     atomicStore(&ctrl.b2InstanceCount, 0u);
     ctrl.b2FirstVertex = 1024u;
     ctrl.b2FirstInstance = 0u;
+
+    ctrl.b3VertexCount = 384u;
+    atomicStore(&ctrl.b3InstanceCount, 0u);
+    ctrl.b3FirstVertex = 1536u;
+    ctrl.b3FirstInstance = 0u;
 
     atomicStore(&ctrl.visibleClusters, 0u);
     atomicStore(&ctrl.visibleTriangles, 0u);
@@ -369,14 +386,8 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
   }
 
   workgroupBarrier();
-  if (lid.x == 0u) {
-    let maskSlot = u.params1.x;
-    cInstMvpNorm[maskSlot][0] = vec4<f32>(
-      bitcast<f32>(atomicLoad(&smInstHizMask[0])),
-      bitcast<f32>(atomicLoad(&smInstHizMask[1])),
-      bitcast<f32>(atomicLoad(&smInstHizMask[2])),
-      bitcast<f32>(atomicLoad(&smInstHizMask[3]))
-    );
+  if (lid.x < 4u) {
+    ctrl.instHizMask[lid.x] = atomicLoad(&smInstHizMask[lid.x]);
   }
 }
 
@@ -393,7 +404,7 @@ fn cull_scene(
 
   // Cycle-1 wave-uniform instance Hi-Z + LOD-prefix early-outs BEFORE touching instances[] or clusters[]!
   if (visSlot < 128u) {
-    let hizWord = bitcast<u32>(cInstMvpRead[u.params1.x][0][visSlot >> 5u]);
+    let hizWord = ctrl.instHizMask[visSlot >> 5u];
     if (((hizWord >> (visSlot & 31u)) & 1u) == 0u) { return; }
   }
   if (wid.x >= getVisibleInstMaxWgX(visSlot)) { return; }
@@ -480,28 +491,59 @@ fn cull_scene(
 
   let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
   let maxVis = u.params0.w;
-  let b0Cap = maxVis >> 3u;
+  let b0Cap = maxVis >> 4u;
   let b1Base = b0Cap;
-  let b1Cap = maxVis >> 2u;
-  let b2Base = b0Cap + b1Cap;
-  let b2Cap = maxVis - b2Base;
+  let b1Cap = (maxVis * 3u) >> 4u;
+  let b2Base = maxVis >> 2u;
+  let b2Cap = (maxVis * 5u) >> 4u;
+  let b3Base = b2Base + b2Cap;
+  let b3Cap = maxVis - b3Base;
 
   var visIdx = maxVis;
-  if (triCnt <= 32u) {
+  if (triCnt <= 48u) {
     let li = atomicAdd(&ctrl.b0InstanceCount, 1u);
     if (li < b0Cap) { visIdx = li; }
-  } else if (triCnt <= 96u) {
+  } else if (triCnt <= 84u) {
     let li = atomicAdd(&ctrl.b1InstanceCount, 1u);
     if (li < b1Cap) { visIdx = b1Base + li; }
-  } else {
+  } else if (triCnt <= 112u) {
     let li = atomicAdd(&ctrl.b2InstanceCount, 1u);
     if (li < b2Cap) { visIdx = b2Base + li; }
+  } else {
+    let li = atomicAdd(&ctrl.b3InstanceCount, 1u);
+    if (li < b3Cap) { visIdx = b3Base + li; }
   }
 
   if (visIdx < maxVis) {
+    // Pre-cache cluster bitstream header ONCE per visible cluster -> eliminates 4 rPagePool loads
+    // and 1 full dependent memory latency hop across all 144-384 vertex shader invocations AND fs_vis_tile!
     let pageStrideWords = bitcast<u32>(u.aabbMinAndPageStride.w);
     let clusterBaseWord = slot * pageStrideWords + cl.clusterDataOff;
-    visibleList[visIdx] = VisibleInstCluster(cid, slot, (triCnt << 16u) | (instIdx & 0xFFFFu), clusterBaseWord);
+    let hasUvs = (u.params1.w & 1u) != 0u;
+    let h0 = cPagePool[clusterBaseWord + 0u];
+    let h1 = cPagePool[clusterBaseWord + 1u];
+    let h2 = cPagePool[clusterBaseWord + 2u];
+    var uvBits = 0u;
+    if (hasUvs) {
+      let h4 = cPagePool[clusterBaseWord + 4u];
+      uvBits = (h4 & 31u) + ((h4 >> 5u) & 31u);
+    }
+    let bx = (h1 >> 16u) & 31u;
+    let by = (h1 >> 21u) & 31u;
+    let bz = (h1 >> 26u) & 31u;
+    let vertBits = bx + by + bz + select(22u, 16u, hasUvs) + uvBits;
+    let h2Packed = (h2 & 0xFFFF00FFu) | ((vertBits & 0xFFu) << 8u);
+    let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
+    visibleList[visIdx] = VisibleInstCluster(
+      cid,
+      slot,
+      (triCnt << 16u) | (instIdx & 0xFFFFu),
+      dataBaseWord,
+      h0,
+      h1,
+      h2Packed,
+      clusterBaseWord
+    );
     if (recordStats) {
       atomicAdd(&ctrl.visibleClusters, 1u);
       atomicAdd(&ctrl.visibleTriangles, triCnt);
@@ -556,25 +598,16 @@ fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
 }
 
 // Position-only fast vertex pull for Shadow Depth & Hardware VisBuffer Raster
+// Zero header loads from rPagePool (pre-cached in 32B VisibleInstCluster -> 3 serial hops instead of 4!)
 fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f32> {
-  if (instanceIndex >= ru.params0.w) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
-
   let vis = rVisible[instanceIndex];
   let triCount = vis.instAndTri >> 16u;
   if (triIdx >= triCount) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
   let instIdx = vis.instAndTri & 0xFFFFu;
-  let hasUvs = (ru.params1.w & 1u) != 0u;
-
-  let clusterBaseWord = vis.clusterBaseWord;
-  let h0 = rPagePool[clusterBaseWord + 0u];
-  let h1 = rPagePool[clusterBaseWord + 1u];
-  let h2 = rPagePool[clusterBaseWord + 2u];
-  var uvBits = 0u;
-  if (hasUvs) {
-    let h4 = rPagePool[clusterBaseWord + 4u];
-    uvBits = (h4 & 31u) + ((h4 >> 5u) & 31u);
-  }
-  let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
+  let dataBaseWord = vis.dataBaseWord;
+  let h0 = vis.h0;
+  let h1 = vis.h1;
+  let h2p = vis.h2Packed;
 
   let minX = h0 & 0xFFFFu;
   let minY = h0 >> 16u;
@@ -582,9 +615,10 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f
   let bx = (h1 >> 16u) & 31u;
   let by = (h1 >> 21u) & 31u;
   let bz = (h1 >> 26u) & 31u;
-  let idxBits = h2 & 15u;
-  let triDeltaBits = (h2 >> 4u) & 15u;
-  let triBitOff = h2 >> 16u;
+  let idxBits = h2p & 15u;
+  let triDeltaBits = (h2p >> 4u) & 15u;
+  let vertBits = (h2p >> 8u) & 255u;
+  let triBitOff = h2p >> 16u;
 
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
@@ -595,9 +629,9 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f
   let localVert = v0 + select(0u, (tRaw >> dShift) & dMask, corner != 0u);
 
   // bx <= 15, by <= 15 -> bx + by <= 30 <= 32 ALWAYS: single 64-bit load unpacks gx & gy unconditionally,
-  // +1 tail word unpacks gz ONLY when posBits > 32! (norBits==8, cavBits==select(6,0,hasUvs) in .vgm v3)
-  let posBits = bx + by + bz;
-  let vertBits = posBits + select(22u, 16u, hasUvs) + uvBits;
+  // +1 tail word unpacks gz ONLY when posBits > 32!
+  let bxy = bx + by;
+  let posBits = bxy + bz;
   let vBitPos = localVert * vertBits;
   let pWIdx = dataBaseWord + (vBitPos >> 5u);
   let pBitOff = vBitPos & 31u;
@@ -605,7 +639,6 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f
   let pw1 = rPagePool[pWIdx + 1u];
   let pRShift = (32u - pBitOff) & 31u;
   let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
-  let bxy = bx + by;
   let gx = minX + (pLo & ((1u << bx) - 1u));
   let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
   var gzRaw = pLo >> bxy;
@@ -626,9 +659,11 @@ fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
 }
 
 fn resolveBucketBase(bucket: u32) -> u32 {
-  let b1Base = ru.params0.w >> 3u;
-  let b2Base = b1Base + (ru.params0.w >> 2u);
-  return select(select(0u, b1Base, bucket == 1u), b2Base, bucket == 2u);
+  let mv = ru.params0.w;
+  let b1Base = mv >> 4u;
+  let b2Base = mv >> 2u;
+  let b3Base = b2Base + ((mv * 5u) >> 4u);
+  return select(select(0u, b1Base, bucket == 1u), select(b2Base, b3Base, bucket == 3u), bucket >= 2u);
 }
 
 // 1. Unified Virtualized Shadow Depth Vertex Shader (bucket encoded in firstVertex 0/512/1024 -> 0 switches!)
@@ -772,8 +807,7 @@ fn sampleSceneShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>, cl
     return 0.0;
   }
   let biasPos = worldPos + N * 0.14 + sunDir * 0.10;
-  let sc = clight.shadowViewProj * vec4<f32>(biasPos, 1.0);
-  let ndc = sc.xyz / max(sc.w, 1e-5);
+  let ndc = (clight.shadowViewProj * vec4<f32>(biasPos, 1.0)).xyz;
   let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let inBox = smoothstep(0.0, 0.06, suv.x) * smoothstep(1.0, 0.94, suv.x) *
               smoothstep(0.0, 0.06, suv.y) * smoothstep(1.0, 0.94, suv.y) *
@@ -860,53 +894,66 @@ struct TriVertAttr {
   cavity: f32,
 };
 
+// Contiguous 3-word bitstream vertex decoder (cuts rPagePool loads per vertex from 6 -> 3 and eliminates all FP divs!)
 fn decodeSingleClusterVert(
   dataBaseWord: u32,
   localVert: u32,
   vertBits: u32,
   minX: u32, minY: u32, minZ: u32,
   bx: u32, by: u32, bz: u32,
-  norBits: u32, cavBits: u32,
   hasUvs: bool, minU: u32, minV: u32, bu: u32, bv: u32
 ) -> TriVertAttr {
-  var vBitPos = localVert * vertBits;
-  let posBits = bx + by + bz;
+  let vBitPos = localVert * vertBits;
   let pWIdx = dataBaseWord + (vBitPos >> 5u);
   let pBitOff = vBitPos & 31u;
-  let pw0 = rPagePool[pWIdx];
-  let pw1 = rPagePool[pWIdx + 1u];
-  let pRShift = (32u - pBitOff) & 31u;
-  let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
+  let w0 = rPagePool[pWIdx];
+  let w1 = rPagePool[pWIdx + 1u];
+  let w2 = rPagePool[pWIdx + 2u];
+  var w3 = 0u;
+  if (pBitOff + vertBits > 96u) {
+    w3 = rPagePool[pWIdx + 3u];
+  }
+  let rShift = (32u - pBitOff) & 31u;
+  let nzOff = pBitOff != 0u;
+  let q0 = (w0 >> pBitOff) | select(0u, w1 << rShift, nzOff);
+  let q1 = (w1 >> pBitOff) | select(0u, w2 << rShift, nzOff);
+  let q2 = (w2 >> pBitOff) | select(0u, w3 << rShift, nzOff);
+
   let bxy = bx + by;
-  let gx = minX + (pLo & ((1u << bx) - 1u));
-  let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
-  var gzRaw = pLo >> bxy;
+  let posBits = bxy + bz;
+  let gx = minX + (q0 & ((1u << bx) - 1u));
+  let gy = minY + ((q0 >> bx) & ((1u << by) - 1u));
+  var gzRaw = q0 >> bxy;
   if (posBits > 32u) {
-    let pw2 = rPagePool[pWIdx + 2u];
-    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
-    gzRaw = gzRaw | (pHi << (32u - bxy));
+    gzRaw = gzRaw | (q1 << (32u - bxy));
   }
   let gz = minZ + (gzRaw & ((1u << bz) - 1u));
-  vBitPos += posBits;
 
-  let ncBits = 2u * norBits + cavBits;
-  let ncRaw = readPoolU32(dataBaseWord, vBitPos);
-  vBitPos += ncBits;
-  let nMask = (1u << norBits) - 1u;
-  let nxQ = ncRaw & nMask;
-  let nyQ = (ncRaw >> norBits) & nMask;
-  let nBias = f32(1u << (norBits - 1u));
-  let nScale = nBias - 1.0;
-  let localN = decodeOctNormal((f32(nxQ) - nBias) / nScale, (f32(nyQ) - nBias) / nScale);
-
-  var cavity = 1.0;
-  if (cavBits > 0u) {
-    let cavMax = f32((1u << cavBits) - 1u);
-    cavity = f32((ncRaw >> (2u * norBits)) & ((1u << cavBits) - 1u)) / cavMax;
+  var ncRaw: u32;
+  if (posBits < 32u) {
+    ncRaw = (q0 >> posBits) | select(0u, q1 << ((32u - posBits) & 31u), posBits != 0u);
+  } else {
+    let ps = posBits - 32u;
+    ncRaw = (q1 >> ps) | select(0u, q2 << ((32u - ps) & 31u), ps != 0u);
   }
+  let nxQ = ncRaw & 0xFFu;
+  let nyQ = (ncRaw >> 8u) & 0xFFu;
+  let localN = decodeOctNormal(
+    f32(nxQ) * (1.0 / 127.0) - (128.0 / 127.0),
+    f32(nyQ) * (1.0 / 127.0) - (128.0 / 127.0)
+  );
+  let cavity = select(f32((ncRaw >> 16u) & 63u) * (1.0 / 63.0), 1.0, hasUvs);
+
   var uv = vec2<f32>(0.0);
   if (hasUvs) {
-    let uvRaw = readPoolU32(dataBaseWord, vBitPos);
+    let uvOff = posBits + 16u;
+    var uvRaw: u32;
+    if (uvOff < 32u) {
+      uvRaw = (q0 >> uvOff) | (q1 << (32u - uvOff));
+    } else {
+      let us = uvOff - 32u;
+      uvRaw = (q1 >> us) | select(0u, q2 << ((32u - us) & 31u), us != 0u);
+    }
     let uQ = i32(minU + (uvRaw & ((1u << bu) - 1u))) - 32768;
     let vQ = i32(minV + ((uvRaw >> bu) & ((1u << bv) - 1u))) - 32768;
     uv = vec2<f32>(f32(uQ), f32(vQ)) * (1.0 / 2048.0);
@@ -974,23 +1021,22 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let hasUvs = (ru.params1.w & 1u) != 0u;
   let visMode = ru.params0.y;
 
-  let clusterBaseWord = vis.clusterBaseWord;
-  let h0 = rPagePool[clusterBaseWord + 0u];
-  let h1 = rPagePool[clusterBaseWord + 1u];
-  let h2 = rPagePool[clusterBaseWord + 2u];
+  let dataBaseWord = vis.dataBaseWord;
+  let h0 = vis.h0;
+  let h1 = vis.h1;
+  let h2p = vis.h2Packed;
   var minU = 0u;
   var minV = 0u;
   var bu = 0u;
   var bv = 0u;
   if (hasUvs) {
-    let h3 = rPagePool[clusterBaseWord + 3u];
-    let h4 = rPagePool[clusterBaseWord + 4u];
+    let h3 = rPagePool[vis.clusterBaseWord + 3u];
+    let h4 = rPagePool[vis.clusterBaseWord + 4u];
     minU = h3 & 0xFFFFu;
     minV = h3 >> 16u;
     bu = h4 & 31u;
     bv = (h4 >> 5u) & 31u;
   }
-  let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
 
   let minX = h0 & 0xFFFFu;
   let minY = h0 >> 16u;
@@ -998,11 +1044,10 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let bx = (h1 >> 16u) & 31u;
   let by = (h1 >> 21u) & 31u;
   let bz = (h1 >> 26u) & 31u;
-  let idxBits = h2 & 15u;
-  let triDeltaBits = (h2 >> 4u) & 15u;
-  let norBits = (h2 >> 8u) & 15u;
-  let cavBits = (h2 >> 12u) & 15u;
-  let triBitOff = h2 >> 16u;
+  let idxBits = h2p & 15u;
+  let triDeltaBits = (h2p >> 4u) & 15u;
+  let vertBits = (h2p >> 8u) & 255u;
+  let triBitOff = h2p >> 16u;
 
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
@@ -1012,10 +1057,9 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let i1 = i0 + ((tRaw >> idxBits) & dMask);
   let i2 = i0 + ((tRaw >> (idxBits + triDeltaBits)) & dMask);
 
-  let vertBits = bx + by + bz + 2u * norBits + cavBits + bu + bv;
-  let v0 = decodeSingleClusterVert(dataBaseWord, i0, vertBits, minX, minY, minZ, bx, by, bz, norBits, cavBits, hasUvs, minU, minV, bu, bv);
-  let v1 = decodeSingleClusterVert(dataBaseWord, i1, vertBits, minX, minY, minZ, bx, by, bz, norBits, cavBits, hasUvs, minU, minV, bu, bv);
-  let v2 = decodeSingleClusterVert(dataBaseWord, i2, vertBits, minX, minY, minZ, bx, by, bz, norBits, cavBits, hasUvs, minU, minV, bu, bv);
+  let v0 = decodeSingleClusterVert(dataBaseWord, i0, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
+  let v1 = decodeSingleClusterVert(dataBaseWord, i1, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
+  let v2 = decodeSingleClusterVert(dataBaseWord, i2, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
 
   let c0 = mvpQ * vec4<f32>(v0.qPos, 1.0);
   let c1 = mvpQ * vec4<f32>(v1.qPos, 1.0);

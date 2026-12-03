@@ -94,44 +94,55 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p23 = params.invProj[2][3];
   let p33 = params.invProj[3][3];
   let fullSizeF = vec2<f32>(fullSize);
-  let fullMax = fullSize - vec2<i32>(1);
+  let baseNdc = uv * ndcScale + ndcBias;
+  let basePx = uv * fullSizeF;
 
-  // 3 opposite-pair slices (= 6 exact 60-degree directions): shares dir & stepRad across +dir/-dir!
+  // 3 opposite-pair slices (= 6 exact 60-degree directions): pre-scales dir to pixel & NDC deltas once per slice!
   var rotX = cos(baseAngle);
   var rotY = sin(baseAngle);
   var occSum = 0.0;
   for (var siSlice = 0; siSlice < 3; siSlice = siSlice + 1) {
-    let dir = vec2<f32>(rotX, rotY * aspect);
+    let dirRad = vec2<f32>(rotX, rotY * aspect) * maxUvRad;
+    let dirPx = dirRad * fullSizeF;
+    let dirNdc = dirRad * ndcScale;
     var maxSinP = 0.0;
     var maxSinN = 0.0;
     for (var si = 1; si <= 4; si = si + 1) {
       let stepFrac = (f32(si) - 0.35 + jitter * 0.45) * 0.25;
-      let deltaUv = dir * (maxUvRad * stepFrac * stepFrac);
+      let s2 = stepFrac * stepFrac;
+      let dPx = dirPx * s2;
+      let dNdc = dirNdc * s2;
 
-      let sUvP = uv + deltaUv;
-      if (sUvP.x >= 0.001 && sUvP.x <= 0.999 && sUvP.y >= 0.001 && sUvP.y <= 0.999) {
-        let sd = textureLoad(depthTex, clamp(vec2<i32>(sUvP * fullSizeF), vec2<i32>(0), fullMax), 0);
+      let pxP = basePx + dPx;
+      if (pxP.x >= 0.0 && pxP.x < fullSizeF.x && pxP.y >= 0.0 && pxP.y < fullSizeF.y) {
+        let sd = textureLoad(depthTex, vec2<i32>(pxP), 0);
         if (sd < 0.99999) {
           let invW = 1.0 / max(p23 * sd + p33, 1e-6);
-          let diff = vec3<f32>((sUvP * ndcScale + ndcBias) * invW, -invW) - P;
+          let diff = vec3<f32>((baseNdc + dNdc) * invW, -invW) - P;
           let d2 = dot(diff, diff);
           if (d2 > 0.0004 && d2 < maxR2) {
-            let sinH = dot(diff, N) * inverseSqrt(d2);
-            maxSinP = max(maxSinP, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+            let nd = dot(diff, N);
+            if (nd > 0.0) {
+              let sinH = nd * inverseSqrt(d2);
+              maxSinP = max(maxSinP, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+            }
           }
         }
       }
 
-      let sUvN = uv - deltaUv;
-      if (sUvN.x >= 0.001 && sUvN.x <= 0.999 && sUvN.y >= 0.001 && sUvN.y <= 0.999) {
-        let sd = textureLoad(depthTex, clamp(vec2<i32>(sUvN * fullSizeF), vec2<i32>(0), fullMax), 0);
+      let pxN = basePx - dPx;
+      if (pxN.x >= 0.0 && pxN.x < fullSizeF.x && pxN.y >= 0.0 && pxN.y < fullSizeF.y) {
+        let sd = textureLoad(depthTex, vec2<i32>(pxN), 0);
         if (sd < 0.99999) {
           let invW = 1.0 / max(p23 * sd + p33, 1e-6);
-          let diff = vec3<f32>((sUvN * ndcScale + ndcBias) * invW, -invW) - P;
+          let diff = vec3<f32>((baseNdc - dNdc) * invW, -invW) - P;
           let d2 = dot(diff, diff);
           if (d2 > 0.0004 && d2 < maxR2) {
-            let sinH = dot(diff, N) * inverseSqrt(d2);
-            maxSinN = max(maxSinN, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+            let nd = dot(diff, N);
+            if (nd > 0.0) {
+              let sinH = nd * inverseSqrt(d2);
+              maxSinN = max(maxSinN, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+            }
           }
         }
       }
