@@ -278,6 +278,11 @@ export class CanyonSanctumRenderer {
 
   // Scratch math matrices & Hi-Z temporal camera history
   private shadowPlanes = new Float32Array(24);
+  private lastShadowVP = new Float32Array(16);
+  private lastShadowFocus: Vec3 = [1e6, 1e6, 1e6];
+  private lastShadowHalfExt = 0;
+  private lastShadowFrame = -100;
+  private shadowDirty = true;
   private invProjMat = new Float32Array(16);
   private invFrozenVP = new Float32Array(16);
   private prevViewMat = new Float32Array(16);
@@ -812,8 +817,14 @@ export class CanyonSanctumRenderer {
           meta.clusterMetaBytes.byteLength
         );
 
-        // Pack full 3D mat4 model + mat4 inverse-transpose normal + vec4 meta (36 floats = 144 B / inst)
-        const instF32 = new Float32Array(list.length * 36);
+        // Pack full 3D mat4 model + mat4 normal + vec4 meta + vec4 worldSphere (40 floats = 160 B / inst)
+        const instF32 = new Float32Array(list.length * 40);
+        const aMin = meta.header.aabbMin;
+        const aMax = meta.header.aabbMax;
+        const lcx = 0.5 * (aMin[0] + aMax[0]);
+        const lcy = 0.5 * (aMin[1] + aMax[1]);
+        const lcz = 0.5 * (aMin[2] + aMax[2]);
+        const lRad = 0.5 * Math.hypot(aMax[0] - aMin[0], aMax[1] - aMin[1], aMax[2] - aMin[2]);
         for (let i = 0; i < list.length; i++) {
           const it = list[i];
           const m = buildInstanceMat4(it.pos, it.rot, it.scale);
@@ -821,12 +832,20 @@ export class CanyonSanctumRenderer {
           const maxScale = Math.max(Math.abs(it.scale[0]), Math.abs(it.scale[1]), Math.abs(it.scale[2]));
           // Deterministic per-instance warm geological albedo variation in [0, 1]
           const tintVar = (((i * 2654435761) >>> 16) & 0xffff) / 65535;
-          instF32.set(m, i * 36);
-          instF32.set(nm, i * 36 + 16);
-          instF32[i * 36 + 32] = maxScale;
-          instF32[i * 36 + 33] = tintVar;
-          instF32[i * 36 + 34] = 0;
-          instF32[i * 36 + 35] = 0;
+          const wcx = m[0] * lcx + m[4] * lcy + m[8] * lcz + m[12];
+          const wcy = m[1] * lcx + m[5] * lcy + m[9] * lcz + m[13];
+          const wcz = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
+          const off = i * 40;
+          instF32.set(m, off);
+          instF32.set(nm, off + 16);
+          instF32[off + 32] = maxScale;
+          instF32[off + 33] = tintVar;
+          instF32[off + 34] = 0;
+          instF32[off + 35] = 0;
+          instF32[off + 36] = wcx;
+          instF32[off + 37] = wcy;
+          instF32[off + 38] = wcz;
+          instF32[off + 39] = lRad * maxScale * 1.04;
         }
         const instancesBuf = this.device.createBuffer({
           label: `canyon-inst-${spec.id}`,
@@ -940,6 +959,7 @@ export class CanyonSanctumRenderer {
 
     this.loaded = true;
     this.frameIndex = 0;
+    this.shadowDirty = true;
     this.steadyStateBytesWindow = [];
   }
 
@@ -1246,11 +1266,13 @@ export class CanyonSanctumRenderer {
       this.streamCoord.register(g.spec.id, g.streaming);
       this.bindAssetGroup(g);
     }
+    this.shadowDirty = true;
   }
 
   resetPoolsToRoot(): void {
     this.streamCoord.abortAll();
     this.cameraMovingFrames = 24;
+    this.shadowDirty = true;
     for (const g of this.groups) {
       g.streaming.resetCountersAndAbort();
       g.feedback.clearLatest();
@@ -1289,6 +1311,7 @@ export class CanyonSanctumRenderer {
     }
     this.freeFlyVel = [0, 0, 0];
     this.prevHizValid = false;
+    this.shadowDirty = true;
     this.notifyCameraChanged();
   }
 
@@ -1549,7 +1572,20 @@ export class CanyonSanctumRenderer {
     const cullPlanes = useFrozen ? this.frozenFrustumPlanes : camera.frustumPlanes;
     const projScale = useFrozen ? this.frozenProjScale : camera.getProjScale(height);
 
-    // Adaptive shadow frustum tailored per showcase world
+    // Flush ready page installs FIRST so we know whether shadow geometry changed this frame!
+    let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES + VOL_COMP_PARAM_BYTES;
+    let totalPagesInstalled = 0;
+    this.streamCoord.transportMode = settings.transportMode;
+    this.streamCoord.netSim = settings.netSim;
+    for (const g of this.groups) {
+      g.streaming.transportMode = settings.transportMode;
+      g.streaming.netSim = settings.netSim;
+      const up = g.streaming.flushReadyInstalls(this.frameIndex);
+      uploadedBytes += up.bytesUploaded;
+      totalPagesInstalled += up.pagesInstalled;
+    }
+
+    // Adaptive shadow frustum tailored per showcase world (snapped to world-texel grid -> zero shadow shimmer!)
     const inValley = Math.max(0, Math.min(1, (-camera.eyePos[2] - 18.0) / 36.0));
     let shadowHalfExt = 52.0 + inValley * 76.0;
     let shadowDepthRange = 280.0 + inValley * 180.0;
@@ -1570,16 +1606,46 @@ export class CanyonSanctumRenderer {
         camera.target[2] * 0.55 + camera.eyePos[2] * 0.45,
       ];
     }
-    const shadowVP = computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, shadowDepthRange);
-    extractFrustumPlanesWebGPU(this.shadowPlanes, shadowVP);
-
-    // Shadow ortho camera eye + equivalent texel-space projScale
-    const shadowEye: Vec3 = [
-      shadowFocus[0] + sunDir[0] * (shadowDepthRange * 0.5),
-      shadowFocus[1] + sunDir[1] * (shadowDepthRange * 0.5),
-      shadowFocus[2] + sunDir[2] * (shadowDepthRange * 0.5),
+    // Snap shadow focus & half-extent to coarse world-space increments so shadow edges stay razor-locked!
+    const snapStep = Math.max(0.5, (2.0 * shadowHalfExt) / 256.0);
+    shadowFocus = [
+      Math.round(shadowFocus[0] / snapStep) * snapStep,
+      Math.round(shadowFocus[1] / snapStep) * snapStep,
+      Math.round(shadowFocus[2] / snapStep) * snapStep,
     ];
-    const shadowProjScale = (SHADOW_MAP_SIZE / (2.0 * shadowHalfExt)) * (shadowDepthRange * 0.5);
+    shadowHalfExt = Math.round(shadowHalfExt / 4.0) * 4.0;
+
+    const shadowMovedDist = Math.hypot(
+      shadowFocus[0] - this.lastShadowFocus[0],
+      shadowFocus[1] - this.lastShadowFocus[1],
+      shadowFocus[2] - this.lastShadowFocus[2]
+    );
+    const shouldUpdateShadow =
+      this.shadowDirty ||
+      totalPagesInstalled > 0 ||
+      this.frameIndex <= 2 ||
+      ((shadowMovedDist >= 2.5 || Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
+        this.frameIndex - this.lastShadowFrame >= 2);
+
+    let activeShadowVP: Float32Array = this.lastShadowVP;
+    let shadowEye: Vec3 = [0, 100, 0];
+    let shadowProjScale = 1000;
+    if (shouldUpdateShadow) {
+      const freshShadowVP = computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, shadowDepthRange);
+      this.lastShadowVP.set(freshShadowVP);
+      this.lastShadowFocus = shadowFocus;
+      this.lastShadowHalfExt = shadowHalfExt;
+      this.lastShadowFrame = this.frameIndex;
+      this.shadowDirty = false;
+      activeShadowVP = this.lastShadowVP;
+      extractFrustumPlanesWebGPU(this.shadowPlanes, activeShadowVP);
+      shadowEye = [
+        shadowFocus[0] + sunDir[0] * (shadowDepthRange * 0.5),
+        shadowFocus[1] + sunDir[1] * (shadowDepthRange * 0.5),
+        shadowFocus[2] + sunDir[2] * (shadowDepthRange * 0.5),
+      ];
+      shadowProjScale = (SHADOW_MAP_SIZE / (2.0 * shadowHalfExt)) * (shadowDepthRange * 0.5);
+    }
 
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
     const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
@@ -1589,11 +1655,11 @@ export class CanyonSanctumRenderer {
       (useHiZ ? 16 : 0) |
       (waitingHizWarmup ? 32 : 0);
 
-    // Update shared lighting uniform buffer
+    // Update shared lighting uniform buffer (always uses activeShadowVP matching cached shadowMapTex!)
     const lf = this.lightUniformF32;
     lf.set(camera.viewProjMatrix, 0);
     lf.set(camera.invViewProjMatrix, 16);
-    lf.set(shadowVP, 32);
+    lf.set(activeShadowVP, 32);
     lf[48] = camera.eyePos[0]; lf[49] = camera.eyePos[1]; lf[50] = camera.eyePos[2]; lf[51] = timeSec;
     lf[52] = sunDir[0]; lf[53] = sunDir[1]; lf[54] = sunDir[2]; lf[55] = 1.0 / SHADOW_MAP_SIZE;
     lf[56] = width; lf[57] = height; lf[58] = settings.visMode; lf[59] = 1.0;
@@ -1618,7 +1684,7 @@ export class CanyonSanctumRenderer {
     // Update Volumetric Sunbeam uniform buffers
     const vf = this.volParamF32;
     vf.set(camera.invViewProjMatrix, 0);
-    vf.set(shadowVP, 16);
+    vf.set(activeShadowVP, 16);
     vf[32] = camera.eyePos[0]; vf[33] = camera.eyePos[1]; vf[34] = camera.eyePos[2]; vf[35] = timeSec;
     vf[36] = sunDir[0]; vf[37] = sunDir[1]; vf[38] = sunDir[2];
     const volAtten = this.scene.themeId === 0 ? 1.0 - inValley * 0.65 : 1.0;
@@ -1637,10 +1703,8 @@ export class CanyonSanctumRenderer {
     this.device.queue.writeBuffer(this.volCompParamBuf, 0, this.volCompParamF32);
 
     // =========================================================================
-    // PASS 1: GPU COMPUTE MICRO-LOD CULLING (ALL 13 ASSETS — MAIN + SHADOW!)
+    // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
     // =========================================================================
-    let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES + VOL_COMP_PARAM_BYTES;
-
     const cullPass = encoder.beginComputePass({
       label: 'canyon-cull-all',
       ...(recordTs && querySet
@@ -1654,16 +1718,11 @@ export class CanyonSanctumRenderer {
         : {}),
     });
 
-    this.streamCoord.transportMode = settings.transportMode;
-    this.streamCoord.netSim = settings.netSim;
     cullPass.setBindGroup(1, targets.computeHizBG1);
     for (const g of this.groups) {
-      g.streaming.transportMode = settings.transportMode;
-      g.streaming.netSim = settings.netSim;
-      const up = g.streaming.flushReadyInstalls(this.frameIndex);
-      uploadedBytes += up.bytesUploaded + INST_UNIFORM_BYTES * 2;
+      uploadedBytes += INST_UNIFORM_BYTES * (shouldUpdateShadow ? 2 : 1);
 
-      // Main camera cull uniforms + dispatch
+      // Main camera cull uniforms + 2D dispatch (wgX = clusters/64, wgY = instanceCount!)
       this.writeInstUniforms(
         g,
         false,
@@ -1680,38 +1739,39 @@ export class CanyonSanctumRenderer {
         targets,
         useHiZ
       );
-      // Shadow camera cull uniforms + dispatch (coarser 4.5px shadow-texel threshold, frustum only!)
-      this.writeInstUniforms(
-        g,
-        true,
-        shadowVP,
-        this.shadowPlanes,
-        shadowEye,
-        shadowEye,
-        shadowProjScale,
-        4.5,
-        this.frameIndex,
-        0,
-        1,
-        camera.near,
-        targets,
-        false
-      );
 
-      const totalWork = g.meta.header.totalClusters * g.instanceCount;
-      const wg = Math.ceil(totalWork / 64);
+      const wgX = Math.ceil(g.meta.header.totalClusters / 64);
 
       cullPass.setBindGroup(0, g.mainComputeBG);
       cullPass.setPipeline(this.resetPipeline);
       cullPass.dispatchWorkgroups(1);
       cullPass.setPipeline(this.cullPipeline);
-      cullPass.dispatchWorkgroups(wg);
+      cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
 
-      cullPass.setBindGroup(0, g.shadowComputeBG);
-      cullPass.setPipeline(this.resetPipeline);
-      cullPass.dispatchWorkgroups(1);
-      cullPass.setPipeline(this.cullPipeline);
-      cullPass.dispatchWorkgroups(wg);
+      if (shouldUpdateShadow) {
+        // Shadow camera cull uniforms + dispatch (only when shadow map is dirty/moved!)
+        this.writeInstUniforms(
+          g,
+          true,
+          activeShadowVP,
+          this.shadowPlanes,
+          shadowEye,
+          shadowEye,
+          shadowProjScale,
+          5.0,
+          this.frameIndex,
+          0,
+          1,
+          camera.near,
+          targets,
+          false
+        );
+        cullPass.setBindGroup(0, g.shadowComputeBG);
+        cullPass.setPipeline(this.resetPipeline);
+        cullPass.dispatchWorkgroups(1);
+        cullPass.setPipeline(this.cullPipeline);
+        cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
+      }
     }
     cullPass.end();
 
@@ -1720,36 +1780,38 @@ export class CanyonSanctumRenderer {
     if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
 
     // =========================================================================
-    // PASS 2: 2048x2048 VIRTUALIZED SUN SHADOW MAP PASS
+    // PASS 2: 2048x2048 VIRTUALIZED SUN SHADOW MAP PASS (SKIPPED WHEN CACHED!)
     // =========================================================================
     let tsMask = 0;
     if (recordTs && querySet) tsMask |= 1; // bit 0: cull [0..1]
-    const shadowPass = encoder.beginRenderPass({
-      label: 'canyon-shadow-pass',
-      colorAttachments: [],
-      depthStencilAttachment: {
-        view: this.shadowMapView,
-        depthClearValue: 1.0,
-        depthLoadOp: 'clear',
-        depthStoreOp: 'store',
-      },
-      ...(recordTs && querySet
-        ? {
-            timestampWrites: {
-              querySet,
-              beginningOfPassWriteIndex: 6,
-              endOfPassWriteIndex: 7,
-            },
-          }
-        : {}),
-    });
-    if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
-    shadowPass.setPipeline(this.shadowDepthPipeline);
-    for (const g of this.groups) {
-      shadowPass.setBindGroup(0, g.shadowRenderBG);
-      shadowPass.drawIndirect(g.shadowCtrlBuf, 0);
+    if (shouldUpdateShadow) {
+      const shadowPass = encoder.beginRenderPass({
+        label: 'canyon-shadow-pass',
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: this.shadowMapView,
+          depthClearValue: 1.0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+        ...(recordTs && querySet
+          ? {
+              timestampWrites: {
+                querySet,
+                beginningOfPassWriteIndex: 6,
+                endOfPassWriteIndex: 7,
+              },
+            }
+          : {}),
+      });
+      if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
+      shadowPass.setPipeline(this.shadowDepthPipeline);
+      for (const g of this.groups) {
+        shadowPass.setBindGroup(0, g.shadowRenderBG);
+        shadowPass.drawIndirect(g.shadowCtrlBuf, 0);
+      }
+      shadowPass.end();
     }
-    shadowPass.end();
 
     // =========================================================================
     // PASS 3: FULL-RES PRE-Z DEPTH PASS (ZERO SHADING OVERDRAW + CRISP GTAO!)

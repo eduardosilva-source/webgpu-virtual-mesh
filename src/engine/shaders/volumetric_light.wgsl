@@ -65,30 +65,31 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let phase = henyeyGreenstein(cosTheta, 0.68) * 1.55 + 0.07;
 
   let jitter = ign(in.pos.xy);
-  let numSteps: i32 = 44;
+  let numSteps: i32 = 28;
   let dt = marchDist / f32(numSteps);
+  let themeId = i32(round(vp.beamColorAndTheme.w));
+
+  // Linearized orthographic shadow-space ray marching: 2 mat4 multiplies outside the loop instead of 44 inside!
+  let sCam = (vp.shadowViewProj * vec4<f32>(vp.camPosAndTime.xyz, 1.0)).xyz;
+  let sDir = (vp.shadowViewProj * vec4<f32>(rayDir * dt, 0.0)).xyz;
+  var sPos = sCam + sDir * jitter;
+  let wStep = rayDir * dt;
+  var wp = vp.camPosAndTime.xyz + wStep * jitter;
 
   var accum = 0.0;
   for (var i: i32 = 0; i < numSteps; i = i + 1) {
-    let t = (f32(i) + jitter) * dt;
-    let wp = vp.camPosAndTime.xyz + rayDir * t;
-
-    // Test live 2048x2048 virtualized canyon shadow map unconditionally!
-    let sc = vp.shadowViewProj * vec4<f32>(wp, 1.0);
-    let ndc = sc.xyz / max(sc.w, 1e-5);
-    let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let suv = vec2<f32>(sPos.x * 0.5 + 0.5, 0.5 - sPos.y * 0.5);
     let inBox = step(0.005, suv.x) * step(suv.x, 0.995) *
                 step(0.005, suv.y) * step(suv.y, 0.995) *
-                step(0.0, ndc.z) * step(ndc.z, 1.0);
+                step(0.0, sPos.z) * step(sPos.z, 1.0);
     let lit = textureSampleCompareLevel(
       shadowMapTex,
       shadowCmpSampler,
       clamp(suv, vec2<f32>(0.002), vec2<f32>(0.998)),
-      clamp(ndc.z - 0.0008, 0.0, 1.0)
+      clamp(sPos.z - 0.0008, 0.0, 1.0)
     );
 
     let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
-    let themeId = i32(round(vp.beamColorAndTheme.w));
     var zoneBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
     if (themeId == 1) {
       // Polar mist shafts slicing cleanly through the glacial fjord sea-stacks
@@ -97,8 +98,9 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
       // Lush misty rainforest canopy shafts throughout the sunken Khmer temple courtyard
       zoneBoost = 0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z);
     }
-    let sampleLit = lit * inBox;
-    accum += sampleLit * hDens * zoneBoost * dt;
+    accum += lit * inBox * hDens * zoneBoost * dt;
+    sPos += sDir;
+    wp += wStep;
   }
 
   let beamStrength = accum * phase * vp.sunDirAndStrength.w * select(1.0, 0.0, vp.resInfo.w > 0.5);

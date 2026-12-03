@@ -53,7 +53,8 @@ struct ClusterMeta {
 struct CanyonInstance {
   model: mat4x4<f32>,
   normalMat: mat4x4<f32>,
-  instInfo: vec4<f32>, // x = maxScale, y = tintVar, z = pad, w = pad
+  instInfo: vec4<f32>,    // x = maxScale, y = tintVar, z = pad, w = pad
+  worldSphere: vec4<f32>, // xyz = world bounding center, w = conservative world radius
 };
 
 struct VisibleInstCluster {
@@ -268,12 +269,15 @@ fn reset_canyon_indirect() {
 fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let totalClusters = u.params1.z;
   let instCount = u.params1.x;
-  let totalWork = totalClusters * instCount;
-  let tid = gid.x;
-  if (tid >= totalWork) { return; }
+  let cid = gid.x;
+  let instIdx = gid.y;
+  if (cid >= totalClusters || instIdx >= instCount) { return; }
 
-  let instIdx = tid / totalClusters;
-  let cid = tid - instIdx * totalClusters;
+  let inst = instances[instIdx];
+  let flags = u.params0.z;
+  // Whole-wavefront uniform early-out: all 64 lanes share instIdx -> off-screen instances
+  // exit in 1 cycle BEFORE reading 80B ClusterMeta or pageTable!
+  if ((flags & 1u) != 0u && !sphereInFrustum(inst.worldSphere)) { return; }
 
   let cl = clusters[cid];
   let pageId = cl.pageAndChildPage & 0xFFFFu;
@@ -281,7 +285,6 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
   let isReady = (slot != PAGE_NOT_RESIDENT) && isGroupReady(ownGroupId);
   let isShadow = u.matExtra.y > 0.5;
-  let flags = u.params0.z;
   let waitingHizWarmup = (flags & 32u) != 0u;
 
   // Shadow pass skips non-resident clusters immediately; during 1-frame Hi-Z warmup,
@@ -289,7 +292,6 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lodLevel = cl.lodAndGroup & 0xFFu;
   if (!isReady && (isShadow || (waitingHizWarmup && lodLevel < 2u))) { return; }
 
-  let inst = instances[instIdx];
   let sc = inst.instInfo.x;
   let cullCamPos = u.cullCamPosAndThresh.xyz;
   let errorThreshold = u.cullCamPosAndThresh.w;
@@ -542,15 +544,76 @@ fn pullClusterVertex(vertexIndex: u32, instanceIndex: u32) -> DecodedVert {
   return dv;
 }
 
+// Position-only fast vertex pull for Shadow Depth & Pre-Z passes (skips normals, normalMat, cavity & UVs!)
+fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
+  if (instanceIndex >= ru.params0.w) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
+
+  let vis = rVisible[instanceIndex];
+  let cl = rClusters[vis.clusterId];
+  let triCount = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
+  let triIdx = vertexIndex / 3u;
+  if (triIdx >= triCount) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
+  let corner = vertexIndex - triIdx * 3u;
+  let hasUvs = (ru.params1.w & 1u) != 0u;
+
+  let pageStrideWords = bitcast<u32>(ru.aabbMinAndPageStride.w);
+  let clusterBaseWord = vis.pageSlot * pageStrideWords + cl.clusterDataOff;
+
+  let h0 = rPagePool[clusterBaseWord + 0u];
+  let h1 = rPagePool[clusterBaseWord + 1u];
+  let h2 = rPagePool[clusterBaseWord + 2u];
+  var uvBits = 0u;
+  if (hasUvs) {
+    let h4 = rPagePool[clusterBaseWord + 4u];
+    uvBits = (h4 & 31u) + ((h4 >> 5u) & 31u);
+  }
+  let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
+
+  let minX = h0 & 0xFFFFu;
+  let minY = h0 >> 16u;
+  let minZ = h1 & 0xFFFFu;
+  let bx = (h1 >> 16u) & 31u;
+  let by = (h1 >> 21u) & 31u;
+  let bz = (h1 >> 26u) & 31u;
+  let idxBits = h2 & 15u;
+  let triDeltaBits = (h2 >> 4u) & 15u;
+  let norBits = (h2 >> 8u) & 15u;
+  let cavBits = (h2 >> 12u) & 15u;
+  let triBitOff = h2 >> 16u;
+
+  let triBits = idxBits + 2u * triDeltaBits;
+  let tBitPos = triBitOff + triIdx * triBits;
+  let v0 = readPoolBits(dataBaseWord, tBitPos, idxBits);
+  var localVert = v0;
+  if (corner == 1u) {
+    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits, triDeltaBits);
+  } else if (corner == 2u) {
+    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits + triDeltaBits, triDeltaBits);
+  }
+
+  let vertBits = bx + by + bz + 2u * norBits + cavBits + uvBits;
+  var vBitPos = localVert * vertBits;
+  let gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
+  vBitPos += bx;
+  let gy = minY + readPoolBits(dataBaseWord, vBitPos, by);
+  vBitPos += by;
+  let gz = minZ + readPoolBits(dataBaseWord, vBitPos, bz);
+
+  let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);
+  let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invPosMax;
+  let localPos = ru.aabbMinAndPageStride.xyz + normPos * ru.aabbExtentAndTotalClusters.xyz;
+  let inst = rInstances[vis.instIdx];
+  let worldPos = (inst.model * vec4<f32>(localPos, 1.0)).xyz;
+  return ru.viewProj * vec4<f32>(worldPos, 1.0);
+}
+
 // 1. Depth-Only Virtualized Shadow Map & Pre-Z Vertex Shader!
 @vertex
 fn vs_canyon_depth(
   @builtin(vertex_index) vertexIndex: u32,
   @builtin(instance_index) instanceIndex: u32
 ) -> @builtin(position) vec4<f32> {
-  let dv = pullClusterVertex(vertexIndex, instanceIndex);
-  if (!dv.valid) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
-  return ru.viewProj * vec4<f32>(dv.worldPos, 1.0);
+  return pullClusterPosOnly(vertexIndex, instanceIndex);
 }
 
 struct VsOut {
@@ -740,6 +803,26 @@ fn evalWorldSky(dir: vec3<f32>, sunDir: vec3<f32>, themeId: i32, timeSec: f32) -
   return sky;
 }
 
+// Fast directional atmospheric horizon haze for distance fog (skips FBM clouds / Aurora / starfield!)
+fn evalHorizonHaze(dir: vec3<f32>, sunDir: vec3<f32>, themeId: i32) -> vec3<f32> {
+  let up = clamp(dir.y, 0.0, 1.0);
+  let sunDot = max(dot(dir, sunDir), 0.0);
+  let hFac = pow(1.0 - up, 3.4) * 0.88;
+  if (themeId == 1) {
+    let base = mix(vec3<f32>(0.008, 0.022, 0.082), vec3<f32>(0.028, 0.088, 0.215), pow(1.0 - up, 1.35));
+    let hTint = mix(vec3<f32>(0.10, 0.26, 0.44), vec3<f32>(0.58, 0.34, 0.42), pow(sunDot, 3.2) * 0.72);
+    return mix(base, hTint, hFac) + vec3<f32>(1.15, 0.62, 0.45) * pow(sunDot, 10.0) * 0.42;
+  }
+  if (themeId == 2) {
+    let base = mix(vec3<f32>(0.035, 0.135, 0.115), vec3<f32>(0.095, 0.245, 0.195), pow(1.0 - up, 1.35));
+    let hTint = mix(vec3<f32>(0.24, 0.39, 0.29), vec3<f32>(0.98, 0.90, 0.52), pow(sunDot, 2.2) * 0.78 + 0.08);
+    return mix(base, hTint, pow(1.0 - up, 3.2) * 0.85) + vec3<f32>(1.15, 1.05, 0.52) * pow(sunDot, 6.0) * 0.48;
+  }
+  let base = mix(vec3<f32>(0.032, 0.135, 0.44), vec3<f32>(0.15, 0.34, 0.64), pow(1.0 - up, 1.45));
+  let hTint = mix(vec3<f32>(0.52, 0.56, 0.68), vec3<f32>(1.15, 0.66, 0.36), pow(sunDot, 1.4) * 0.78 + 0.22);
+  return mix(base, hTint, pow(1.0 - up, 4.2) * 0.88) + vec3<f32>(1.65, 0.92, 0.40) * pow(sunDot, 6.0) * 0.48;
+}
+
 // Exact screen-space cotangent-frame normal mapping (zero extra vertex tangent buffer needed!)
 fn perturbNormalCotangent(N: vec3<f32>, worldPos: vec3<f32>, uv: vec2<f32>, mapN: vec3<f32>) -> vec3<f32> {
   let dp1 = dpdx(worldPos);
@@ -757,28 +840,41 @@ fn perturbNormalCotangent(N: vec3<f32>, worldPos: vec3<f32>, uv: vec2<f32>, mapN
   return normalize(tNorm * mapN.x + bNorm * mapN.y + N * mapN.z);
 }
 
-// 3x3 PCF live 2048x2048 virtualized canyon shadow map lookup (always in uniform control flow!)
-fn sampleCanyonShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>) -> f32 {
+fn ignScreen(p: vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// 5-tap rotated PCF shadow lookup with back-lit early-out (smoother penumbra, ~65% fewer shadow fetches!)
+fn sampleCanyonShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>, clipXY: vec2<f32>) -> f32 {
+  if (dot(N, sunDir) <= -0.02) {
+    return 0.0;
+  }
   let biasPos = worldPos + N * 0.14 + sunDir * 0.10;
   let sc = clight.shadowViewProj * vec4<f32>(biasPos, 1.0);
   let ndc = sc.xyz / max(sc.w, 1e-5);
   let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  let zRef = clamp(ndc.z - 0.00055, 0.0, 1.0);
-  let texel = clight.sunDirAndShadow.w;
-  let uvC = clamp(suv, vec2<f32>(0.002), vec2<f32>(0.998));
-
-  var sum = 0.0;
-  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-      let off = vec2<f32>(f32(dx), f32(dy)) * texel * 1.4;
-      sum += textureSampleCompare(shadowMapTex, shadowCmpSampler, uvC + off, zRef);
-    }
-  }
-  let pcf = sum * (1.0 / 9.0);
   let inBox = smoothstep(0.0, 0.06, suv.x) * smoothstep(1.0, 0.94, suv.x) *
               smoothstep(0.0, 0.06, suv.y) * smoothstep(1.0, 0.94, suv.y) *
               step(0.0, ndc.z) * step(ndc.z, 1.0);
-  return mix(1.0, pcf, inBox);
+  if (inBox <= 0.001) {
+    return 1.0;
+  }
+  let zRef = clamp(ndc.z - 0.00055, 0.0, 1.0);
+  let rad = clight.sunDirAndShadow.w * 1.65;
+  let uvC = clamp(suv, vec2<f32>(0.002), vec2<f32>(0.998));
+
+  let ang = ignScreen(clipXY) * 6.2831853;
+  let ca = cos(ang) * rad;
+  let sa = sin(ang) * rad;
+  let o0 = vec2<f32>( ca,  sa);
+  let o1 = vec2<f32>(-sa,  ca);
+
+  var sum = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC, zRef);
+  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o0, zRef);
+  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o0, zRef);
+  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o1, zRef);
+  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o1, zRef);
+  return mix(1.0, sum * 0.2, inBox);
 }
 
 // Shared film-grade Multi-World PBR + Multi-Bounce GI lighting core!
@@ -858,9 +954,6 @@ fn shadeCanyonSurface(
 
     indirect = (auroraFill + glacialWaterBounce + brazierGlow) * albedo * aoCombined;
     rimCol = vec3<f32>(0.42, 0.88, 1.18);
-    let viewDir = -V;
-    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.02), viewDir.z)), sunDir, themeId, timeSec);
-    dustCol = mix(vec3<f32>(0.06, 0.16, 0.28), skyHaze * 0.55, 0.42);
     fogStart = 38.0;
     fogDens = 0.0026;
     fogMax = 0.50;
@@ -879,9 +972,6 @@ fn shadeCanyonSurface(
 
     indirect = (canopySky + poolBounce + shrineGlow) * albedo * aoCombined;
     rimCol = vec3<f32>(0.82, 1.08, 0.52);
-    let viewDir = -V;
-    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.03), viewDir.z)), sunDir, themeId, timeSec);
-    dustCol = mix(vec3<f32>(0.065, 0.155, 0.115), skyHaze * 0.48, 0.38);
     fogStart = 34.0;
     fogDens = 0.0032;
     fogMax = 0.54;
@@ -904,17 +994,25 @@ fn shadeCanyonSurface(
     let skyFill = skyCol * clamp(N.y * 0.5 + 0.5, 0.06, 1.0);
 
     indirect = (skyFill + floorBounce * (0.35 + 0.65 * outsideFactor) + portalBounce * 0.42 + cavernSunBounce) * albedo * aoCombined;
-    let viewDir = -V;
-    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.04), viewDir.z)), sunDir, themeId, timeSec);
-    dustCol = mix(vec3<f32>(0.72, 0.38, 0.20), skyHaze * 0.58, 0.42);
   }
 
   let rim = pow(1.0 - NdotV, 3.8) * max(dot(N, sunDir) * 0.5 + 0.5, 0.0) * (0.08 + 0.42 * sunVis);
   var color = lo + indirect + rimCol * rim * aoCombined * 0.28;
 
-  let fogDist = max(dist - fogStart, 0.0);
-  let fogAmt = clamp((1.0 - exp(-fogDist * fogDens)) * fogMax, 0.0, fogMax);
-  color = mix(color, dustCol, fogAmt);
+  if (dist > fogStart) {
+    let viewDir = -V;
+    let skyHaze = evalHorizonHaze(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.03), viewDir.z)), sunDir, themeId);
+    if (themeId == 1) {
+      dustCol = mix(vec3<f32>(0.06, 0.16, 0.28), skyHaze * 0.55, 0.42);
+    } else if (themeId == 2) {
+      dustCol = mix(vec3<f32>(0.065, 0.155, 0.115), skyHaze * 0.48, 0.38);
+    } else {
+      dustCol = mix(vec3<f32>(0.72, 0.38, 0.20), skyHaze * 0.58, 0.42);
+    }
+    let fogDist = dist - fogStart;
+    let fogAmt = clamp((1.0 - exp(-fogDist * fogDens)) * fogMax, 0.0, fogMax);
+    color = mix(color, dustCol, fogAmt);
+  }
   return color;
 }
 
@@ -926,36 +1024,10 @@ fn fs_canyon_main(in: VsOut) -> @location(0) vec4<f32> {
   let visMode = ru.params0.y;
   let sunDir = normalize(clight.sunDirAndShadow.xyz);
 
-  // Sample ALL textures UNCONDITIONALLY in uniform control flow!
-  let uvDiffSrgb = textureSample(diffTex, matSampler, in.uv).rgb;
-  let uvNorRaw   = textureSample(norTex, matSampler, in.uv).xyz * 2.0 - 1.0;
-  let uvArm      = textureSample(armTex, matSampler, in.uv).rgb; // R=AO, G=Roughness, B=Metal
-
-  // Tri-planar weathered sandstone micro-detail for raw laser-scanned museum statues!
-  let wAbs = pow(abs(baseN), vec3<f32>(4.0));
-  let wSum = wAbs / max(wAbs.x + wAbs.y + wAbs.z, 1e-4);
-  let ts = ru.matTintAndScale.w;
-  let txD = textureSample(diffTex, matSampler, in.localPos.zy * ts).rgb;
-  let tyD = textureSample(diffTex, matSampler, in.localPos.xz * ts).rgb;
-  let tzD = textureSample(diffTex, matSampler, in.localPos.xy * ts).rgb;
-  let triDiffSrgb = txD * wSum.x + tyD * wSum.y + tzD * wSum.z;
-  let txN = textureSample(norTex, matSampler, in.localPos.zy * ts).xyz * 2.0 - 1.0;
-  let tyN = textureSample(norTex, matSampler, in.localPos.xz * ts).xyz * 2.0 - 1.0;
-  let tzN = textureSample(norTex, matSampler, in.localPos.xy * ts).xyz * 2.0 - 1.0;
-  let triPerturb = vec3<f32>(tyN.x * wSum.y + tzN.x * wSum.z, txN.y * wSum.x + tzN.y * wSum.z, txN.x * wSum.x + tyN.y * wSum.y);
-
-  // Sample Full-Res Screen-Space GTAO & Live 2048x2048 Virtualized Sun Shadow Map!
+  // Sample Screen-Space GTAO & Live 2048x2048 Virtualized Sun Shadow Map!
   let screenUv = clamp(in.clipPos.xy / max(clight.viewportAndVis.xy, vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
   let gtao = textureSample(gtaoTex, clampSampler, screenUv).r;
-  let sunVis = sampleCanyonShadowPCF(in.worldPos, baseN, sunDir);
-
-  // Compute cotangent-frame normal perturbation unconditionally in uniform control flow!
-  let uvPerturbedN = perturbNormalCotangent(
-    baseN,
-    in.worldPos,
-    in.uv,
-    normalize(vec3<f32>(uvNorRaw.xy * 1.15, max(uvNorRaw.z, 0.2)))
-  );
+  let sunVis = sampleCanyonShadowPCF(in.worldPos, baseN, sunDir, in.clipPos.xy);
 
   var N = baseN;
   var albedo = vec3<f32>(0.35);
@@ -963,7 +1035,19 @@ fn fs_canyon_main(in: VsOut) -> @location(0) vec4<f32> {
   var matAo = 1.0;
 
   let themeId = i32(round(clight.themeParams.x));
+  // `hasUvs` is derived strictly from uniform buffer `ru` -> 100% uniform control flow!
+  // Eliminates 6 unused triplanar 2K fetches on every UV rock pixel and 3 unused UV fetches + TBN on every statue pixel!
   if (hasUvs) {
+    let uvDiffSrgb = textureSample(diffTex, matSampler, in.uv).rgb;
+    let uvNorRaw   = textureSample(norTex, matSampler, in.uv).xyz * 2.0 - 1.0;
+    let uvArm      = textureSample(armTex, matSampler, in.uv).rgb; // R=AO, G=Roughness, B=Metal
+    let uvPerturbedN = perturbNormalCotangent(
+      baseN,
+      in.worldPos,
+      in.uv,
+      normalize(vec3<f32>(uvNorRaw.xy * 1.15, max(uvNorRaw.z, 0.2)))
+    );
+
     // 100% EXACT REAL 2K PHOTOGRAMMETRY DIFFUSE + COTANGENT NORMAL + ARM!
     let baseDiff = pow(uvDiffSrgb, vec3<f32>(2.2));
     let instVar = mix(0.88, 1.12, in.tintVar);
@@ -996,6 +1080,19 @@ fn fs_canyon_main(in: VsOut) -> @location(0) vec4<f32> {
       albedo = mix(albedo, vec3<f32>(0.42, 0.24, 0.13), sandDust * 0.26);
     }
   } else {
+    // Tri-planar weathered sandstone micro-detail ONLY for raw laser-scanned museum statues!
+    let wAbs = pow(abs(baseN), vec3<f32>(4.0));
+    let wSum = wAbs / max(wAbs.x + wAbs.y + wAbs.z, 1e-4);
+    let ts = ru.matTintAndScale.w;
+    let txD = textureSample(diffTex, matSampler, in.localPos.zy * ts).rgb;
+    let tyD = textureSample(diffTex, matSampler, in.localPos.xz * ts).rgb;
+    let tzD = textureSample(diffTex, matSampler, in.localPos.xy * ts).rgb;
+    let triDiffSrgb = txD * wSum.x + tyD * wSum.y + tzD * wSum.z;
+    let txN = textureSample(norTex, matSampler, in.localPos.zy * ts).xyz * 2.0 - 1.0;
+    let tyN = textureSample(norTex, matSampler, in.localPos.xz * ts).xyz * 2.0 - 1.0;
+    let tzN = textureSample(norTex, matSampler, in.localPos.xy * ts).xyz * 2.0 - 1.0;
+    let triPerturb = vec3<f32>(tyN.x * wSum.y + tzN.x * wSum.z, txN.y * wSum.x + tzN.y * wSum.z, txN.x * wSum.x + tyN.y * wSum.y);
+
     // Multi-Million-Triangle Laser-Scanned Museum Sculpture!
     let stoneGrain = pow(triDiffSrgb, vec3<f32>(2.2));
     let cavPow = pow(clamp(in.cavity, 0.0, 1.0), 1.35);
@@ -1140,7 +1237,7 @@ fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
            + (vnoise2(p * 1.95 + vec2<f32>(timeSec * 0.78, 0.08 + timeSec * 0.62)) - w3) * 0.12;
     let fade = exp(-dist * 0.0045);
     let N = normalize(vec3<f32>(-dx * fade, 1.0, -dz * fade));
-    let sunVis = sampleCanyonShadowPCF(in.worldPos, vec3<f32>(0.0, 1.0, 0.0), sunDir);
+    let sunVis = sampleCanyonShadowPCF(in.worldPos, vec3<f32>(0.0, 1.0, 0.0), sunDir, in.clipPos.xy);
 
     let NdotV = max(dot(N, V), 0.001);
     let fresnel = 0.025 + 0.975 * pow(1.0 - NdotV, 4.4);
@@ -1167,10 +1264,12 @@ fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
 
     var col = mix(waterBody, reflSky * vec3<f32>(0.68, 0.92, 1.05), clamp(fresnel * 0.78, 0.06, 0.76)) * mix(0.55, 1.0, gtao) + spec + hearthRefl + shoreFoam;
     let fogDist = max(dist - 40.0, 0.0);
-    let fogAmt = clamp((1.0 - exp(-fogDist * 0.0026)) * 0.50, 0.0, 0.50);
-    let viewDir = -V;
-    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.02), viewDir.z)), sunDir, 1, timeSec);
-    col = mix(col, mix(vec3<f32>(0.06, 0.16, 0.28), skyHaze * 0.55, 0.42), fogAmt);
+    if (fogDist > 0.0) {
+      let fogAmt = clamp((1.0 - exp(-fogDist * 0.0026)) * 0.50, 0.0, 0.50);
+      let viewDir = -V;
+      let skyHaze = evalHorizonHaze(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.02), viewDir.z)), sunDir, 1);
+      col = mix(col, mix(vec3<f32>(0.06, 0.16, 0.28), skyHaze * 0.55, 0.42), fogAmt);
+    }
     return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
   }
 
@@ -1189,7 +1288,7 @@ fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
             + (vnoise2(p * 2.10 + vec2<f32>(-timeSec * 0.30, 0.07 + timeSec * 0.26)) - rip2) * 0.08;
     let waterN = normalize(vec3<f32>(-rdx, 1.0, -rdz));
     let stoneN = normalize(vec3<f32>(norRaw.x * 0.45, 1.0, norRaw.y * 0.45));
-    let sunVis = sampleCanyonShadowPCF(in.worldPos, stoneN, sunDir);
+    let sunVis = sampleCanyonShadowPCF(in.worldPos, stoneN, sunDir, in.clipPos.xy);
 
     // Subtle dark submerged mossy Angkor flagstones beneath rich dark emerald-jade mirror water!
     let stoneAlb = pow(diffSrgb, vec3<f32>(2.2)) * vec3<f32>(0.14, 0.22, 0.15);
@@ -1208,15 +1307,17 @@ fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
 
     var col = mix(submergedLit, reflSky * vec3<f32>(0.52, 0.76, 0.60), clamp(fresnel * 0.78, 0.10, 0.78)) * mix(0.45, 1.0, gtao) + spec + shrineRefl;
     let fogDist = max(dist - 34.0, 0.0);
-    let fogAmt = clamp((1.0 - exp(-fogDist * 0.0032)) * 0.54, 0.0, 0.54);
-    let viewDir = -V;
-    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.03), viewDir.z)), sunDir, 2, timeSec);
-    col = mix(col, mix(vec3<f32>(0.065, 0.155, 0.115), skyHaze * 0.48, 0.38), fogAmt);
+    if (fogDist > 0.0) {
+      let fogAmt = clamp((1.0 - exp(-fogDist * 0.0032)) * 0.54, 0.0, 0.54);
+      let viewDir = -V;
+      let skyHaze = evalHorizonHaze(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.03), viewDir.z)), sunDir, 2);
+      col = mix(col, mix(vec3<f32>(0.065, 0.155, 0.115), skyHaze * 0.48, 0.38), fogAmt);
+    }
     return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
   }
 
   let N = normalize(vec3<f32>(norRaw.x * 0.65, 1.0, norRaw.y * 0.65));
-  let sunVis = sampleCanyonShadowPCF(in.worldPos, N, sunDir);
+  let sunVis = sampleCanyonShadowPCF(in.worldPos, N, sunDir, in.clipPos.xy);
   let albedo = pow(diffSrgb, vec3<f32>(2.2)) * vec3<f32>(0.82, 0.54, 0.36);
   let litHdr = shadeCanyonSurface(in.worldPos, N, albedo, 0.88, gtao, sunVis);
   return vec4<f32>(max(litHdr, vec3<f32>(0.0)), 1.0);
