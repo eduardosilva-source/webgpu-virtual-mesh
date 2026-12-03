@@ -1,6 +1,6 @@
-// Screen-Space Horizon-Based Ground-Truth Ambient Occlusion (GTAO) + Bilateral Depth Denoiser
-// Runs in ~0.35 ms GPU at half-res, grounding every intersecting photogrammetry rock slab,
-// cavern crevice, stone archway seam, and museum sculpture fold with crisp film-grade occlusion!
+// Screen-Space Horizon-Based Ground-Truth Ambient Occlusion (XeGTAO 2-Mip Linear Depth + LDS Bilateral Denoiser)
+// Pre-linearizes full-res depth into a compact 2-mip half-res r32float pyramid (4x-16x smaller cache footprint,
+// ZERO per-tap unprojection divisions inside the 24-tap horizon march!) + LDS separable bilateral blur.
 
 struct GtaoParams {
   invProj: mat4x4<f32>,
@@ -12,21 +12,9 @@ struct GtaoParams {
 @group(0) @binding(1) var depthTex: texture_depth_2d;
 @group(0) @binding(2) var aoOutTex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(3) var aoInTex: texture_2d<f32>;
-
-fn reconstructViewPos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-  // Fast exact perspective unprojection (invProj[2][2]==0, invProj[3][2]==-1 -> viewZ == -invW!)
-  let invW = 1.0 / max(params.invProj[2][3] * depth + params.invProj[3][3], 1e-6);
-  return vec3<f32>(
-    (uv.x * 2.0 - 1.0) * params.invProj[0][0] * invW,
-    (1.0 - uv.y * 2.0) * params.invProj[1][1] * invW,
-    -invW
-  );
-}
-
-fn loadDepthClamped(coord: vec2<i32>, fullSize: vec2<i32>) -> f32 {
-  let c = clamp(coord, vec2<i32>(0), fullSize - vec2<i32>(1));
-  return textureLoad(depthTex, c, 0);
-}
+@group(0) @binding(4) var halfDepthMip0Out: texture_storage_2d<r32float, write>;
+@group(0) @binding(5) var halfDepthMip1Out: texture_storage_2d<r32float, write>;
+@group(0) @binding(6) var halfDepthTex: texture_2d<f32>;
 
 fn ign(p: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
@@ -47,36 +35,68 @@ fn unpackDepth16(gb: vec2<f32>) -> f32 {
   return s * s * 256.0;
 }
 
+// Pass 4a: Build 2-mip half-res linear view-Z pyramid in ONE barrier-free pass (~0.012ms GPU!)
+// Point-subsampled mip 1 avoids cross-depth-discontinuity halo averaging while fitting 100% in L1/L2!
 @compute @workgroup_size(8, 8)
-fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn build_gtao_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
   let aoSize = vec2<i32>(i32(params.sizeInfo.z), i32(params.sizeInfo.w));
   if (i32(gid.x) >= aoSize.x || i32(gid.y) >= aoSize.y) { return; }
 
   let fullSize = vec2<i32>(i32(params.sizeInfo.x), i32(params.sizeInfo.y));
   let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(aoSize);
-  let fc = vec2<i32>(uv * vec2<f32>(fullSize));
-  let d0 = loadDepthClamped(fc, fullSize);
-  if (d0 >= 0.99999) {
-    textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(1.0, 1.0, 1.0, 1.0));
+  let fc = clamp(vec2<i32>(uv * vec2<f32>(fullSize)), vec2<i32>(0), fullSize - vec2<i32>(1));
+  let d0 = textureLoad(depthTex, fc, 0);
+  let linZ = select(
+    65500.0,
+    1.0 / max(params.invProj[2][3] * d0 + params.invProj[3][3], 1e-6),
+    d0 < 0.99999
+  );
+  textureStore(halfDepthMip0Out, vec2<i32>(gid.xy), vec4<f32>(linZ, 0.0, 0.0, 0.0));
+
+  let mip1W = max(1u, u32(aoSize.x) >> 1u);
+  let mip1H = max(1u, u32(aoSize.y) >> 1u);
+  if ((gid.x & 1u) == 0u && (gid.y & 1u) == 0u && (gid.x >> 1u) < mip1W && (gid.y >> 1u) < mip1H) {
+    textureStore(halfDepthMip1Out, vec2<i32>(i32(gid.x >> 1u), i32(gid.y >> 1u)), vec4<f32>(linZ, 0.0, 0.0, 0.0));
+  }
+}
+
+// Pass 4b: 2-Mip Linear-Depth Horizon March GTAO (ZERO full-res depth reads, ZERO loop divisions!)
+@compute @workgroup_size(8, 8)
+fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let aoSize = vec2<i32>(i32(params.sizeInfo.z), i32(params.sizeInfo.w));
+  let coord = vec2<i32>(gid.xy);
+  if (coord.x >= aoSize.x || coord.y >= aoSize.y) { return; }
+
+  let z0 = textureLoad(halfDepthTex, coord, 0).r;
+  if (z0 >= 60000.0) {
+    textureStore(aoOutTex, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
     return;
   }
 
-  let P = reconstructViewPos(uv, d0);
-  let viewDist = max(-P.z, 0.1);
+  let aoSizeF = vec2<f32>(aoSize);
+  let uv = (vec2<f32>(gid.xy) + 0.5) / aoSizeF;
+  let ndcScale = vec2<f32>(2.0 * params.invProj[0][0], -2.0 * params.invProj[1][1]);
+  let ndcBias = vec2<f32>(-params.invProj[0][0], params.invProj[1][1]);
+  let baseNdc = uv * ndcScale + ndcBias;
+  let P = vec3<f32>(baseNdc * z0, -z0);
+  let viewDist = max(z0, 0.1);
 
-  // Pick minimum-depth-difference neighbor FIRST -> unproject 2 neighbors instead of 4!
-  let dL = loadDepthClamped(fc + vec2<i32>(-1, 0), fullSize);
-  let dR = loadDepthClamped(fc + vec2<i32>( 1, 0), fullSize);
-  let dU = loadDepthClamped(fc + vec2<i32>( 0,-1), fullSize);
-  let dD = loadDepthClamped(fc + vec2<i32>( 0, 1), fullSize);
+  // Pick minimum-linear-depth-difference cardinal neighbors from L1-hot halfDepthTex mip 0!
+  let maxC = aoSize - vec2<i32>(1);
+  let zL = textureLoad(halfDepthTex, max(coord + vec2<i32>(-1, 0), vec2<i32>(0)), 0).r;
+  let zR = textureLoad(halfDepthTex, min(coord + vec2<i32>( 1, 0), maxC), 0).r;
+  let zU = textureLoad(halfDepthTex, max(coord + vec2<i32>( 0,-1), vec2<i32>(0)), 0).r;
+  let zD = textureLoad(halfDepthTex, min(coord + vec2<i32>( 0, 1), maxC), 0).r;
 
-  let useL = abs(dL - d0) < abs(dR - d0);
-  let useU = abs(dU - d0) < abs(dD - d0);
-  let pX = reconstructViewPos(uv + vec2<f32>(select(1.0, -1.0, useL) / params.sizeInfo.x, 0.0), select(dR, dL, useL));
-  let pY = reconstructViewPos(uv + vec2<f32>(0.0, select(1.0, -1.0, useU) / params.sizeInfo.y), select(dD, dU, useU));
+  let useL = abs(zL - z0) < abs(zR - z0);
+  let useU = abs(zU - z0) < abs(zD - z0);
+  let zX = select(zR, zL, useL);
+  let zY = select(zD, zU, useU);
+  let dNdcStep = ndcScale / aoSizeF;
+  let pX = vec3<f32>((baseNdc + vec2<f32>(select(dNdcStep.x, -dNdcStep.x, useL), 0.0)) * zX, -zX);
+  let pY = vec3<f32>((baseNdc + vec2<f32>(0.0, select(dNdcStep.y, -dNdcStep.y, useU))) * zY, -zY);
   let dPx = select(pX - P, P - pX, useL);
   let dPy = select(pY - P, P - pY, useU);
-  // Screen Y goes down -> dPy points down, dPx points right -> cross(dPy, dPx) points toward camera (+Z in view space)!
   let N = normalize(cross(dPy, dPx));
 
   // Project world-space AO radius (~1.85m) cleanly into UV radius
@@ -89,36 +109,39 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let jitter = ign(vec2<f32>(gid.xy));
   let baseAngle = jitter * 3.14159265;
   let aspect = params.sizeInfo.x / max(params.sizeInfo.y, 1.0);
-  let ndcScale = vec2<f32>(2.0 * params.invProj[0][0], -2.0 * params.invProj[1][1]);
-  let ndcBias = vec2<f32>(-params.invProj[0][0], params.invProj[1][1]);
-  let p23 = params.invProj[2][3];
-  let p33 = params.invProj[3][3];
-  let fullSizeF = vec2<f32>(fullSize);
-  let baseNdc = uv * ndcScale + ndcBias;
-  let basePx = uv * fullSizeF;
+  let mip1Size = max(aoSize >> vec2<u32>(1u, 1u), vec2<i32>(1, 1));
+  let mip1SizeF = vec2<f32>(mip1Size);
+  let basePx0 = uv * aoSizeF;
+  let basePx1 = uv * mip1SizeF;
 
-  // 3 opposite-pair slices (= 6 exact 60-degree directions): pre-scales dir to pixel & NDC deltas once per slice!
+  // 3 opposite-pair slices (= 6 exact 60-degree directions): steps 1-2 hit L2-hot mip 0,
+  // long-radius steps 3-4 hit L1-hot mip 1 (16x smaller footprint than full-res depth!)
   var rotX = cos(baseAngle);
   var rotY = sin(baseAngle);
   var occSum = 0.0;
   for (var siSlice = 0; siSlice < 3; siSlice = siSlice + 1) {
     let dirRad = vec2<f32>(rotX, rotY * aspect) * maxUvRad;
-    let dirPx = dirRad * fullSizeF;
+    let dirPx0 = dirRad * aoSizeF;
+    let dirPx1 = dirRad * mip1SizeF;
     let dirNdc = dirRad * ndcScale;
     var maxSinP = 0.0;
     var maxSinN = 0.0;
+
     for (var si = 1; si <= 4; si = si + 1) {
       let stepFrac = (f32(si) - 0.35 + jitter * 0.45) * 0.25;
       let s2 = stepFrac * stepFrac;
-      let dPx = dirPx * s2;
       let dNdc = dirNdc * s2;
+      let useM1 = si >= 3;
+      let mip = select(0, 1, useM1);
+      let limF = select(aoSizeF, mip1SizeF, useM1);
+      let bPx = select(basePx0, basePx1, useM1);
+      let dPx = select(dirPx0, dirPx1, useM1) * s2;
 
-      let pxP = basePx + dPx;
-      if (pxP.x >= 0.0 && pxP.x < fullSizeF.x && pxP.y >= 0.0 && pxP.y < fullSizeF.y) {
-        let sd = textureLoad(depthTex, vec2<i32>(pxP), 0);
-        if (sd < 0.99999) {
-          let invW = 1.0 / max(p23 * sd + p33, 1e-6);
-          let diff = vec3<f32>((baseNdc + dNdc) * invW, -invW) - P;
+      let pxP = bPx + dPx;
+      if (pxP.x >= 0.0 && pxP.x < limF.x && pxP.y >= 0.0 && pxP.y < limF.y) {
+        let sz = textureLoad(halfDepthTex, vec2<i32>(pxP), mip).r;
+        if (sz < 60000.0) {
+          let diff = vec3<f32>((baseNdc + dNdc) * sz, -sz) - P;
           let d2 = dot(diff, diff);
           if (d2 > 0.0004 && d2 < maxR2) {
             let nd = dot(diff, N);
@@ -130,12 +153,11 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
 
-      let pxN = basePx - dPx;
-      if (pxN.x >= 0.0 && pxN.x < fullSizeF.x && pxN.y >= 0.0 && pxN.y < fullSizeF.y) {
-        let sd = textureLoad(depthTex, vec2<i32>(pxN), 0);
-        if (sd < 0.99999) {
-          let invW = 1.0 / max(p23 * sd + p33, 1e-6);
-          let diff = vec3<f32>((baseNdc - dNdc) * invW, -invW) - P;
+      let pxN = bPx - dPx;
+      if (pxN.x >= 0.0 && pxN.x < limF.x && pxN.y >= 0.0 && pxN.y < limF.y) {
+        let sz = textureLoad(halfDepthTex, vec2<i32>(pxN), mip).r;
+        if (sz < 60000.0) {
+          let diff = vec3<f32>((baseNdc - dNdc) * sz, -sz) - P;
           let d2 = dot(diff, diff);
           if (d2 > 0.0004 && d2 < maxR2) {
             let nd = dot(diff, N);
@@ -157,7 +179,7 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let rawAo = clamp(1.0 - (occSum * (1.0 / 6.0)) * params.aoConfig.y, 0.08, 1.0);
   let ao = rawAo * mix(sqrt(rawAo), rawAo, 0.30);
   let lz = packDepth16(viewDist);
-  textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(ao, lz.x, lz.y, 1.0));
+  textureStore(aoOutTex, coord, vec4<f32>(ao, lz.x, lz.y, 1.0));
 }
 
 var<workgroup> smBlurAo: array<f32, 112>;

@@ -26,7 +26,7 @@ struct SceneInstUniforms {
   prevView: mat4x4<f32>,                 // previous-frame view matrix for GPU Hi-Z occlusion culling
   prevProj: mat4x4<f32>,                 // previous-frame proj matrix for GPU Hi-Z occlusion culling
   hizInfo: vec4<u32>,                    // x = hizW0, y = hizH0, z = maxMip, w = useHiZ (1 or 0)
-  visInstMeta: vec4<u32>,                // x = visInstCount, y = useCompactList (1 or 0), z = fullWgX, w = pad
+  visInstMeta: vec4<u32>,                // x = visInstCount, y = useCompactList (1 or 0), z = fullWgX, w = globalInstOffset
   visInstPack: array<vec4<u32>, 8>,      // 128 compact visible instance IDs packed 4x u8 per u32
   visInstMaxWgX: array<vec4<u32>, 16>,   // 128 exact conservative per-instance LOD cutoff wgX packed 2x u16 per u32
 };
@@ -64,17 +64,40 @@ struct MeshInstance {
 
 struct VisibleInstCluster {
   clusterId: u32,
-  pageSlot: u32,
-  instAndTri: u32,      // (triCnt << 16u) | (instIdx & 0xFFFFu)
-  dataBaseWord: u32,    // clusterBaseWord + select(3u, 5u, hasUvs)
-  h0: u32,              // minX | (minY << 16u)
-  h1: u32,              // minZ | (bx << 16u) | (by << 21u) | (bz << 26u)
-  h2Packed: u32,        // idxBits(4) | triDeltaBits(4) | vertBits(8) | triBitOff(16)
-  clusterBaseWord: u32, // base header word (used in fs_vis_tile only when hasUvs)
+  globalInstAndVert: u32, // (vertCount << 16u) | (globalInstIdx & 0xFFFFu)
+  instAndTri: u32,        // ((groupIdPlus1 & 31u) << 24u) | ((triCnt & 0xFFu) << 16u) | (instIdx & 0xFFFFu)
+  dataBaseWord: u32,      // clusterBaseWord + select(3u, 5u, hasUvs)
+  h0: u32,                // minX | (minY << 16u)
+  h1: u32,                // minZ | (bx << 16u) | (by << 21u) | (bz << 26u)
+  h2Packed: u32,          // idxBits(4) | triDeltaBits(4) | vertBits(8) | triBitOff(16)
+  clusterBaseWord: u32,   // base header word (used in fs_vis_tile only when hasUvs)
+};
+
+struct GlobalVisControl {
+  // 0..15: dispatchWorkgroupsIndirect args for tri_cull_scene
+  triCullWgX: u32,
+  triCullWgY: u32,
+  triCullWgZ: u32,
+  clampedVisClusters: u32,
+  // 16..31: drawIndirect args for single-draw visPass
+  visVertexCount: atomic<u32>,
+  visInstanceCount: u32,
+  visFirstVertex: u32,
+  visFirstInstance: u32,
+  // 32..47: global atomic counters
+  totalVisClusters: atomic<u32>,
+  totalSurvTris: atomic<u32>,
+  pad0: u32,
+  pad1: u32,
+  // 48..63: pad to 64 bytes
+  pad2: u32,
+  pad3: u32,
+  pad4: u32,
+  pad5: u32,
 };
 
 struct SceneControlBlock {
-  // Bucket 0: <= 48 tris (144 verts) -> [0 .. b0Cap)
+  // Bucket 0: <= 48 tris (144 verts) -> [0 .. b0Cap) (used by shadow pass)
   b0VertexCount: u32,
   b0InstanceCount: atomic<u32>,
   b0FirstVertex: u32,
@@ -105,8 +128,18 @@ struct SceneControlBlock {
   occludedCulled: atomic<u32>,
   pad1: atomic<u32>,
 
-  // 128-bit GPU instance Hi-Z visibility mask at byte offset 96 (4 x u32 = 16 bytes; total 112 bytes)
+  // 128-bit GPU instance Hi-Z visibility mask at byte offset 96 (4 x u32 = 16 bytes)
   instHizMask: array<u32, 4>,
+  // Pad to 128-byte stride per group
+  pad2: u32,
+  pad3: u32,
+  pad4: u32,
+  pad5: u32,
+};
+
+struct SceneAllControl {
+  global: GlobalVisControl,
+  groups: array<SceneControlBlock>,
 };
 
 struct SceneSurface {
@@ -124,7 +157,7 @@ struct SceneSurface {
 @group(0) @binding(2) var<storage, read> pageTable: array<u32>;
 @group(0) @binding(3) var<storage, read> instances: array<MeshInstance>;
 @group(0) @binding(4) var<storage, read_write> visibleList: array<VisibleInstCluster>;
-@group(0) @binding(5) var<storage, read_write> ctrl: SceneControlBlock;
+@group(0) @binding(5) var<storage, read_write> allCtrl: SceneAllControl;
 @group(0) @binding(6) var<storage, read_write> groupRequests: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> pageLastUsed: array<u32>;
 @group(0) @binding(8) var<storage, read> cPagePool: array<u32>;
@@ -254,7 +287,9 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
     if (topZ > 1e-4) { maxNdcY = p11 * (topY / topZ); }
   }
 
-  if (minNdcX < -1.0 || maxNdcX > 1.0 || minNdcY < -1.0 || maxNdcY > 1.0) {
+  // When camera is moving, spheres extending past the previous viewport edge could rotate into view;
+  // when stationary (prevView == curView), clamping NDC to [-1, 1] is 100% mathematically conservative!
+  if ((u.params0.z & 64u) != 0u && (minNdcX < -1.0 || maxNdcX > 1.0 || minNdcY < -1.0 || maxNdcY > 1.0)) {
     return false;
   }
 
@@ -324,37 +359,51 @@ fn getVisibleInstMaxWgX(slot: u32) -> u32 {
 
 @compute @workgroup_size(64)
 fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
+  let groupIdx = bitcast<u32>(u.matExtra.w);
   if (lid.x == 0u) {
+    if (groupIdx == 0u) {
+      allCtrl.global.triCullWgX = 0u;
+      allCtrl.global.triCullWgY = 1u;
+      allCtrl.global.triCullWgZ = 1u;
+      allCtrl.global.clampedVisClusters = 0u;
+      atomicStore(&allCtrl.global.visVertexCount, 0u);
+      allCtrl.global.visInstanceCount = 1u;
+      allCtrl.global.visFirstVertex = 0u;
+      allCtrl.global.visFirstInstance = 0u;
+      atomicStore(&allCtrl.global.totalVisClusters, 0u);
+      atomicStore(&allCtrl.global.totalSurvTris, 0u);
+    }
+
     // firstInstance MUST be 0 for universal WebGPU 1.0 Core compatibility;
-    // encode 4 tight buckets in core firstVertex (0 / 512 / 1024 / 1536) -> 1 unified pipeline, 0 switches!
-    ctrl.b0VertexCount = 144u;
-    atomicStore(&ctrl.b0InstanceCount, 0u);
-    ctrl.b0FirstVertex = 0u;
-    ctrl.b0FirstInstance = 0u;
+    // shadow pass uses 4 tight buckets encoded in core firstVertex (0 / 512 / 1024 / 1536)
+    allCtrl.groups[groupIdx].b0VertexCount = 144u;
+    atomicStore(&allCtrl.groups[groupIdx].b0InstanceCount, 0u);
+    allCtrl.groups[groupIdx].b0FirstVertex = 0u;
+    allCtrl.groups[groupIdx].b0FirstInstance = 0u;
 
-    ctrl.b1VertexCount = 252u;
-    atomicStore(&ctrl.b1InstanceCount, 0u);
-    ctrl.b1FirstVertex = 512u;
-    ctrl.b1FirstInstance = 0u;
+    allCtrl.groups[groupIdx].b1VertexCount = 252u;
+    atomicStore(&allCtrl.groups[groupIdx].b1InstanceCount, 0u);
+    allCtrl.groups[groupIdx].b1FirstVertex = 512u;
+    allCtrl.groups[groupIdx].b1FirstInstance = 0u;
 
-    ctrl.b2VertexCount = 336u;
-    atomicStore(&ctrl.b2InstanceCount, 0u);
-    ctrl.b2FirstVertex = 1024u;
-    ctrl.b2FirstInstance = 0u;
+    allCtrl.groups[groupIdx].b2VertexCount = 336u;
+    atomicStore(&allCtrl.groups[groupIdx].b2InstanceCount, 0u);
+    allCtrl.groups[groupIdx].b2FirstVertex = 1024u;
+    allCtrl.groups[groupIdx].b2FirstInstance = 0u;
 
-    ctrl.b3VertexCount = 384u;
-    atomicStore(&ctrl.b3InstanceCount, 0u);
-    ctrl.b3FirstVertex = 1536u;
-    ctrl.b3FirstInstance = 0u;
+    allCtrl.groups[groupIdx].b3VertexCount = 384u;
+    atomicStore(&allCtrl.groups[groupIdx].b3InstanceCount, 0u);
+    allCtrl.groups[groupIdx].b3FirstVertex = 1536u;
+    allCtrl.groups[groupIdx].b3FirstInstance = 0u;
 
-    atomicStore(&ctrl.visibleClusters, 0u);
-    atomicStore(&ctrl.visibleTriangles, 0u);
-    atomicStore(&ctrl.frustumCulled, 0u);
-    atomicStore(&ctrl.backfaceCulled, 0u);
-    atomicStore(&ctrl.fallbackClusters, 0u);
-    atomicStore(&ctrl.requestedGroups, 0u);
-    atomicStore(&ctrl.occludedCulled, 0u);
-    atomicStore(&ctrl.pad1, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].visibleClusters, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].visibleTriangles, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].frustumCulled, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].backfaceCulled, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].fallbackClusters, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].requestedGroups, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].occludedCulled, 0u);
+    atomicStore(&allCtrl.groups[groupIdx].pad1, 0u);
   }
 
   if (lid.x < 4u) {
@@ -363,6 +412,7 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
   workgroupBarrier();
 
   let visCount = u.visInstMeta.x;
+  let globalInstOffset = u.visInstMeta.w;
   let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (u.params1.w & 2u) != 0u);
   let aMin = u.aabbMinAndPageStride.xyz;
   let aExtQ = u.aabbExtentAndTotalClusters.xyz * invPosMax;
@@ -382,12 +432,12 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
       m[2] * aExtQ.z,
       m * vec4<f32>(aMin, 1.0)
     );
-    cInstMvpNorm[idx] = u.viewProj * mQuant;
+    cInstMvpNorm[globalInstOffset + idx] = u.viewProj * mQuant;
   }
 
   workgroupBarrier();
   if (lid.x < 4u) {
-    ctrl.instHizMask[lid.x] = atomicLoad(&smInstHizMask[lid.x]);
+    allCtrl.groups[groupIdx].instHizMask[lid.x] = atomicLoad(&smInstHizMask[lid.x]);
   }
 }
 
@@ -402,9 +452,10 @@ fn cull_scene(
   let visSlot = gid.y;
   if (cid >= totalClusters || visSlot >= visCount) { return; }
 
+  let groupIdx = bitcast<u32>(u.matExtra.w);
   // Cycle-1 wave-uniform instance Hi-Z + LOD-prefix early-outs BEFORE touching instances[] or clusters[]!
   if (visSlot < 128u) {
-    let hizWord = ctrl.instHizMask[visSlot >> 5u];
+    let hizWord = allCtrl.groups[groupIdx].instHizMask[visSlot >> 5u];
     if (((hizWord >> (visSlot & 31u)) & 1u) == 0u) { return; }
   }
   if (wid.x >= getVisibleInstMaxWgX(visSlot)) { return; }
@@ -454,15 +505,15 @@ fn cull_scene(
   let recordStats = isReady && !isShadow && ((flags & 128u) != 0u);
   let wCullSphere = transformSphereMat(cl.cullSphere, model, sc);
   if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
-    if (recordStats) { atomicAdd(&ctrl.frustumCulled, 1u); }
+    if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].frustumCulled, 1u); }
     return;
   }
   if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledLocal(cl.cullSphere, cl.normalConePacked, instIdx, model[3].xyz, cullCamPos)) {
-    if (recordStats) { atomicAdd(&ctrl.backfaceCulled, 1u); }
+    if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].backfaceCulled, 1u); }
     return;
   }
   if (!isShadow && (flags & 16u) != 0u && isOccludedByHiZ(wCullSphere)) {
-    if (recordStats) { atomicAdd(&ctrl.occludedCulled, 1u); }
+    if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].occludedCulled, 1u); }
     return;
   }
 
@@ -470,7 +521,7 @@ fn cull_scene(
     let prio = u32(clamp(parentErrPx * 1024.0, 1.0, 268435455.0));
     let prev = atomicMax(&groupRequests[ownGroupId], prio);
     if (prev == 0u) {
-      atomicAdd(&ctrl.requestedGroups, 1u);
+      atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u);
     }
     return;
   }
@@ -484,39 +535,48 @@ fn cull_scene(
       let prio = u32(clamp(ownErrPx * 1024.0, 1.0, 268435455.0));
       let prev = atomicMax(&groupRequests[cl.childGroupId], prio);
       if (prev == 0u) {
-        atomicAdd(&ctrl.requestedGroups, 1u);
+        atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u);
       }
     }
   }
 
+  let vertCnt = cl.vertCountTriCnt & 0xFFFFu;
   let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
   let maxVis = u.params0.w;
-  let b0Cap = maxVis >> 4u;
-  let b1Base = b0Cap;
-  let b1Cap = (maxVis * 3u) >> 4u;
-  let b2Base = maxVis >> 2u;
-  let b2Cap = (maxVis * 5u) >> 4u;
-  let b3Base = b2Base + b2Cap;
-  let b3Cap = maxVis - b3Base;
-
   var visIdx = maxVis;
-  if (triCnt <= 48u) {
-    let li = atomicAdd(&ctrl.b0InstanceCount, 1u);
-    if (li < b0Cap) { visIdx = li; }
-  } else if (triCnt <= 84u) {
-    let li = atomicAdd(&ctrl.b1InstanceCount, 1u);
-    if (li < b1Cap) { visIdx = b1Base + li; }
-  } else if (triCnt <= 112u) {
-    let li = atomicAdd(&ctrl.b2InstanceCount, 1u);
-    if (li < b2Cap) { visIdx = b2Base + li; }
+
+  if (!isShadow) {
+    // Unified flat visible cluster list across all assets -> feeds 1-dispatch GPU tri_cull_scene!
+    let gi = atomicAdd(&allCtrl.global.totalVisClusters, 1u);
+    if (gi < maxVis) { visIdx = gi; }
   } else {
-    let li = atomicAdd(&ctrl.b3InstanceCount, 1u);
-    if (li < b3Cap) { visIdx = b3Base + li; }
+    // Shadow pass keeps compact 4-bucket drawIndirect directly per asset
+    let b0Cap = maxVis >> 4u;
+    let b1Base = b0Cap;
+    let b1Cap = (maxVis * 3u) >> 4u;
+    let b2Base = maxVis >> 2u;
+    let b2Cap = (maxVis * 5u) >> 4u;
+    let b3Base = b2Base + b2Cap;
+    let b3Cap = maxVis - b3Base;
+
+    if (triCnt <= 48u) {
+      let li = atomicAdd(&allCtrl.groups[groupIdx].b0InstanceCount, 1u);
+      if (li < b0Cap) { visIdx = li; }
+    } else if (triCnt <= 84u) {
+      let li = atomicAdd(&allCtrl.groups[groupIdx].b1InstanceCount, 1u);
+      if (li < b1Cap) { visIdx = b1Base + li; }
+    } else if (triCnt <= 112u) {
+      let li = atomicAdd(&allCtrl.groups[groupIdx].b2InstanceCount, 1u);
+      if (li < b2Cap) { visIdx = b2Base + li; }
+    } else {
+      let li = atomicAdd(&allCtrl.groups[groupIdx].b3InstanceCount, 1u);
+      if (li < b3Cap) { visIdx = b3Base + li; }
+    }
   }
 
   if (visIdx < maxVis) {
     // Pre-cache cluster bitstream header ONCE per visible cluster -> eliminates 4 rPagePool loads
-    // and 1 full dependent memory latency hop across all 144-384 vertex shader invocations AND fs_vis_tile!
+    // and 1 full dependent memory latency hop across tri_cull_scene, vs_scene_vis, and fs_vis_tile!
     let pageStrideWords = bitcast<u32>(u.aabbMinAndPageStride.w);
     let clusterBaseWord = slot * pageStrideWords + cl.clusterDataOff;
     let hasUvs = (u.params1.w & 1u) != 0u;
@@ -534,10 +594,12 @@ fn cull_scene(
     let vertBits = bx + by + bz + select(22u, 16u, hasUvs) + uvBits;
     let h2Packed = (h2 & 0xFFFF00FFu) | ((vertBits & 0xFFu) << 8u);
     let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
+    let globalInstIdx = u.visInstMeta.w + instIdx;
+    let groupIdPlus1 = select(0u, (groupIdx + 1u) & 31u, !isShadow);
     visibleList[visIdx] = VisibleInstCluster(
       cid,
-      slot,
-      (triCnt << 16u) | (instIdx & 0xFFFFu),
+      (vertCnt << 16u) | (globalInstIdx & 0xFFFFu),
+      (groupIdPlus1 << 24u) | ((triCnt & 0xFFu) << 16u) | (instIdx & 0xFFFFu),
       dataBaseWord,
       h0,
       h1,
@@ -545,10 +607,10 @@ fn cull_scene(
       clusterBaseWord
     );
     if (recordStats) {
-      atomicAdd(&ctrl.visibleClusters, 1u);
-      atomicAdd(&ctrl.visibleTriangles, triCnt);
+      atomicAdd(&allCtrl.groups[groupIdx].visibleClusters, 1u);
+      atomicAdd(&allCtrl.groups[groupIdx].visibleTriangles, triCnt);
       if (isFallback) {
-        atomicAdd(&ctrl.fallbackClusters, 1u);
+        atomicAdd(&allCtrl.groups[groupIdx].fallbackClusters, 1u);
       }
     }
   }
@@ -568,6 +630,7 @@ fn cull_scene(
 @group(0) @binding(8) var armTex: texture_2d<f32>;
 @group(0) @binding(9) var matSampler: sampler;
 @group(0) @binding(11) var<storage, read> rInstMvpNorm: array<mat4x4<f32>>;
+@group(0) @binding(12) var<storage, read> rSurvTris: array<vec2<u32>>;
 
 @group(1) @binding(0) var<uniform> clight: SceneLightUniforms;
 @group(1) @binding(1) var shadowMapTex: texture_depth_2d;
@@ -597,13 +660,15 @@ fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
   return (w0 >> bitOff) | select(0u, w1 << ((32u - bitOff) & 31u), bitOff != 0u);
 }
 
-// Position-only fast vertex pull for Shadow Depth & Hardware VisBuffer Raster
+// Position-only fast vertex pull for Shadow Depth & Single-Draw Compacted Hardware VisBuffer Raster
 // Zero header loads from rPagePool (pre-cached in 32B VisibleInstCluster -> 3 serial hops instead of 4!)
-fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f32> {
+fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32, checkTriCount: bool) -> vec4<f32> {
   let vis = rVisible[instanceIndex];
-  let triCount = vis.instAndTri >> 16u;
-  if (triIdx >= triCount) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
-  let instIdx = vis.instAndTri & 0xFFFFu;
+  if (checkTriCount) {
+    let triCount = (vis.instAndTri >> 16u) & 0xFFu;
+    if (triIdx >= triCount) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
+  }
+  let mvpIdx = vis.globalInstAndVert & 0xFFFFu;
   let dataBaseWord = vis.dataBaseWord;
   let h0 = vis.h0;
   let h1 = vis.h1;
@@ -649,13 +714,13 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f
   }
   let gz = minZ + (gzRaw & ((1u << bz) - 1u));
 
-  return rInstMvpNorm[instIdx] * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
+  return rInstMvpNorm[mvpIdx] * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
 }
 
 fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
   let triIdx = (vertexIndex * 0xAAABu) >> 17u;
   let corner = vertexIndex - triIdx * 3u;
-  return pullClusterPosOnlyTri(triIdx, corner, instanceIndex);
+  return pullClusterPosOnlyTri(triIdx, corner, instanceIndex, true);
 }
 
 fn resolveBucketBase(bucket: u32) -> u32 {
@@ -666,7 +731,7 @@ fn resolveBucketBase(bucket: u32) -> u32 {
   return select(select(0u, b1Base, bucket == 1u), select(b2Base, b3Base, bucket == 3u), bucket >= 2u);
 }
 
-// 1. Unified Virtualized Shadow Depth Vertex Shader (bucket encoded in firstVertex 0/512/1024 -> 0 switches!)
+// 1. Unified Virtualized Shadow Depth Vertex Shader (bucket encoded in firstVertex 0/512/1024/1536 -> 0 switches!)
 @vertex
 fn vs_scene_depth(
   @builtin(vertex_index) vertexIndex: u32,
@@ -678,26 +743,66 @@ fn vs_scene_depth(
   return pullClusterPosOnly(localV, visIdx);
 }
 
-// 2. Unified Single-Pass Hardware Visibility Buffer Vertex + Fragment Shaders (0 pipeline switches!)
+// 2. Single-Draw Compacted Hardware Visibility Buffer Vertex + Fragment Shaders
+// Renders ONLY triangles surviving compute frustum + backface + subpixel + per-tri Hi-Z culling
+// across ALL assets in ONE single drawIndirect call (zero bucket padding, zero bindGroup switches)!
 struct VisRasterOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) @interpolate(flat) visId: u32,
 };
 
+// Direct vertex-index position pull for Single-Draw Compacted Hardware VisBuffer Raster:
+// Pre-unpacked (i0, i1, i2) from tri_cull_scene eliminates 2 rPagePool loads & 1 full serial hop per vertex!
+fn pullClusterPosDirect(localVert: u32, visIdx: u32) -> vec4<f32> {
+  let vis = rVisible[visIdx];
+  let mvpIdx = vis.globalInstAndVert & 0xFFFFu;
+  let dataBaseWord = vis.dataBaseWord;
+  let h0 = vis.h0;
+  let h1 = vis.h1;
+  let vertBits = (vis.h2Packed >> 8u) & 255u;
+
+  let minX = h0 & 0xFFFFu;
+  let minY = h0 >> 16u;
+  let minZ = h1 & 0xFFFFu;
+  let bx = (h1 >> 16u) & 31u;
+  let by = (h1 >> 21u) & 31u;
+  let bz = (h1 >> 26u) & 31u;
+
+  let bxy = bx + by;
+  let posBits = bxy + bz;
+  let vBitPos = localVert * vertBits;
+  let pWIdx = dataBaseWord + (vBitPos >> 5u);
+  let pBitOff = vBitPos & 31u;
+  let pw0 = rPagePool[pWIdx];
+  let pw1 = rPagePool[pWIdx + 1u];
+  let pRShift = (32u - pBitOff) & 31u;
+  let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
+  let gx = minX + (pLo & ((1u << bx) - 1u));
+  let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
+  var gzRaw = pLo >> bxy;
+  if (posBits > 32u) {
+    let pw2 = rPagePool[pWIdx + 2u];
+    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+    gzRaw = gzRaw | (pHi << (32u - bxy));
+  }
+  let gz = minZ + (gzRaw & ((1u << bz) - 1u));
+
+  return rInstMvpNorm[mvpIdx] * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
+}
+
 @vertex
 fn vs_scene_vis(
-  @builtin(vertex_index) vertexIndex: u32,
-  @builtin(instance_index) instanceIndex: u32
+  @builtin(vertex_index) vertexIndex: u32
 ) -> VisRasterOut {
   var out: VisRasterOut;
-  let bucket = vertexIndex >> 9u;
-  let localV = vertexIndex & 511u;
-  let visIdx = resolveBucketBase(bucket) + instanceIndex;
-  let triIdx = (localV * 0xAAABu) >> 17u;
-  let corner = localV - triIdx * 3u;
-  out.clipPos = pullClusterPosOnlyTri(triIdx, corner, visIdx);
-  let groupIdPlus1 = (bitcast<u32>(ru.matExtra.w) + 1u) & 31u;
-  out.visId = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (triIdx & 0x7Fu);
+  let triSlot = vertexIndex / 3u;
+  let corner = vertexIndex - triSlot * 3u;
+  let triData = rSurvTris[triSlot];
+  let packed = triData.x;
+  let visIdx = (packed >> 7u) & 0xFFFFFu;
+  let localVert = (triData.y >> (corner * 10u)) & 0x3FFu;
+  out.clipPos = pullClusterPosDirect(localVert, visIdx);
+  out.visId = packed;
   return out;
 }
 
@@ -1017,7 +1122,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let vis = rVisible[visIdx];
   let instIdx = vis.instAndTri & 0xFFFFu;
   let inst = rInstances[instIdx];
-  let mvpQ = rInstMvpNorm[instIdx];
+  let mvpQ = rInstMvpNorm[vis.globalInstAndVert & 0xFFFFu];
   let hasUvs = (ru.params1.w & 1u) != 0u;
   let visMode = ru.params0.y;
 

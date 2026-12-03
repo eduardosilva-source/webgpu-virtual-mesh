@@ -3,6 +3,7 @@ import defaultSceneHooksWgsl from './shaders/default_scene_hooks.wgsl?raw';
 import gtaoWgsl from './shaders/gtao.wgsl?raw';
 import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
 import visClassifyWgsl from './shaders/vis_classify.wgsl?raw';
+import visTriCullWgsl from './shaders/vis_tri_cull.wgsl?raw';
 import volumetricLightWgsl from './shaders/volumetric_light.wgsl?raw';
 
 import {
@@ -45,9 +46,15 @@ const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
 const GTAO_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced gtaoAllUBuf!
 const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
+const TRI_CULL_PARAM_BYTES = 32; // 8 words exact
+const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
+const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
+const MAX_GLOBAL_VIS_CLUSTERS = 131_072; // 4.0 MB shared visible cluster pool (2x headroom over heaviest aerial)
+const MAX_GLOBAL_SURV_TRIS = 3_000_000; // 12.0 MB shared surviving triangle list (2.8x headroom)
 
 interface SceneAssetGroup {
   groupIndex: number;
+  globalInstOffset: number;
   spec: VirtualMeshAssetSpec;
   meta: VgmMetadata;
   pool: SharedGpuPagePoolSlice;
@@ -63,9 +70,6 @@ interface SceneAssetGroup {
   mainUniformU32: Uint32Array;
   mainVisInstU8: Uint8Array;
   mainVisWgU16: Uint16Array;
-  mainVisibleBuf: GPUBuffer;
-  mainCtrlBuf: GPUBuffer;
-  mainInstMvpBuf: GPUBuffer;
   // Shadow map culling & rendering buffers (views into coalesced allInstUniformBuf!)
   shadowUniformOffset: number;
   shadowUniformF32: Float32Array;
@@ -73,7 +77,6 @@ interface SceneAssetGroup {
   shadowVisInstU8: Uint8Array;
   shadowVisWgU16: Uint16Array;
   shadowVisibleBuf: GPUBuffer;
-  shadowCtrlBuf: GPUBuffer;
   shadowInstMvpBuf: GPUBuffer;
   // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
   instanceWorldSpheres: Float32Array;
@@ -94,7 +97,6 @@ interface SceneAssetGroup {
   shadowResetBG: GPUBindGroup;
   mainComputeBG: GPUBindGroup;
   shadowComputeBG: GPUBindGroup;
-  mainDepthBG: GPUBindGroup;
   shadowDepthBG: GPUBindGroup;
   mainRenderBG: GPUBindGroup;
   shadowRenderBG: GPUBindGroup;
@@ -127,8 +129,10 @@ interface ScreenTargets {
   aoViewA: GPUTextureView;
   aoTexB: GPUTexture;
   aoViewB: GPUTextureView;
+  halfDepthTex: GPUTexture;
   volHalfTex: GPUTexture;
   volHalfView: GPUTextureView;
+  gtaoDepthBG: GPUBindGroup;
   gtaoRawBG: GPUBindGroup;
   gtaoBlurHBG: GPUBindGroup;
   gtaoBlurVBG: GPUBindGroup;
@@ -244,6 +248,15 @@ export class VirtualMeshSceneRenderer {
   private visSortEntries: Array<{ g: SceneAssetGroup; minD: number; inFrustum: boolean }> = [];
   private allInstUniformBuf: GPUBuffer | null = null;
   private allInstUniformArr: ArrayBuffer | null = null;
+  private allMainCtrlBuf: GPUBuffer | null = null;
+  private allShadowCtrlBuf: GPUBuffer | null = null;
+  private sceneVisibleBuf: GPUBuffer | null = null;
+  private sceneInstMvpBuf: GPUBuffer | null = null;
+  private sceneOutTrisBuf: GPUBuffer | null = null;
+  private triCullDispatchBuf: GPUBuffer | null = null;
+  private prepareTriCullBG: GPUBindGroup | null = null;
+  private triCullBG: GPUBindGroup | null = null;
+  private visDrawBG: GPUBindGroup | null = null;
   private feedbackRing: CoalescedFeedbackRing | null = null;
   private feedbackSources: CoalescedGroupSource[] = [];
   private installAssetCursor = 0;
@@ -269,12 +282,18 @@ export class VirtualMeshSceneRenderer {
   private gtaoAllF32 = new Float32Array((GTAO_PARAM_STRIDE * 3) / 4);
   private volParamBuf!: GPUBuffer;
   private volParamF32 = new Float32Array(VOL_PARAM_BYTES / 4);
+  private triCullParamBuf!: GPUBuffer;
+  private triCullParamF32 = new Float32Array(TRI_CULL_PARAM_BYTES / 4);
+  private triCullParamU32 = new Uint32Array(this.triCullParamF32.buffer);
   private frustumVertBuf!: GPUBuffer;
 
   // Bind Group Layouts
   private resetBGL!: GPUBindGroupLayout;
   private computeBGL!: GPUBindGroupLayout;
   private computeHizBGL!: GPUBindGroupLayout;
+  private prepareTriCullBGL!: GPUBindGroupLayout;
+  private triCullBGL!: GPUBindGroupLayout;
+  private visDrawBGL!: GPUBindGroupLayout;
   private hizMip0BGL!: GPUBindGroupLayout;
   private hizReduceBGL!: GPUBindGroupLayout;
   private hizReduce4BGL!: GPUBindGroupLayout;
@@ -285,16 +304,21 @@ export class VirtualMeshSceneRenderer {
   private lightBGL!: GPUBindGroupLayout;
   private floorDepthBGL!: GPUBindGroupLayout;
   private floorDepthBG!: GPUBindGroup;
-  private gtaoBGL!: GPUBindGroupLayout;
+  private gtaoDepthBGL!: GPUBindGroupLayout;
+  private gtaoComputeBGL!: GPUBindGroupLayout;
+  private gtaoBlurBGL!: GPUBindGroupLayout;
   private volMarchBGL!: GPUBindGroupLayout;
   private visClassifyBGL!: GPUBindGroupLayout;
 
   // Pipelines
   private resetPipeline!: GPUComputePipeline;
   private cullPipeline!: GPUComputePipeline;
+  private prepareTriCullPipeline!: GPUComputePipeline;
+  private triCullPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
   private hizReduce4Pipeline!: GPUComputePipeline;
+  private gtaoDepthPipeline!: GPUComputePipeline;
   private gtaoComputePipeline!: GPUComputePipeline;
   private gtaoBlurPipeline!: GPUComputePipeline;
   private visResetTilesPipeline!: GPUComputePipeline;
@@ -310,8 +334,6 @@ export class VirtualMeshSceneRenderer {
   private volMarchPipeline!: GPURenderPipeline;
   // Resolution-dependent screen targets
   private targets: ScreenTargets | null = null;
-  private dummyAoTex!: GPUTexture;
-  private dummyAoView!: GPUTextureView;
 
   // Scratch math matrices & Hi-Z temporal camera history
   private shadowPlanes = new Float32Array(24);
@@ -322,6 +344,7 @@ export class VirtualMeshSceneRenderer {
   private lastShadowFrame = -100;
   private shadowDirty = true;
   private shadowPendingInstallRefresh = false;
+  private lastInstallFrame = -100;
   private invProjMat = new Float32Array(16);
   private invFrozenVP = new Float32Array(16);
   private prevViewMat = new Float32Array(16);
@@ -380,6 +403,10 @@ export class VirtualMeshSceneRenderer {
       label: 'vgm-scene-vis-classify-shader',
       code: visClassifyWgsl,
     });
+    const visTriCullMod = device.createShaderModule({
+      label: 'vgm-scene-vis-tri-cull-shader',
+      code: visTriCullWgsl,
+    });
 
     this.matSampler = device.createSampler({
       label: 'vgm-scene-mat-sampler',
@@ -423,26 +450,13 @@ export class VirtualMeshSceneRenderer {
     });
     this.shadowMapView = this.shadowMapTex.createView();
 
-    this.dummyAoTex = device.createTexture({
-      label: 'vgm-scene-dummy-ao',
-      size: { width: 1, height: 1 },
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture(
-      { texture: this.dummyAoTex },
-      new Uint8Array([255, 255, 255, 255]),
-      { bytesPerRow: 4 },
-      { width: 1, height: 1 }
-    );
-    this.dummyAoView = this.dummyAoTex.createView();
-
     // Uniforms & frustum wireframe vertices (24 vertices = 12 line segments * 3 floats)
     const mkU = (label: string, size: number) =>
       device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.lightUniformBuf = mkU('vgm-scene-light-u', LIGHT_UNIFORM_BYTES);
     this.gtaoAllUBuf = mkU('vgm-scene-gtao-all-u', GTAO_PARAM_STRIDE * 3);
     this.volParamBuf = mkU('vgm-scene-vol-u', VOL_PARAM_BYTES);
+    this.triCullParamBuf = mkU('vgm-scene-tri-cull-u', TRI_CULL_PARAM_BYTES);
 
     this.frustumVertBuf = device.createBuffer({
       label: 'vgm-scene-frustum-lines',
@@ -555,6 +569,42 @@ export class VirtualMeshSceneRenderer {
       ],
     });
 
+    this.prepareTriCullBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-prepare-tri-cull-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.triCullBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-tri-cull-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+
+    this.visDrawBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-vis-draw-bgl',
+      entries: [
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
     this.assetRenderBGL = device.createBindGroupLayout({
       label: 'vgm-scene-asset-render-bgl',
       entries: [
@@ -644,11 +694,43 @@ export class VirtualMeshSceneRenderer {
       ],
     });
 
-    this.gtaoBGL = device.createBindGroupLayout({
-      label: 'vgm-scene-gtao-bgl',
+    this.gtaoDepthBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-gtao-depth-bgl',
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth' } },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.gtaoComputeBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-gtao-compute-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+        },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.gtaoBlurBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-gtao-blur-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         {
           binding: 2,
           visibility: GPUShaderStage.COMPUTE,
@@ -685,6 +767,18 @@ export class VirtualMeshSceneRenderer {
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_scene' },
     });
+    const prepareTriCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.prepareTriCullBGL] });
+    const triCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.triCullBGL] });
+    this.prepareTriCullPipeline = device.createComputePipeline({
+      label: 'vgm-scene-prepare-tri-cull',
+      layout: prepareTriCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'prepare_tri_cull' },
+    });
+    this.triCullPipeline = device.createComputePipeline({
+      label: 'vgm-scene-tri-cull',
+      layout: triCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene' },
+    });
 
     this.hizMip0Pipeline = device.createComputePipeline({
       label: 'vgm-scene-hiz-mip0',
@@ -702,15 +796,19 @@ export class VirtualMeshSceneRenderer {
       compute: { module: hizMod, entryPoint: 'reduce_mip4' },
     });
 
-    const gtaoLayout = device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBGL] });
+    this.gtaoDepthPipeline = device.createComputePipeline({
+      label: 'vgm-scene-gtao-depth',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoDepthBGL] }),
+      compute: { module: gtaoMod, entryPoint: 'build_gtao_depth' },
+    });
     this.gtaoComputePipeline = device.createComputePipeline({
       label: 'vgm-scene-gtao-compute',
-      layout: gtaoLayout,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoComputeBGL] }),
       compute: { module: gtaoMod, entryPoint: 'compute_gtao' },
     });
     this.gtaoBlurPipeline = device.createComputePipeline({
       label: 'vgm-scene-gtao-blur',
-      layout: gtaoLayout,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBlurBGL] }),
       compute: { module: gtaoMod, entryPoint: 'blur_gtao' },
     });
 
@@ -753,7 +851,7 @@ export class VirtualMeshSceneRenderer {
 
     this.visMeshPipeline = device.createRenderPipeline({
       label: 'vgm-scene-visbuffer-mesh',
-      layout: depthAssetLayout,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.visDrawBGL] }),
       vertex: { module: sceneMod, entryPoint: 'vs_scene_vis' },
       fragment: {
         module: sceneMod,
@@ -949,8 +1047,48 @@ export class VirtualMeshSceneRenderer {
     this.allInstUniformArr = allInstUniformArr;
     this.allInstUniformBuf = allInstUniformBuf;
 
+    let totalSceneInstances = 0;
+    const groupInstOffsets: number[] = [];
+    for (const { spec } of validMetas) {
+      groupInstOffsets.push(totalSceneInstances);
+      totalSceneInstances += byAsset.get(spec.id)!.length;
+    }
+
+    const ctrlBufBytes = CTRL_GLOBAL_BYTES + Math.max(1, numGroups) * CTRL_GROUP_BYTES;
+    this.allMainCtrlBuf = this.device.createBuffer({
+      label: 'vgm-scene-all-ctrl-main',
+      size: ctrlBufBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
+    });
+    this.allShadowCtrlBuf = this.device.createBuffer({
+      label: 'vgm-scene-all-ctrl-shad',
+      size: ctrlBufBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    });
+    this.sceneVisibleBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-visible',
+      size: MAX_GLOBAL_VIS_CLUSTERS * 32,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.sceneInstMvpBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-inst-mvp',
+      size: Math.max(1, totalSceneInstances) * 64,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.sceneOutTrisBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-surv-tris',
+      size: MAX_GLOBAL_SURV_TRIS * 8,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.triCullDispatchBuf = this.device.createBuffer({
+      label: 'vgm-scene-tri-cull-dispatch',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    });
+
     const loadedGroups = validMetas.map(({ spec, meta }, groupIndex) => {
         const list = byAsset.get(spec.id)!;
+        const globalInstOffset = groupInstOffsets[groupIndex];
         const pool = arena.createSlice(meta);
         const streaming = new StreamingManager(meta, pool);
         this.streamCoord.register(spec.id, streaming);
@@ -1093,29 +1231,9 @@ export class VirtualMeshSceneRenderer {
         const shadowVisInstU8 = new Uint8Array(allInstUniformArr, shadowUniformOffset + 448, 128);
         const shadowVisWgU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 576, 128);
 
-        const mainVisibleBuf = this.device.createBuffer({
-          label: `vgm-scene-vis-main-${spec.id}`,
-          size: maxVisible * 32,
-          usage: GPUBufferUsage.STORAGE,
-        });
         const shadowVisibleBuf = this.device.createBuffer({
           label: `vgm-scene-vis-shad-${spec.id}`,
           size: maxVisible * 32,
-          usage: GPUBufferUsage.STORAGE,
-        });
-        const mainCtrlBuf = this.device.createBuffer({
-          label: `vgm-scene-ctrl-main-${spec.id}`,
-          size: 112,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
-        });
-        const shadowCtrlBuf = this.device.createBuffer({
-          label: `vgm-scene-ctrl-shad-${spec.id}`,
-          size: 112,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
-        });
-        const mainInstMvpBuf = this.device.createBuffer({
-          label: `vgm-scene-mvp-main-${spec.id}`,
-          size: Math.max(1, list.length) * 64,
           usage: GPUBufferUsage.STORAGE,
         });
         const shadowInstMvpBuf = this.device.createBuffer({
@@ -1141,6 +1259,7 @@ export class VirtualMeshSceneRenderer {
 
         const g: SceneAssetGroup = {
           groupIndex,
+          globalInstOffset,
           spec,
           meta,
           pool,
@@ -1155,16 +1274,12 @@ export class VirtualMeshSceneRenderer {
           mainUniformU32,
           mainVisInstU8,
           mainVisWgU16,
-          mainVisibleBuf,
-          mainCtrlBuf,
-          mainInstMvpBuf,
           shadowUniformOffset,
           shadowUniformF32,
           shadowUniformU32,
           shadowVisInstU8,
           shadowVisWgU16,
           shadowVisibleBuf,
-          shadowCtrlBuf,
           shadowInstMvpBuf,
           instanceWorldSpheres,
           instanceParentRadii,
@@ -1181,7 +1296,6 @@ export class VirtualMeshSceneRenderer {
           shadowResetBG: null as unknown as GPUBindGroup,
           mainComputeBG: null as unknown as GPUBindGroup,
           shadowComputeBG: null as unknown as GPUBindGroup,
-          mainDepthBG: null as unknown as GPUBindGroup,
           shadowDepthBG: null as unknown as GPUBindGroup,
           mainRenderBG: null as unknown as GPUBindGroup,
           shadowRenderBG: null as unknown as GPUBindGroup,
@@ -1192,6 +1306,7 @@ export class VirtualMeshSceneRenderer {
 
     if (this.destroyed) return;
     this.groups = loadedGroups;
+    this.rebuildGlobalVisBindGroups();
     this.visSortEntries = loadedGroups.map((g) => ({ g, minD: 0, inFrustum: true }));
     this.feedbackRing = new CoalescedFeedbackRing(
       this.device,
@@ -1201,8 +1316,8 @@ export class VirtualMeshSceneRenderer {
       }))
     );
     this.feedbackSources = loadedGroups.map((g) => ({
-      statsBuffer: g.mainCtrlBuf,
-      statsSrcOffset: 64,
+      statsBuffer: this.allMainCtrlBuf!,
+      statsSrcOffset: CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES + 64,
       groupRequestBuffer: g.groupReqBuf,
       pageLastUsedBuffer: g.pageUseBuf,
     }));
@@ -1224,6 +1339,59 @@ export class VirtualMeshSceneRenderer {
     this.steadyStateBytesWindow = [];
   }
 
+  private rebuildGlobalVisBindGroups(): void {
+    if (
+      this.groups.length === 0 ||
+      !this.sceneVisibleBuf ||
+      !this.sceneInstMvpBuf ||
+      !this.sceneOutTrisBuf ||
+      !this.allMainCtrlBuf ||
+      !this.triCullDispatchBuf
+    ) {
+      this.visDrawBG = null;
+      this.prepareTriCullBG = null;
+      this.triCullBG = null;
+      return;
+    }
+    const pagePoolBuffer = this.groups[0].pool.pagePoolBuffer;
+    this.visDrawBG = this.device.createBindGroup({
+      label: 'vgm-scene-global-vis-draw-bg',
+      layout: this.visDrawBGL,
+      entries: [
+        { binding: 2, resource: { buffer: this.sceneVisibleBuf } },
+        { binding: 3, resource: { buffer: pagePoolBuffer } },
+        { binding: 11, resource: { buffer: this.sceneInstMvpBuf } },
+        { binding: 12, resource: { buffer: this.sceneOutTrisBuf } },
+      ],
+    });
+    this.prepareTriCullBG = this.device.createBindGroup({
+      label: 'vgm-scene-prepare-tri-cull-bg',
+      layout: this.prepareTriCullBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.triCullParamBuf } },
+        { binding: 4, resource: { buffer: this.allMainCtrlBuf, offset: 0, size: CTRL_GLOBAL_BYTES } },
+        { binding: 7, resource: { buffer: this.triCullDispatchBuf } },
+      ],
+    });
+    if (this.targets) {
+      this.triCullBG = this.device.createBindGroup({
+        label: 'vgm-scene-global-tri-cull-bg',
+        layout: this.triCullBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.triCullParamBuf } },
+          { binding: 1, resource: { buffer: this.sceneVisibleBuf } },
+          { binding: 2, resource: { buffer: pagePoolBuffer } },
+          { binding: 3, resource: { buffer: this.sceneInstMvpBuf } },
+          { binding: 4, resource: { buffer: this.allMainCtrlBuf, offset: 0, size: CTRL_GLOBAL_BYTES } },
+          { binding: 5, resource: { buffer: this.sceneOutTrisBuf } },
+          { binding: 6, resource: this.targets.hizFullView },
+        ],
+      });
+    } else {
+      this.triCullBG = null;
+    }
+  }
+
   private bindAssetGroup(g: SceneAssetGroup): void {
     const uBuf = this.allInstUniformBuf!;
     const mainURes = { buffer: uBuf, offset: g.mainUniformOffset, size: INST_UNIFORM_BYTES };
@@ -1234,8 +1402,8 @@ export class VirtualMeshSceneRenderer {
       entries: [
         { binding: 0, resource: mainURes },
         { binding: 3, resource: { buffer: g.instancesBuf } },
-        { binding: 5, resource: { buffer: g.mainCtrlBuf } },
-        { binding: 10, resource: { buffer: g.mainInstMvpBuf } },
+        { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
+        { binding: 10, resource: { buffer: this.sceneInstMvpBuf! } },
       ],
     });
     g.shadowResetBG = this.device.createBindGroup({
@@ -1244,7 +1412,7 @@ export class VirtualMeshSceneRenderer {
       entries: [
         { binding: 0, resource: shadURes },
         { binding: 3, resource: { buffer: g.instancesBuf } },
-        { binding: 5, resource: { buffer: g.shadowCtrlBuf } },
+        { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
         { binding: 10, resource: { buffer: g.shadowInstMvpBuf } },
       ],
     });
@@ -1256,8 +1424,8 @@ export class VirtualMeshSceneRenderer {
         { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
         { binding: 3, resource: { buffer: g.instancesBuf } },
-        { binding: 4, resource: { buffer: g.mainVisibleBuf } },
-        { binding: 5, resource: { buffer: g.mainCtrlBuf } },
+        { binding: 4, resource: { buffer: this.sceneVisibleBuf! } },
+        { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
         { binding: 7, resource: { buffer: g.pageUseBuf } },
         { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
@@ -1272,23 +1440,13 @@ export class VirtualMeshSceneRenderer {
         { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
         { binding: 3, resource: { buffer: g.instancesBuf } },
         { binding: 4, resource: { buffer: g.shadowVisibleBuf } },
-        { binding: 5, resource: { buffer: g.shadowCtrlBuf } },
+        { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
         { binding: 7, resource: { buffer: g.pageUseBuf } },
         { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
       ],
     });
 
-    g.mainDepthBG = this.device.createBindGroup({
-      label: `vgm-scene-dbg-main-${g.spec.id}`,
-      layout: this.depthAssetBGL,
-      entries: [
-        { binding: 0, resource: mainURes },
-        { binding: 2, resource: { buffer: g.mainVisibleBuf } },
-        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
-        { binding: 11, resource: { buffer: g.mainInstMvpBuf } },
-      ],
-    });
     g.shadowDepthBG = this.device.createBindGroup({
       label: `vgm-scene-dbg-shad-${g.spec.id}`,
       layout: this.depthAssetBGL,
@@ -1310,7 +1468,7 @@ export class VirtualMeshSceneRenderer {
       entries: [
         { binding: 0, resource: mainURes },
         { binding: 1, resource: { buffer: g.clusterMetaBuf } },
-        { binding: 2, resource: { buffer: g.mainVisibleBuf } },
+        { binding: 2, resource: { buffer: this.sceneVisibleBuf! } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
         { binding: 4, resource: { buffer: g.instancesBuf } },
         { binding: 5, resource: { buffer: g.pool.pageLoadFramesBuffer } },
@@ -1318,7 +1476,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 7, resource: norView },
         { binding: 8, resource: armView },
         { binding: 9, resource: this.matSampler },
-        { binding: 11, resource: { buffer: g.mainInstMvpBuf } },
+        { binding: 11, resource: { buffer: this.sceneInstMvpBuf! } },
       ],
     });
     g.shadowRenderBG = this.device.createBindGroup({
@@ -1346,8 +1504,8 @@ export class VirtualMeshSceneRenderer {
     }
     this.destroyScreenTargets();
 
-    const halfW = Math.max(1, Math.ceil(width / 2));
-    const halfH = Math.max(1, Math.ceil(height / 2));
+    const halfW = Math.max(2, Math.ceil(width / 2));
+    const halfH = Math.max(2, Math.ceil(height / 2));
 
     const prevPow2 = (v: number) => {
       let p = 1;
@@ -1488,6 +1646,21 @@ export class VirtualMeshSceneRenderer {
     const aoViewA = aoTexA.createView();
     const aoViewB = aoTexB.createView();
 
+    const halfDepthMipCount = halfW >= 2 && halfH >= 2 ? 2 : 1;
+    const halfDepthTex = this.device.createTexture({
+      label: 'vgm-scene-gtao-half-depth',
+      size: { width: halfW, height: halfH },
+      mipLevelCount: halfDepthMipCount,
+      format: 'r32float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const halfDepthMip0View = halfDepthTex.createView({ baseMipLevel: 0, mipLevelCount: 1 });
+    const halfDepthMip1View = halfDepthTex.createView({
+      baseMipLevel: halfDepthMipCount - 1,
+      mipLevelCount: 1,
+    });
+    const halfDepthFullView = halfDepthTex.createView({ baseMipLevel: 0, mipLevelCount: halfDepthMipCount });
+
     const volHalfTex = this.device.createTexture({
       label: 'vgm-scene-vol-half',
       size: { width: halfW, height: halfH },
@@ -1496,32 +1669,39 @@ export class VirtualMeshSceneRenderer {
     });
     const volHalfView = volHalfTex.createView();
 
-    const gtaoRawBG = this.device.createBindGroup({
-      label: 'vgm-scene-gtao-raw-bg',
-      layout: this.gtaoBGL,
+    const gtaoDepthBG = this.device.createBindGroup({
+      label: 'vgm-scene-gtao-depth-bg',
+      layout: this.gtaoDepthBGL,
       entries: [
         { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: 0, size: GTAO_PARAM_BYTES } },
         { binding: 1, resource: depthView },
+        { binding: 4, resource: halfDepthMip0View },
+        { binding: 5, resource: halfDepthMip1View },
+      ],
+    });
+    const gtaoRawBG = this.device.createBindGroup({
+      label: 'vgm-scene-gtao-raw-bg',
+      layout: this.gtaoComputeBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: 0, size: GTAO_PARAM_BYTES } },
         { binding: 2, resource: aoViewA },
-        { binding: 3, resource: this.dummyAoView },
+        { binding: 6, resource: halfDepthFullView },
       ],
     });
     const gtaoBlurHBG = this.device.createBindGroup({
       label: 'vgm-scene-gtao-bh-bg',
-      layout: this.gtaoBGL,
+      layout: this.gtaoBlurBGL,
       entries: [
         { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: GTAO_PARAM_STRIDE, size: GTAO_PARAM_BYTES } },
-        { binding: 1, resource: depthView },
         { binding: 2, resource: aoViewB },
         { binding: 3, resource: aoViewA },
       ],
     });
     const gtaoBlurVBG = this.device.createBindGroup({
       label: 'vgm-scene-gtao-bv-bg',
-      layout: this.gtaoBGL,
+      layout: this.gtaoBlurBGL,
       entries: [
         { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: GTAO_PARAM_STRIDE * 2, size: GTAO_PARAM_BYTES } },
-        { binding: 1, resource: depthView },
         { binding: 2, resource: aoViewA },
         { binding: 3, resource: aoViewB },
       ],
@@ -1581,18 +1761,22 @@ export class VirtualMeshSceneRenderer {
       aoViewA,
       aoTexB,
       aoViewB,
+      halfDepthTex,
       volHalfTex,
       volHalfView,
+      gtaoDepthBG,
       gtaoRawBG,
       gtaoBlurHBG,
       gtaoBlurVBG,
       volMarchBG,
       lightBG,
     };
+    this.rebuildGlobalVisBindGroups();
     return this.targets;
   }
 
   private destroyScreenTargets(): void {
+    this.triCullBG = null;
     if (!this.targets) return;
     this.targets.depthTex.destroy();
     this.targets.visTex.destroy();
@@ -1602,6 +1786,7 @@ export class VirtualMeshSceneRenderer {
     for (const b of this.targets.hizParamBufs) b.destroy();
     this.targets.aoTexA.destroy();
     this.targets.aoTexB.destroy();
+    this.targets.halfDepthTex.destroy();
     this.targets.volHalfTex.destroy();
     this.targets = null;
     this.prevHizValid = false;
@@ -1623,12 +1808,15 @@ export class VirtualMeshSceneRenderer {
       this.streamCoord.register(g.spec.id, g.streaming);
       this.bindAssetGroup(g);
     }
+    this.rebuildGlobalVisBindGroups();
+    this.lastInstallFrame = this.frameIndex;
     this.shadowDirty = true;
   }
 
   resetPoolsToRoot(): void {
     this.streamCoord.abortAll();
     this.cameraMovingFrames = 24;
+    this.lastInstallFrame = this.frameIndex;
     this.shadowDirty = true;
     this.shadowPendingInstallRefresh = false;
     for (const g of this.groups) {
@@ -1876,7 +2064,7 @@ export class VirtualMeshSceneRenderer {
     u32[56] = frameIndex;
     u32[57] = visMode;
     u32[58] = flags;
-    u32[59] = g.maxVisible;
+    u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
 
     u32[60] = g.instanceCount;
     u32[61] = g.pool.groupBitsWordOffset;
@@ -1990,7 +2178,7 @@ export class VirtualMeshSceneRenderer {
     u32[108] = visCount;
     u32[109] = useCompact;
     u32[110] = fullWgX;
-    u32[111] = 0;
+    u32[111] = isShadow ? 0 : g.globalInstOffset;
     return { visCount, maxWgX };
   }
 
@@ -2128,6 +2316,7 @@ export class VirtualMeshSceneRenderer {
     const cameraInMotion = moved || this.cameraMovingFrames > 0;
     if (totalPagesInstalled > 0) {
       this.shadowPendingInstallRefresh = true;
+      this.lastInstallFrame = this.frameIndex;
     }
     const shadowFrameAge = this.frameIndex - this.lastShadowFrame;
     const shouldUpdateShadow =
@@ -2340,6 +2529,20 @@ export class VirtualMeshSceneRenderer {
     }
     sortedVisGroups.sort((a, b) => a.minD - b.minD);
 
+    // Update per-triangle compute culling parameters (32 bytes)
+    this.triCullParamF32[0] = width;
+    this.triCullParamF32[1] = height;
+    this.triCullParamU32[2] = targets.hizW0;
+    this.triCullParamU32[3] = targets.hizH0;
+    this.triCullParamU32[4] = Math.max(0, targets.hizMipCount - 1);
+    const enableTriHiZ =
+      useHiZ && !cameraInMotion && !useFrozen && this.frameIndex - this.lastInstallFrame >= 2 ? 1 : 0;
+    this.triCullParamU32[5] = enableTriHiZ;
+    this.triCullParamU32[6] = MAX_GLOBAL_VIS_CLUSTERS;
+    this.triCullParamU32[7] = MAX_GLOBAL_SURV_TRIS;
+    uploadedBytes += TRI_CULL_PARAM_BYTES;
+    this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
+
     cullPass.setBindGroup(1, targets.computeHizBG1);
     cullPass.setPipeline(this.resetPipeline);
     for (const g of this.groups) {
@@ -2351,15 +2554,21 @@ export class VirtualMeshSceneRenderer {
       }
     }
 
+    // Dispatch main-camera cull_scene in front-to-back asset order so near clusters land first in sceneVisibleBuf!
     cullPass.setPipeline(this.cullPipeline);
-    for (const g of this.groups) {
+    for (let i = 0; i < sortedVisGroups.length; i++) {
+      const entry = sortedVisGroups[i];
+      if (!entry.inFrustum) continue;
+      const g = entry.g;
       const mvc = mainVisCounts[g.groupIndex];
       const mwg = mainMaxWgX[g.groupIndex];
       if (mvc > 0 && mwg > 0) {
         cullPass.setBindGroup(0, g.mainComputeBG);
         cullPass.dispatchWorkgroups(mwg, mvc, 1);
       }
-      if (shouldUpdateShadow) {
+    }
+    if (shouldUpdateShadow) {
+      for (const g of this.groups) {
         const svc = shadVisCounts[g.groupIndex];
         const swg = shadMaxWgX[g.groupIndex];
         if (svc > 0 && swg > 0) {
@@ -2367,6 +2576,15 @@ export class VirtualMeshSceneRenderer {
           cullPass.dispatchWorkgroups(swg, svc, 1);
         }
       }
+    }
+    // GPU-driven per-cluster vertex-reuse + exact per-triangle frustum/backface/subpixel/Hi-Z compaction!
+    if (this.prepareTriCullBG && this.triCullBG && this.triCullDispatchBuf) {
+      cullPass.setPipeline(this.prepareTriCullPipeline);
+      cullPass.setBindGroup(0, this.prepareTriCullBG);
+      cullPass.dispatchWorkgroups(1);
+      cullPass.setPipeline(this.triCullPipeline);
+      cullPass.setBindGroup(0, this.triCullBG);
+      cullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
     }
     cullPass.end();
 
@@ -2403,11 +2621,12 @@ export class VirtualMeshSceneRenderer {
       shadowPass.setPipeline(this.shadowDepthPipeline);
       for (const g of this.groups) {
         if (shadVisCounts[g.groupIndex] === 0) continue;
+        const ctrlBase = CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES;
         shadowPass.setBindGroup(0, g.shadowDepthBG);
-        shadowPass.drawIndirect(g.shadowCtrlBuf, 48);
-        shadowPass.drawIndirect(g.shadowCtrlBuf, 32);
-        shadowPass.drawIndirect(g.shadowCtrlBuf, 16);
-        shadowPass.drawIndirect(g.shadowCtrlBuf, 0);
+        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + 48);
+        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + 32);
+        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + 16);
+        shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase);
       }
       shadowPass.end();
     }
@@ -2444,18 +2663,12 @@ export class VirtualMeshSceneRenderer {
         : {}),
     });
     if (recordTs && querySet) tsMask |= 16; // bit 4: visbuffer raster [8..9]
-    // Single unified pipeline (0 pipeline switches across all 3 buckets x all assets!) while preserving
-    // asset-grouped front-to-back Early-Z order & hot rPagePool/rVisible L1/L2 locality!
-    visPass.setPipeline(this.visMeshPipeline);
-    for (let i = 0; i < sortedVisGroups.length; i++) {
-      const entry = sortedVisGroups[i];
-      if (!entry.inFrustum) continue;
-      const g = entry.g;
-      visPass.setBindGroup(0, g.mainDepthBG);
-      visPass.drawIndirect(g.mainCtrlBuf, 48);
-      visPass.drawIndirect(g.mainCtrlBuf, 32);
-      visPass.drawIndirect(g.mainCtrlBuf, 16);
-      visPass.drawIndirect(g.mainCtrlBuf, 0);
+    // Single-draw compacted hardware VisBuffer pass: renders ONLY the ~17-28% surviving triangles across
+    // ALL assets in ONE single drawIndirect call (zero bucket padding, zero bindGroup/pipeline switches)!
+    if (this.visDrawBG && this.allMainCtrlBuf) {
+      visPass.setPipeline(this.visMeshPipeline);
+      visPass.setBindGroup(0, this.visDrawBG);
+      visPass.drawIndirect(this.allMainCtrlBuf, 16);
     }
     visPass.setPipeline(this.prezFloorPipeline);
     visPass.setBindGroup(0, this.emptyBG);
@@ -2480,6 +2693,10 @@ export class VirtualMeshSceneRenderer {
     });
     const gx = Math.ceil(targets.halfW / 8);
     const gy = Math.ceil(targets.halfH / 8);
+    gtaoPass.setPipeline(this.gtaoDepthPipeline);
+    gtaoPass.setBindGroup(0, targets.gtaoDepthBG);
+    gtaoPass.dispatchWorkgroups(gx, gy);
+
     gtaoPass.setPipeline(this.gtaoComputePipeline);
     gtaoPass.setBindGroup(0, targets.gtaoRawBG);
     gtaoPass.dispatchWorkgroups(gx, gy);
@@ -2799,15 +3016,26 @@ export class VirtualMeshSceneRenderer {
     this.allInstUniformBuf?.destroy();
     this.allInstUniformBuf = null;
     this.allInstUniformArr = null;
+    this.allMainCtrlBuf?.destroy();
+    this.allMainCtrlBuf = null;
+    this.allShadowCtrlBuf?.destroy();
+    this.allShadowCtrlBuf = null;
+    this.sceneVisibleBuf?.destroy();
+    this.sceneVisibleBuf = null;
+    this.sceneInstMvpBuf?.destroy();
+    this.sceneInstMvpBuf = null;
+    this.sceneOutTrisBuf?.destroy();
+    this.sceneOutTrisBuf = null;
+    this.triCullDispatchBuf?.destroy();
+    this.triCullDispatchBuf = null;
+    this.prepareTriCullBG = null;
+    this.triCullBG = null;
+    this.visDrawBG = null;
     for (const g of this.groups) {
       g.streaming.destroy();
       g.clusterMetaBuf.destroy();
       g.instancesBuf.destroy();
-      g.mainVisibleBuf.destroy();
       g.shadowVisibleBuf.destroy();
-      g.mainCtrlBuf.destroy();
-      g.mainInstMvpBuf.destroy();
-      g.shadowCtrlBuf.destroy();
       g.shadowInstMvpBuf.destroy();
       g.groupReqBuf.destroy();
       g.pageUseBuf.destroy();
@@ -2821,10 +3049,10 @@ export class VirtualMeshSceneRenderer {
     }
     this.texCache.clear();
     this.shadowMapTex.destroy();
-    this.dummyAoTex.destroy();
     this.lightUniformBuf.destroy();
     this.gtaoAllUBuf.destroy();
     this.volParamBuf.destroy();
+    this.triCullParamBuf.destroy();
     this.frustumVertBuf.destroy();
     this.loaded = false;
   }

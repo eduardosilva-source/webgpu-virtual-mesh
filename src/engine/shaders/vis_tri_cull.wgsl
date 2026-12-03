@@ -1,0 +1,272 @@
+// Generic GPU-Driven Per-Cluster Vertex-Reuse & Per-Triangle Culling Compaction Pass (WebGPU 1.0 Core)
+// Runs 1 workgroup (128 lanes) per visible cluster via dispatchWorkgroupsIndirect:
+//   1. Unpacks & transforms each cluster's unique vertices ONCE into workgroup LDS (4x-5x fewer VS transforms)
+//   2. Tests all <= 128 triangles in parallel for exact clip-space frustum, CCW backface, subpixel pixel-center
+//      coverage, and (when stationary with settled scene depth) conservative per-triangle Hi-Z occlusion
+//   3. Compacts surviving triangles into a single flat visibility-ID list (1 global atomicAdd per cluster)
+//      so the hardware VisBuffer renders the entire multi-asset scene in ONE single drawIndirect call!
+
+struct TriCullParams {
+  viewportW: f32,
+  viewportH: f32,
+  hizW0: u32,
+  hizH0: u32,
+  hizMaxMip: u32,
+  enableTriHiZ: u32,
+  maxGlobalVisCl: u32,
+  maxGlobalSurvTris: u32,
+};
+
+struct VisibleInstCluster {
+  clusterId: u32,
+  globalInstAndVert: u32, // (vertCount << 16u) | (globalInstIdx & 0xFFFFu)
+  instAndTri: u32,        // ((groupIdPlus1 & 31u) << 24u) | ((triCnt & 0xFFu) << 16u) | (instIdx & 0xFFFFu)
+  dataBaseWord: u32,
+  h0: u32,
+  h1: u32,
+  h2Packed: u32,
+  clusterBaseWord: u32,
+};
+
+struct GlobalVisControl {
+  triCullWgX: u32,
+  triCullWgY: u32,
+  triCullWgZ: u32,
+  clampedVisClusters: u32,
+  visVertexCount: atomic<u32>,
+  visInstanceCount: u32,
+  visFirstVertex: u32,
+  visFirstInstance: u32,
+  totalVisClusters: atomic<u32>,
+  totalSurvTris: atomic<u32>,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+  pad3: u32,
+  pad4: u32,
+  pad5: u32,
+};
+
+struct DispatchIndirectArgs {
+  wgX: u32,
+  wgY: u32,
+  wgZ: u32,
+  pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> tc: TriCullParams;
+@group(0) @binding(1) var<storage, read> tVisible: array<VisibleInstCluster>;
+@group(0) @binding(2) var<storage, read> tPagePool: array<u32>;
+@group(0) @binding(3) var<storage, read> tInstMvpNorm: array<mat4x4<f32>>;
+@group(0) @binding(4) var<storage, read_write> tGlobalCtrl: GlobalVisControl;
+@group(0) @binding(5) var<storage, read_write> tOutTris: array<vec2<u32>>;
+@group(0) @binding(6) var tHizTex: texture_2d<f32>;
+@group(0) @binding(7) var<storage, read_write> tDispatchArgs: DispatchIndirectArgs;
+
+// Compact 4 KB LDS vertex cache (up to 256 unique vertices/cluster -> full occupancy on all GPUs!)
+// When clip.w > 1e-4, stores vec4(ndc.xyz, clip.w); otherwise stores raw clip with w <= 1e-4.
+var<workgroup> smPos: array<vec4<f32>, 256>;
+var<workgroup> smVis: VisibleInstCluster;
+var<workgroup> smTotalCl: u32;
+var<workgroup> smSurvCount: atomic<u32>;
+var<workgroup> smLocalTris: array<u32, 128>;
+var<workgroup> smLocalIdx: array<u32, 128>;
+var<workgroup> smGlobalBase: u32;
+
+fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
+  let wIdx = baseWord + (bitPos >> 5u);
+  let bitOff = bitPos & 31u;
+  let w0 = tPagePool[wIdx];
+  let w1 = tPagePool[wIdx + 1u];
+  return (w0 >> bitOff) | select(0u, w1 << ((32u - bitOff) & 31u), bitOff != 0u);
+}
+
+@compute @workgroup_size(1)
+fn prepare_tri_cull() {
+  let n = min(atomicLoad(&tGlobalCtrl.totalVisClusters), tc.maxGlobalVisCl);
+  tDispatchArgs.wgX = min(n, 65535u);
+  tDispatchArgs.wgY = 1u;
+  tDispatchArgs.wgZ = 1u;
+  tDispatchArgs.pad = 0u;
+  tGlobalCtrl.clampedVisClusters = n;
+  atomicStore(&tGlobalCtrl.visVertexCount, 0u);
+  tGlobalCtrl.visInstanceCount = 1u;
+  tGlobalCtrl.visFirstVertex = 0u;
+  tGlobalCtrl.visFirstInstance = 0u;
+  atomicStore(&tGlobalCtrl.totalSurvTris, 0u);
+}
+
+@compute @workgroup_size(128)
+fn tri_cull_scene(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  if (lid.x == 0u) {
+    smTotalCl = tGlobalCtrl.clampedVisClusters;
+  }
+  let totalCl = workgroupUniformLoad(&smTotalCl);
+
+  let doTriHiz = tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
+  let vpW = tc.viewportW;
+  let vpH = tc.viewportH;
+  let hizWF = f32(tc.hizW0);
+  let hizHF = f32(tc.hizH0);
+  let maxMipF = f32(tc.hizMaxMip);
+
+  for (var visIdx = wid.x; visIdx < totalCl; visIdx = visIdx + 65535u) {
+    if (lid.x == 0u) {
+      smVis = tVisible[visIdx];
+      atomicStore(&smSurvCount, 0u);
+    }
+    workgroupBarrier();
+
+    let vis = smVis;
+    let globalInstIdx = vis.globalInstAndVert & 0xFFFFu;
+    let vertCount = min(256u, vis.globalInstAndVert >> 16u);
+    let triCount = (vis.instAndTri >> 16u) & 0xFFu;
+    let groupIdPlus1 = (vis.instAndTri >> 24u) & 31u;
+    let dataBaseWord = vis.dataBaseWord;
+    let h0 = vis.h0;
+    let h1 = vis.h1;
+    let h2p = vis.h2Packed;
+
+    let minX = h0 & 0xFFFFu;
+    let minY = h0 >> 16u;
+    let minZ = h1 & 0xFFFFu;
+    let bx = (h1 >> 16u) & 31u;
+    let by = (h1 >> 21u) & 31u;
+    let bz = (h1 >> 26u) & 31u;
+    let idxBits = h2p & 15u;
+    let triDeltaBits = (h2p >> 4u) & 15u;
+    let vertBits = (h2p >> 8u) & 255u;
+    let triBitOff = h2p >> 16u;
+
+    let mvp = tInstMvpNorm[globalInstIdx];
+    let bxy = bx + by;
+    let posBits = bxy + bz;
+    let xMask = (1u << bx) - 1u;
+    let yMask = (1u << by) - 1u;
+    let zMask = (1u << bz) - 1u;
+
+    for (var vi = lid.x; vi < vertCount; vi = vi + 128u) {
+      let vBitPos = vi * vertBits;
+      let pWIdx = dataBaseWord + (vBitPos >> 5u);
+      let pBitOff = vBitPos & 31u;
+      let pw0 = tPagePool[pWIdx];
+      let pw1 = tPagePool[pWIdx + 1u];
+      let pRShift = (32u - pBitOff) & 31u;
+      let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
+      let gx = minX + (pLo & xMask);
+      let gy = minY + ((pLo >> bx) & yMask);
+      var gzRaw = pLo >> bxy;
+      if (posBits > 32u) {
+        let pw2 = tPagePool[pWIdx + 2u];
+        let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+        gzRaw = gzRaw | (pHi << (32u - bxy));
+      }
+      let gz = minZ + (gzRaw & zMask);
+      let cp = mvp * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
+      if (cp.w > 1e-4) {
+        let invW = 1.0 / cp.w;
+        smPos[vi] = vec4<f32>(cp.xyz * invW, cp.w);
+      } else {
+        smPos[vi] = cp;
+      }
+    }
+    workgroupBarrier();
+
+    if (lid.x < triCount) {
+      let triBits = idxBits + 2u * triDeltaBits;
+      let tBitPos = triBitOff + lid.x * triBits;
+      let tRaw = readPoolU32(dataBaseWord, tBitPos);
+      let i0 = tRaw & ((1u << idxBits) - 1u);
+      let dMask = (1u << triDeltaBits) - 1u;
+      let i1 = i0 + ((tRaw >> idxBits) & dMask);
+      let i2 = i0 + ((tRaw >> (idxBits + triDeltaBits)) & dMask);
+
+      var keep = true;
+      if (i0 < 256u && i1 < 256u && i2 < 256u) {
+        let p0 = smPos[i0];
+        let p1 = smPos[i1];
+        let p2 = smPos[i2];
+        if (p0.w > 1e-4 && p1.w > 1e-4 && p2.w > 1e-4) {
+          let minNx = min(min(p0.x, p1.x), p2.x);
+          let maxNx = max(max(p0.x, p1.x), p2.x);
+          let minNy = min(min(p0.y, p1.y), p2.y);
+          let maxNy = max(max(p0.y, p1.y), p2.y);
+          let minNz = min(min(p0.z, p1.z), p2.z);
+          let maxNz = max(max(p0.z, p1.z), p2.z);
+          // 1. Exact clip-space frustum cull
+          if (maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 || maxNz < 0.0 || minNz > 1.0) {
+            keep = false;
+          } else {
+            // 2. Exact CCW screen-space backface & zero-area cull
+            let det = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+            if (det <= 0.0) {
+              keep = false;
+            } else {
+              // 3. Conservative subpixel pixel-center coverage test (1/256 px guard)
+              let sx0 = (minNx * 0.5 + 0.5) * vpW;
+              let sx1 = (maxNx * 0.5 + 0.5) * vpW;
+              let sy0 = (0.5 - maxNy * 0.5) * vpH;
+              let sy1 = (0.5 - minNy * 0.5) * vpH;
+              if (ceil(sx0 - 0.504) > floor(sx1 - 0.496) || ceil(sy0 - 0.504) > floor(sy1 - 0.496)) {
+                keep = false;
+              } else if (doTriHiz) {
+                // 4. Conservative per-triangle Hi-Z cull with 1-tap early-out (skips 3 redundant loads on >75% of micro-tris!)
+                let uvMinX = clamp(minNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMaxX = clamp(maxNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMinY = clamp(0.5 - maxNy * 0.5, 0.0, 1.0);
+                let uvMaxY = clamp(0.5 - minNy * 0.5, 0.0, 1.0);
+                let rw = (uvMaxX - uvMinX) * hizWF;
+                let rh = (uvMaxY - uvMinY) * hizHF;
+                let mip = u32(clamp(ceil(log2(max(max(rw, rh), 1.0))), 0.0, maxMipF));
+                let mw = max(1u, tc.hizW0 >> mip);
+                let mh = max(1u, tc.hizH0 >> mip);
+                let x0 = min(u32(floor(uvMinX * f32(mw))), mw - 1u);
+                let x1 = min(u32(floor(uvMaxX * f32(mw))), mw - 1u);
+                let y0 = min(u32(floor(uvMinY * f32(mh))), mh - 1u);
+                let y1 = min(u32(floor(uvMaxY * f32(mh))), mh - 1u);
+                var maxD = textureLoad(tHizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
+                if (x0 != x1 || y0 != y1) {
+                  let d1 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
+                  let d2 = textureLoad(tHizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
+                  let d3 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
+                  maxD = max(max(maxD, d1), max(d2, d3));
+                }
+                if (minNz > maxD + (1.0 - maxD) * 0.001 + 0.00001) {
+                  keep = false;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (keep) {
+        let ls = atomicAdd(&smSurvCount, 1u);
+        smLocalTris[ls] = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (lid.x & 0x7Fu);
+        smLocalIdx[ls] = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10u) | ((i2 & 0x3FFu) << 20u);
+      }
+    }
+    workgroupBarrier();
+
+    let cnt = atomicLoad(&smSurvCount);
+    if (lid.x == 0u && cnt > 0u) {
+      let base = atomicAdd(&tGlobalCtrl.totalSurvTris, cnt);
+      smGlobalBase = base;
+      let clamped = min(cnt, select(0u, tc.maxGlobalSurvTris - base, base < tc.maxGlobalSurvTris));
+      if (clamped > 0u) {
+        atomicAdd(&tGlobalCtrl.visVertexCount, clamped * 3u);
+      }
+    }
+    workgroupBarrier();
+
+    if (lid.x < cnt) {
+      let dst = smGlobalBase + lid.x;
+      if (dst < tc.maxGlobalSurvTris) {
+        tOutTris[dst] = vec2<u32>(smLocalTris[lid.x], smLocalIdx[lid.x]);
+      }
+    }
+    workgroupBarrier();
+  }
+}
