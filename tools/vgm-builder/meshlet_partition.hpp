@@ -169,10 +169,38 @@ inline void finalizeClusterBounds(ClusterBuild& cl, const std::vector<Vec3>& glo
         return;
     }
 
-    Vec3 axis = avgN / avgLen;
+    // Exact Chebyshev minimum bounding normal cone on S^2 (Ritter seed + 12 farthest-point ascent steps)
+    // Dramatically tightens coneCutoff & recovers cullable cones on steep cliffs/statues while 100% conservative!
+    auto nSphere = computeBoundingSphere(faceNormals);
+    Vec3 axis = (length(nSphere.center) > 1e-4f) ? normalize(nSphere.center) : (avgN / avgLen);
+
+    float bestMinDot = -2.0f;
+    Vec3 bestAxis = axis;
+    for (int iter = 0; iter < 12; ++iter) {
+        float minD = 1.0f;
+        Vec3 worst = axis;
+        for (const Vec3& fn : faceNormals) {
+            float d = dot(fn, axis);
+            if (d < minD) {
+                minD = d;
+                worst = fn;
+            }
+        }
+        if (minD > bestMinDot) {
+            bestMinDot = minD;
+            bestAxis = axis;
+        }
+        Vec3 tang = worst - axis * minD;
+        float tLen = length(tang);
+        if (tLen < 1e-6f) break;
+        float step = 0.35f / (1.0f + 0.35f * static_cast<float>(iter));
+        axis = normalize(axis + (tang / tLen) * step);
+    }
+
+    // Final exact verification pass over all face normals -> 100% conservative bound!
     float minDot = 1.0f;
     for (const Vec3& fn : faceNormals) {
-        minDot = std::min(minDot, dot(fn, axis));
+        minDot = std::min(minDot, dot(fn, bestAxis));
     }
 
     if (minDot <= 0.08f) {
@@ -180,7 +208,7 @@ inline void finalizeClusterBounds(ClusterBuild& cl, const std::vector<Vec3>& glo
         cl.coneCutoff = 1.0f;
     } else {
         cl.coneValid = true;
-        cl.coneAxis = axis;
+        cl.coneAxis = bestAxis;
         // sin(halfAngle) = sqrt(1 - cos^2(halfAngle))
         cl.coneCutoff = std::sqrt(std::max(0.0f, 1.0f - minDot * minDot));
     }

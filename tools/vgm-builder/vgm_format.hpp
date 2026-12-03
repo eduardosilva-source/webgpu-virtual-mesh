@@ -291,13 +291,20 @@ inline uint32_t packNormalCone(const Vec3& axis, float cutoff, bool valid) {
         int32_t q = std::clamp(static_cast<int32_t>(std::lround(v * 127.0f)), -127, 127);
         return static_cast<uint32_t>(q & 0xFF);
     };
-    if (!valid || cutoff >= 0.96f) {
-        // Cutoff = 127 (decoded ~1.0 -> shader checks cutoff >= 0.98 to skip culling)
+    if (!valid || cutoff >= 0.97f) {
+        // Cutoff = 127 (decoded 1.0 -> shader checks cutoff >= 0.99 to skip culling)
         return s8(0.0f) | (s8(1.0f) << 8) | (s8(0.0f) << 16) | (127u << 24);
     }
     Vec3 a = normalize(axis);
-    // Conservative bias (+0.025) to account for 8-bit quantization of axis and cutoff
-    float safeCutoff = std::min(0.99f, cutoff + 0.025f);
+    // Exact angular quantization guard: inflate half-angle by +0.015 rad (> 2x max snorm8 axis error 0.0068 rad)
+    // plus +0.006 snorm8 cutoff rounding guard -> 100% conservative for exact spherical cone-vs-sphere test!
+    float cosT = std::sqrt(std::max(0.0f, 1.0f - cutoff * cutoff));
+    constexpr float kCosEps = 0.9998875f; // cos(0.015 rad)
+    constexpr float kSinEps = 0.0149994f; // sin(0.015 rad)
+    float safeCutoff = cutoff * kCosEps + cosT * kSinEps + 0.006f;
+    if (safeCutoff >= 0.985f) {
+        return s8(0.0f) | (s8(1.0f) << 8) | (s8(0.0f) << 16) | (127u << 24);
+    }
     return s8(a.x) | (s8(a.y) << 8) | (s8(a.z) << 16) | (s8(safeCutoff) << 24);
 }
 

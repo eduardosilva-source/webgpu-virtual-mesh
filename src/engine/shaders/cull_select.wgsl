@@ -132,17 +132,25 @@ fn unpackSnorm8(b: u32) -> f32 {
 
 fn isBackfaceCulled(cullSphere: vec4<f32>, conePacked: u32, camPos: vec3<f32>) -> bool {
   let cutoff = unpackSnorm8((conePacked >> 24u) & 0xFFu);
-  if (cutoff >= 0.97) {
+  if (cutoff >= 0.99) {
     return false;
   }
-  let axis = vec3<f32>(
+  let rawAxis = vec3<f32>(
     unpackSnorm8(conePacked & 0xFFu),
     unpackSnorm8((conePacked >> 8u) & 0xFFu),
     unpackSnorm8((conePacked >> 16u) & 0xFFu)
   );
   let toCenter = cullSphere.xyz - camPos;
-  let dist = length(toCenter);
-  return dot(toCenter, axis) >= (cutoff * dist + cullSphere.w);
+  let cRaw = dot(toCenter, rawAxis);
+  if (cRaw <= 0.0) {
+    return false;
+  }
+  // Exact spherical cone-vs-sphere backface test: min_{n in cone, p in B(C,R)} (p - E).n > 0
+  // <=> D*cos(phi + theta) > R <=> c*cos(theta) - s*sin(theta) > R
+  let c = cRaw * inverseSqrt(dot(rawAxis, rawAxis));
+  let s = sqrt(max(0.0, dot(toCenter, toCenter) - c * c));
+  let cosT = sqrt(max(0.0, 1.0 - cutoff * cutoff));
+  return (c * cosT - s * cutoff) > cullSphere.w;
 }
 
 fn isOccludedByHiZ(sphere: vec4<f32>, viewMat: mat4x4<f32>, projMat: mat4x4<f32>) -> bool {

@@ -145,18 +145,29 @@ fn unpackSnorm8(b: u32) -> f32 {
   return f32(s) / 127.0;
 }
 
-fn isBackfaceCulledMat(worldSphere: vec4<f32>, conePacked: u32, inst: CanyonInstance, camPos: vec3<f32>) -> bool {
+fn isBackfaceCulledLocal(localSphere: vec4<f32>, conePacked: u32, inst: CanyonInstance, camPos: vec3<f32>) -> bool {
   let cutoff = unpackSnorm8((conePacked >> 24u) & 0xFFu);
-  if (cutoff >= 0.96) { return false; }
-  let localAxis = vec3<f32>(
+  if (cutoff >= 0.99) { return false; }
+  // Exact local-space backface test: (Mp - ME).((M^-1)^T n) == (p - M^-1 E).n, 100% exact under non-uniform scale!
+  // Since inst.normalMat = R * S^-1, its transpose N^T = S^-1 * R^T = A^-1!
+  let camDelta = camPos - inst.model[3].xyz;
+  let localCam = vec3<f32>(
+    dot(inst.normalMat[0].xyz, camDelta),
+    dot(inst.normalMat[1].xyz, camDelta),
+    dot(inst.normalMat[2].xyz, camDelta)
+  );
+  let rawAxis = vec3<f32>(
     unpackSnorm8(conePacked & 0xFFu),
     unpackSnorm8((conePacked >> 8u) & 0xFFu),
     unpackSnorm8((conePacked >> 16u) & 0xFFu)
   );
-  let axis = normalize((inst.normalMat * vec4<f32>(localAxis, 0.0)).xyz);
-  let toCenter = worldSphere.xyz - camPos;
-  let dist = length(toCenter);
-  return dot(toCenter, axis) >= (cutoff * dist + worldSphere.w);
+  let toCenter = localSphere.xyz - localCam;
+  let cRaw = dot(toCenter, rawAxis);
+  if (cRaw <= 0.0) { return false; }
+  let c = cRaw * inverseSqrt(dot(rawAxis, rawAxis));
+  let s = sqrt(max(0.0, dot(toCenter, toCenter) - c * c));
+  let cosT = sqrt(max(0.0, 1.0 - cutoff * cutoff));
+  return (c * cosT - s * cutoff) > localSphere.w;
 }
 
 fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
@@ -373,7 +384,7 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (recordStats) { atomicAdd(&ctrl.frustumCulled, 1u); }
     return;
   }
-  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledMat(wCullSphere, cl.normalConePacked, inst, cullCamPos)) {
+  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledLocal(cl.cullSphere, cl.normalConePacked, inst, cullCamPos)) {
     if (recordStats) { atomicAdd(&ctrl.backfaceCulled, 1u); }
     return;
   }
