@@ -55,7 +55,7 @@ fn shadeSceneSurfaceCore(
   let toCam = camPos - worldPos;
   let dist = length(toCam);
   let V = toCam / max(dist, 0.001);
-  let sunDir = normalize(clight.sunDirAndShadow.xyz);
+  let sunDir = clight.sunDirAndShadow.xyz;
 
   let sunCol = vec3<f32>(4.2, 3.9, 3.4);
   let lo = evalSunCookTorrance(N, V, sunDir, albedo, roughnessIn, normalVariance, vec3<f32>(0.04), sunCol, sunVis);

@@ -19,13 +19,13 @@ struct TriCullParams {
 
 struct VisibleInstCluster {
   clusterId: u32,
-  globalInstAndVert: u32, // (vertCount << 16u) | (globalInstIdx & 0xFFFFu)
-  instAndTri: u32,        // ((groupIdPlus1 & 31u) << 24u) | ((triCnt & 0xFFu) << 16u) | (instIdx & 0xFFFFu)
+  globalInstAndVert: u32, // (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
+  instAndTri: u32,        // (bv & 31u) << 25 | (groupIdPlus1 & 31u) << 20 | (triCnt & 0xFFu) << 12 | (instIdx & 0xFFFu)
   dataBaseWord: u32,
   h0: u32,
   h1: u32,
   h2Packed: u32,
-  clusterBaseWord: u32,
+  uvMin: u32,
 };
 
 struct GlobalVisControl {
@@ -122,10 +122,10 @@ fn tri_cull_scene(
     if (lid.x < 4u) {
       atomicStore(&smMask[lid.x], 0u);
     }
-    let globalInstIdx = vis.globalInstAndVert & 0xFFFFu;
-    let vertCount = min(256u, vis.globalInstAndVert >> 16u);
-    let triCount = (vis.instAndTri >> 16u) & 0xFFu;
-    let groupIdPlus1 = (vis.instAndTri >> 24u) & 31u;
+    let globalInstIdx = vis.globalInstAndVert & 0x3FFFu;
+    let vertCount = min(256u, (vis.globalInstAndVert >> 14u) & 511u);
+    let triCount = (vis.instAndTri >> 12u) & 0xFFu;
+    let groupIdPlus1 = (vis.instAndTri >> 20u) & 31u;
     let dataBaseWord = vis.dataBaseWord;
     let h0 = vis.h0;
     let h1 = vis.h1;
@@ -161,8 +161,10 @@ fn tri_cull_scene(
       let gy = minY + ((pLo >> bx) & yMask);
       var gzRaw = pLo >> bxy;
       if (posBits > 32u) {
-        let pw2 = tPagePool[pWIdx + 2u];
-        let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+        var pHi = pw1 >> pBitOff;
+        if (pBitOff + posBits > 64u) {
+          pHi = pHi | (tPagePool[pWIdx + 2u] << pRShift);
+        }
         gzRaw = gzRaw | (pHi << (32u - bxy));
       }
       let gz = minZ + (gzRaw & zMask);
@@ -194,19 +196,19 @@ fn tri_cull_scene(
         let p1 = smPos[i1];
         let p2 = smPos[i2];
         if (p0.w > 1e-4 && p1.w > 1e-4 && p2.w > 1e-4) {
-          let minNx = min(min(p0.x, p1.x), p2.x);
-          let maxNx = max(max(p0.x, p1.x), p2.x);
-          let minNy = min(min(p0.y, p1.y), p2.y);
-          let maxNy = max(max(p0.y, p1.y), p2.y);
-          let minNz = min(min(p0.z, p1.z), p2.z);
-          let maxNz = max(max(p0.z, p1.z), p2.z);
-          // 1. Exact clip-space frustum cull
-          if (maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 || maxNz < 0.0 || minNz > 1.0) {
+          // 1. Exact 2-mul CCW screen-space backface & zero-area cull FIRST (kills ~50% of tris before bounds!)
+          let det = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+          if (det <= 0.0) {
             keep = false;
           } else {
-            // 2. Exact CCW screen-space backface & zero-area cull
-            let det = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-            if (det <= 0.0) {
+            let minNx = min(min(p0.x, p1.x), p2.x);
+            let maxNx = max(max(p0.x, p1.x), p2.x);
+            let minNy = min(min(p0.y, p1.y), p2.y);
+            let maxNy = max(max(p0.y, p1.y), p2.y);
+            let minNz = min(min(p0.z, p1.z), p2.z);
+            let maxNz = max(max(p0.z, p1.z), p2.z);
+            // 2. Exact clip-space frustum cull
+            if (maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 || maxNz < 0.0 || minNz > 1.0) {
               keep = false;
             } else {
               // 3. Conservative subpixel pixel-center coverage test (1/256 px guard)
@@ -217,29 +219,41 @@ fn tri_cull_scene(
               if (ceil(uvX0 * vpW - 0.504) > floor(uvX1 * vpW - 0.496) || ceil(uvY0 * vpH - 0.504) > floor(uvY1 * vpH - 0.496)) {
                 keep = false;
               } else if (doTriHiz) {
-                // 4. Conservative per-triangle Hi-Z cull with 1-tap early-out (skips 3 redundant loads on >75% of micro-tris!)
+                // 4. Monotone 1-tap early-out + mip-0 fast-path conservative per-triangle Hi-Z cull
+                // (visible front-surface micro-tris exit in 1 textureLoad & 0 log2 SFU ops!)
                 let uvMinX = clamp(uvX0, 0.0, 1.0);
                 let uvMaxX = clamp(uvX1, 0.0, 1.0);
                 let uvMinY = clamp(uvY0, 0.0, 1.0);
                 let uvMaxY = clamp(uvY1, 0.0, 1.0);
                 let rw = (uvMaxX - uvMinX) * hizWF;
                 let rh = (uvMaxY - uvMinY) * hizHF;
-                let mip = u32(clamp(ceil(log2(max(max(rw, rh), 1.0))), 0.0, maxMipF));
-                let mw = max(1u, tc.hizW0 >> mip);
-                let mh = max(1u, tc.hizH0 >> mip);
+                let maxDim = max(rw, rh);
+                var mip = 0u;
+                var mw = tc.hizW0;
+                var mh = tc.hizH0;
+                if (maxDim > 1.0) {
+                  mip = u32(clamp(ceil(log2(maxDim)), 1.0, maxMipF));
+                  mw = max(1u, tc.hizW0 >> mip);
+                  mh = max(1u, tc.hizH0 >> mip);
+                }
                 let x0 = min(u32(floor(uvMinX * f32(mw))), mw - 1u);
                 let x1 = min(u32(floor(uvMaxX * f32(mw))), mw - 1u);
                 let y0 = min(u32(floor(uvMinY * f32(mh))), mh - 1u);
                 let y1 = min(u32(floor(uvMaxY * f32(mh))), mh - 1u);
-                var maxD = textureLoad(tHizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
-                if (x0 != x1 || y0 != y1) {
-                  let d1 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
-                  let d2 = textureLoad(tHizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
-                  let d3 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
-                  maxD = max(max(maxD, d1), max(d2, d3));
-                }
-                if (minNz > maxD + (1.0 - maxD) * 0.001 + 0.00001) {
-                  keep = false;
+                let mipI = i32(mip);
+                let d0 = textureLoad(tHizTex, vec2<i32>(i32(x0), i32(y0)), mipI).r;
+                if (minNz > d0 + (1.0 - d0) * 0.001 + 0.00001) {
+                  var maxD = d0;
+                  if (x0 != x1 || y0 != y1) {
+                    // Issue remaining 3 corners in parallel (single L1/L2 latency flight on RDNA3!)
+                    let d1 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y0)), mipI).r;
+                    let d2 = textureLoad(tHizTex, vec2<i32>(i32(x0), i32(y1)), mipI).r;
+                    let d3 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y1)), mipI).r;
+                    maxD = max(max(d0, d1), max(d2, d3));
+                  }
+                  if (minNz > maxD + (1.0 - maxD) * 0.001 + 0.00001) {
+                    keep = false;
+                  }
                 }
               }
             }

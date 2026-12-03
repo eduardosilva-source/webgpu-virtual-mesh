@@ -359,6 +359,12 @@ export class VirtualMeshSceneRenderer {
   private prevViewMat = new Float32Array(16);
   private prevProjMat = new Float32Array(16);
   private prevHizValid = false;
+  // Stationary converged idempotent cull & Hi-Z cache (exact parity with single-asset Studio pipeline:
+  // skips bit-identical cull_scene + tri_cull_scene + build_hiz when camera, residency & settings are static,
+  // while still running full VisBuffer raster, GTAO, PBR resolve, water/Aurora, volumetrics & post every frame!)
+  private stationaryCullSettled = 0;
+  private lastCullSignature = '';
+  private lastCullEvictions = -1;
 
   // Frozen LOD camera snapshot
   private frozenFrustumPlanes = new Float32Array(24);
@@ -1812,6 +1818,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       entries: [{ binding: 0, resource: hizFullView }],
     });
     this.prevHizValid = false;
+    this.stationaryCullSettled = 0;
 
     const mkAo = (label: string) =>
       this.device.createTexture({
@@ -1990,6 +1997,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.rebuildGlobalVisBindGroups();
     this.lastInstallFrame = this.frameIndex;
     this.shadowDirty = true;
+    this.stationaryCullSettled = 0;
   }
 
   resetPoolsToRoot(): void {
@@ -1999,6 +2007,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.lastInstallFrame = this.frameIndex;
     this.shadowDirty = true;
     this.shadowPendingInstallRefresh = false;
+    this.stationaryCullSettled = 0;
     for (const g of this.groups) {
       g.streaming.resetCountersAndAbort();
     }
@@ -2009,6 +2018,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   notifyCameraChanged(): void {
     this.cameraMovingFrames = 24;
     this.hizMotionFrames = 2;
+    this.stationaryCullSettled = 0;
     this.sharedArena?.observeFrame(this.frameIndex);
     this.sharedArena?.notifyCameraOrLodChanged();
   }
@@ -2418,7 +2428,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const targets = this.ensureScreenTargets(width, height);
     const hdrView = postProcessor.ensureHdrTarget(width, height, targets.volHalfView);
 
-    const sunDir = this.scene.sunDir;
+    const rawSun = this.scene.sunDir;
+    const sunLen = Math.hypot(rawSun[0], rawSun[1], rawSun[2]) || 1.0;
+    const sunDir: Vec3 = [rawSun[0] / sunLen, rawSun[1] / sunLen, rawSun[2] / sunLen];
     const useFrozen = settings.freezeLodCamera;
     const cullEye = useFrozen ? this.frozenCullEye : camera.eyePos;
     const cullPlanes = useFrozen ? this.frozenFrustumPlanes : camera.frustumPlanes;
@@ -2520,9 +2532,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const shouldUpdateShadow =
       this.shadowDirty ||
       this.frameIndex <= 2 ||
-      (this.shadowPendingInstallRefresh && (!moved || shadowFrameAge >= 3)) ||
-      ((shadowMovedDist >= 2.5 || Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
-        shadowFrameAge >= (moved ? 3 : 1));
+      (this.shadowPendingInstallRefresh && (!moved || shadowFrameAge >= 6)) ||
+      ((shadowMovedDist >= (moved ? Math.max(4.5, shadowHalfExt * 0.12) : 2.5) ||
+        Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
+        shadowFrameAge >= (moved ? 6 : 1));
 
     let activeShadowVP: Float32Array = this.lastShadowVP;
     let shadowEye: Vec3 = [0, 100, 0];
@@ -2619,182 +2632,213 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     vf[47] = sp ? sp[0] : 0.0;
     this.device.queue.writeBuffer(this.volParamBuf, 0, vf);
 
-    // Clear per-frame group request buffers BEFORE culling so ctrl.requestedGroups is 100% exact every frame
-    // (never desynced when readback slots are busy or throttled!).
-    for (let i = 0; i < this.groups.length; i++) {
-      encoder.clearBuffer(this.groups[i].groupReqBuf);
+    // Idempotent Stationary Cull & Hi-Z Cache: when camera, residency, shadows & settings are completely static
+    // for >= 2 settled frames and no feedback readback is due, sceneVisibleBuf + sceneOutTrisBuf + hizTex are
+    // 100% bit-identical -> skip redundant cull_scene + tri_cull_scene + build_hiz + 16KB uniform upload!
+    const curEvictions = this.sharedArena?.totalEvictions ?? 0;
+    const cullSig = `${settings.errorThresholdPx}|${cullFlags & 31}|${settings.visMode}|${width}x${height}`;
+    const cullInputsStatic =
+      !moved &&
+      !cameraInMotion &&
+      !useFrozen &&
+      !shouldUpdateShadow &&
+      totalPagesInstalled === 0 &&
+      curEvictions === this.lastCullEvictions &&
+      settings.visMode !== 4 &&
+      cullSig === this.lastCullSignature &&
+      this.prevHizValid &&
+      this.isAllConverged();
+    if (!cullInputsStatic) {
+      this.stationaryCullSettled = 0;
     }
+    const skipStaticCull = cullInputsStatic && this.stationaryCullSettled >= 2 && !willReadFeedback;
 
-    // =========================================================================
-    // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
-    // =========================================================================
-    const cullPass = encoder.beginComputePass({
-      label: 'vgm-scene-cull-all',
-      ...(recordTs && querySet
-        ? {
-            timestampWrites: {
-              querySet,
-              beginningOfPassWriteIndex: 0,
-              endOfPassWriteIndex: 1,
-            },
-          }
-        : {}),
-    });
+    let tsMask = 0;
+    if (!skipStaticCull) {
+      this.lastCullSignature = cullSig;
+      this.lastCullEvictions = curEvictions;
+      if (cullInputsStatic) {
+        this.stationaryCullSettled++;
+      }
 
-    // Fill all per-asset uniforms into ONE contiguous buffer -> 1 single writeBuffer IPC call instead of 30!
-    const numGroups = this.groups.length;
-    if (numGroups > this.mainVisCountsScratch.length) {
-      this.mainVisCountsScratch = new Uint32Array(numGroups);
-      this.mainMaxWgXScratch = new Uint32Array(numGroups);
-      this.shadVisCountsScratch = new Uint32Array(numGroups);
-      this.shadMaxWgXScratch = new Uint32Array(numGroups);
-      this.groupInFrustumScratch = new Uint8Array(numGroups);
-    }
-    const mainVisCounts = this.mainVisCountsScratch;
-    const mainMaxWgX = this.mainMaxWgXScratch;
-    const shadVisCounts = this.shadVisCountsScratch;
-    const shadMaxWgX = this.shadMaxWgXScratch;
-    for (let gi = 0; gi < numGroups; gi++) {
-      const g = this.groups[gi];
-      const mr = this.fillInstUniforms(
-        g,
-        false,
-        camera.viewProjMatrix,
-        cullPlanes,
-        camera.eyePos,
-        cullEye,
-        projScale,
-        settings.errorThresholdPx,
-        this.frameIndex,
-        settings.visMode,
-        cullFlags,
-        camera.near,
-        targets,
-        useHiZ
-      );
-      mainVisCounts[gi] = mr.visCount;
-      mainMaxWgX[gi] = mr.maxWgX;
-      if (shouldUpdateShadow) {
-        const sr = this.fillInstUniforms(
+      // Clear per-frame group request buffers BEFORE culling so ctrl.requestedGroups is 100% exact every frame
+      // (never desynced when readback slots are busy or throttled!).
+      for (let i = 0; i < this.groups.length; i++) {
+        encoder.clearBuffer(this.groups[i].groupReqBuf);
+      }
+
+      // =========================================================================
+      // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
+      // =========================================================================
+      const cullPass = encoder.beginComputePass({
+        label: 'vgm-scene-cull-all',
+        ...(recordTs && querySet
+          ? {
+              timestampWrites: {
+                querySet,
+                beginningOfPassWriteIndex: 0,
+                endOfPassWriteIndex: 1,
+              },
+            }
+          : {}),
+      });
+
+      // Fill all per-asset uniforms into ONE contiguous buffer -> 1 single writeBuffer IPC call instead of 30!
+      const numGroups = this.groups.length;
+      if (numGroups > this.mainVisCountsScratch.length) {
+        this.mainVisCountsScratch = new Uint32Array(numGroups);
+        this.mainMaxWgXScratch = new Uint32Array(numGroups);
+        this.shadVisCountsScratch = new Uint32Array(numGroups);
+        this.shadMaxWgXScratch = new Uint32Array(numGroups);
+        this.groupInFrustumScratch = new Uint8Array(numGroups);
+      }
+      const mainVisCounts = this.mainVisCountsScratch;
+      const mainMaxWgX = this.mainMaxWgXScratch;
+      const shadVisCounts = this.shadVisCountsScratch;
+      const shadMaxWgX = this.shadMaxWgXScratch;
+      for (let gi = 0; gi < numGroups; gi++) {
+        const g = this.groups[gi];
+        const mr = this.fillInstUniforms(
           g,
-          true,
-          activeShadowVP,
-          this.shadowPlanes,
-          shadowEye,
-          shadowEye,
-          shadowProjScale,
-          5.0,
+          false,
+          camera.viewProjMatrix,
+          cullPlanes,
+          camera.eyePos,
+          cullEye,
+          projScale,
+          settings.errorThresholdPx,
           this.frameIndex,
-          0,
-          1,
+          settings.visMode,
+          cullFlags,
           camera.near,
           targets,
-          false
+          useHiZ
         );
-        shadVisCounts[gi] = sr.visCount;
-        shadMaxWgX[gi] = sr.maxWgX;
-      }
-    }
-    const instUploadBytes = numGroups * (shouldUpdateShadow ? 2 : 1) * INST_UNIFORM_STRIDE;
-    uploadedBytes += instUploadBytes;
-    this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
-
-    // CPU front-to-back Early-Z sort over ONLY the visible instances per asset (< 0.002ms):
-    // skips cull_scene dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
-    const eyeX = camera.eyePos[0];
-    const eyeY = camera.eyePos[1];
-    const eyeZ = camera.eyePos[2];
-    const sortedVisGroups = this.visSortEntries;
-    const groupInFrustum = this.groupInFrustumScratch;
-    for (let gi = 0; gi < sortedVisGroups.length; gi++) {
-      const entry = sortedVisGroups[gi];
-      const g = entry.g;
-      const vc = mainVisCounts[g.groupIndex];
-      const anyIn = vc > 0;
-      entry.inFrustum = anyIn;
-      groupInFrustum[g.groupIndex] = anyIn ? 1 : 0;
-      if (!anyIn) {
-        entry.minD = 1e9;
-        continue;
-      }
-      const sp = g.instanceWorldSpheres;
-      const useCompact = g.instanceCount <= 128;
-      let minD = 1e9;
-      if (useCompact) {
-        // visInstU8 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
-        const o = g.mainVisInstU8[0] * 4;
-        minD = Math.hypot(sp[o] - eyeX, sp[o + 1] - eyeY, sp[o + 2] - eyeZ) - sp[o + 3];
-      } else {
-        for (let i = 0; i < sp.length; i += 4) {
-          const d = Math.hypot(sp[i] - eyeX, sp[i + 1] - eyeY, sp[i + 2] - eyeZ) - sp[i + 3];
-          if (d < minD) minD = d;
+        mainVisCounts[gi] = mr.visCount;
+        mainMaxWgX[gi] = mr.maxWgX;
+        if (shouldUpdateShadow) {
+          const sr = this.fillInstUniforms(
+            g,
+            true,
+            activeShadowVP,
+            this.shadowPlanes,
+            shadowEye,
+            shadowEye,
+            shadowProjScale,
+            5.0,
+            this.frameIndex,
+            0,
+            1,
+            camera.near,
+            targets,
+            false
+          );
+          shadVisCounts[gi] = sr.visCount;
+          shadMaxWgX[gi] = sr.maxWgX;
         }
       }
-      entry.minD = minD;
-    }
-    sortedVisGroups.sort((a, b) => a.minD - b.minD);
+      const instUploadBytes = numGroups * (shouldUpdateShadow ? 2 : 1) * INST_UNIFORM_STRIDE;
+      uploadedBytes += instUploadBytes;
+      this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
 
-    // Update per-triangle compute culling parameters (32 bytes)
-    this.triCullParamF32[0] = width;
-    this.triCullParamF32[1] = height;
-    this.triCullParamU32[2] = targets.hizW0;
-    this.triCullParamU32[3] = targets.hizH0;
-    this.triCullParamU32[4] = Math.max(0, targets.hizMipCount - 1);
-    const enableTriHiZ =
-      useHiZ && !cameraInMotion && !useFrozen && this.frameIndex - this.lastInstallFrame >= 2 ? 1 : 0;
-    this.triCullParamU32[5] = enableTriHiZ;
-    this.triCullParamU32[6] = MAX_GLOBAL_VIS_CLUSTERS;
-    this.triCullParamU32[7] = MAX_GLOBAL_SURV_TRIS;
-    uploadedBytes += TRI_CULL_PARAM_BYTES;
-    this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
+      // CPU front-to-back Early-Z sort over ONLY the visible instances per asset (< 0.002ms):
+      // skips cull_scene dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
+      const eyeX = camera.eyePos[0];
+      const eyeY = camera.eyePos[1];
+      const eyeZ = camera.eyePos[2];
+      const sortedVisGroups = this.visSortEntries;
+      const groupInFrustum = this.groupInFrustumScratch;
+      for (let gi = 0; gi < sortedVisGroups.length; gi++) {
+        const entry = sortedVisGroups[gi];
+        const g = entry.g;
+        const vc = mainVisCounts[g.groupIndex];
+        const anyIn = vc > 0;
+        entry.inFrustum = anyIn;
+        groupInFrustum[g.groupIndex] = anyIn ? 1 : 0;
+        if (!anyIn) {
+          entry.minD = 1e9;
+          continue;
+        }
+        const sp = g.instanceWorldSpheres;
+        const useCompact = g.instanceCount <= 128;
+        let minD = 1e9;
+        if (useCompact) {
+          // visInstU8 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
+          const o = g.mainVisInstU8[0] * 4;
+          minD = Math.hypot(sp[o] - eyeX, sp[o + 1] - eyeY, sp[o + 2] - eyeZ) - sp[o + 3];
+        } else {
+          for (let i = 0; i < sp.length; i += 4) {
+            const d = Math.hypot(sp[i] - eyeX, sp[i + 1] - eyeY, sp[i + 2] - eyeZ) - sp[i + 3];
+            if (d < minD) minD = d;
+          }
+        }
+        entry.minD = minD;
+      }
+      sortedVisGroups.sort((a, b) => a.minD - b.minD);
 
-    cullPass.setBindGroup(1, targets.computeHizBG1);
-    cullPass.setPipeline(this.resetPipeline);
-    for (const g of this.groups) {
-      cullPass.setBindGroup(0, g.mainResetBG);
-      cullPass.dispatchWorkgroups(1);
+      // Update per-triangle compute culling parameters (32 bytes)
+      this.triCullParamF32[0] = width;
+      this.triCullParamF32[1] = height;
+      this.triCullParamU32[2] = targets.hizW0;
+      this.triCullParamU32[3] = targets.hizH0;
+      this.triCullParamU32[4] = Math.max(0, targets.hizMipCount - 1);
+      const enableTriHiZ =
+        useHiZ && !cameraInMotion && !useFrozen && this.frameIndex - this.lastInstallFrame >= 2 ? 1 : 0;
+      this.triCullParamU32[5] = enableTriHiZ;
+      this.triCullParamU32[6] = MAX_GLOBAL_VIS_CLUSTERS;
+      this.triCullParamU32[7] = MAX_GLOBAL_SURV_TRIS;
+      uploadedBytes += TRI_CULL_PARAM_BYTES;
+      this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
+
+      cullPass.setBindGroup(1, targets.computeHizBG1);
+      cullPass.setPipeline(this.resetPipeline);
+      for (const g of this.groups) {
+        cullPass.setBindGroup(0, g.mainResetBG);
+        cullPass.dispatchWorkgroups(1);
+        if (shouldUpdateShadow) {
+          cullPass.setBindGroup(0, g.shadowResetBG);
+          cullPass.dispatchWorkgroups(1);
+        }
+      }
+
+      // Dispatch main-camera cull_scene in front-to-back asset order so near clusters land first in sceneVisibleBuf!
+      cullPass.setPipeline(this.cullPipeline);
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        const g = entry.g;
+        const mvc = mainVisCounts[g.groupIndex];
+        const mwg = mainMaxWgX[g.groupIndex];
+        if (mvc > 0 && mwg > 0) {
+          cullPass.setBindGroup(0, g.mainComputeBG);
+          cullPass.dispatchWorkgroups(mwg, mvc, 1);
+        }
+      }
       if (shouldUpdateShadow) {
-        cullPass.setBindGroup(0, g.shadowResetBG);
+        for (const g of this.groups) {
+          const svc = shadVisCounts[g.groupIndex];
+          const swg = shadMaxWgX[g.groupIndex];
+          if (svc > 0 && swg > 0) {
+            cullPass.setBindGroup(0, g.shadowComputeBG);
+            cullPass.dispatchWorkgroups(swg, svc, 1);
+          }
+        }
+      }
+      // GPU-driven per-cluster vertex-reuse + exact per-triangle frustum/backface/subpixel/Hi-Z compaction!
+      if (this.prepareTriCullBG && this.triCullBG && this.triCullDispatchBuf) {
+        cullPass.setPipeline(this.prepareTriCullPipeline);
+        cullPass.setBindGroup(0, this.prepareTriCullBG);
+        cullPass.dispatchWorkgroups(1);
+        cullPass.setPipeline(this.triCullPipeline);
+        cullPass.setBindGroup(0, this.triCullBG);
+        cullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
+        cullPass.setPipeline(this.finalizeTriCullPipeline);
+        cullPass.setBindGroup(0, this.prepareTriCullBG);
         cullPass.dispatchWorkgroups(1);
       }
+      cullPass.end();
+      if (recordTs && querySet) tsMask |= 1; // bit 0: cull [0..1]
     }
-
-    // Dispatch main-camera cull_scene in front-to-back asset order so near clusters land first in sceneVisibleBuf!
-    cullPass.setPipeline(this.cullPipeline);
-    for (let i = 0; i < sortedVisGroups.length; i++) {
-      const entry = sortedVisGroups[i];
-      if (!entry.inFrustum) continue;
-      const g = entry.g;
-      const mvc = mainVisCounts[g.groupIndex];
-      const mwg = mainMaxWgX[g.groupIndex];
-      if (mvc > 0 && mwg > 0) {
-        cullPass.setBindGroup(0, g.mainComputeBG);
-        cullPass.dispatchWorkgroups(mwg, mvc, 1);
-      }
-    }
-    if (shouldUpdateShadow) {
-      for (const g of this.groups) {
-        const svc = shadVisCounts[g.groupIndex];
-        const swg = shadMaxWgX[g.groupIndex];
-        if (svc > 0 && swg > 0) {
-          cullPass.setBindGroup(0, g.shadowComputeBG);
-          cullPass.dispatchWorkgroups(swg, svc, 1);
-        }
-      }
-    }
-    // GPU-driven per-cluster vertex-reuse + exact per-triangle frustum/backface/subpixel/Hi-Z compaction!
-    if (this.prepareTriCullBG && this.triCullBG && this.triCullDispatchBuf) {
-      cullPass.setPipeline(this.prepareTriCullPipeline);
-      cullPass.setBindGroup(0, this.prepareTriCullBG);
-      cullPass.dispatchWorkgroups(1);
-      cullPass.setPipeline(this.triCullPipeline);
-      cullPass.setBindGroup(0, this.triCullBG);
-      cullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
-      cullPass.setPipeline(this.finalizeTriCullPipeline);
-      cullPass.setBindGroup(0, this.prepareTriCullBG);
-      cullPass.dispatchWorkgroups(1);
-    }
-    cullPass.end();
 
     this.lastCpuToGpuBytes = uploadedBytes;
     this.steadyStateBytesWindow.push(uploadedBytes);
@@ -2803,8 +2847,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // =========================================================================
     // PASS 2: 2048x2048 VIRTUALIZED SUN SHADOW MAP PASS (SKIPPED WHEN CACHED!)
     // =========================================================================
-    let tsMask = 0;
-    if (recordTs && querySet) tsMask |= 1; // bit 0: cull [0..1]
+    const shadVisCounts = this.shadVisCountsScratch;
+    const groupInFrustum = this.groupInFrustumScratch;
     if (shouldUpdateShadow) {
       const shadowPass = encoder.beginRenderPass({
         label: 'vgm-scene-shadow-pass',
@@ -2923,26 +2967,29 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     gtaoPass.setPipeline(this.visClassifyTilesPipeline);
     gtaoPass.dispatchWorkgroups(targets.tilesX, targets.tilesY, 1);
 
-    // Build full Hi-Z occlusion pyramid right from the fresh VisBuffer depth (4-mip LDS reduction -> 5 dispatches vs 11!)
+    // Build full Hi-Z occlusion pyramid right from the fresh VisBuffer depth (skipped when stationary cull is cached!)
     if (settings.enableOcclusionCulling && !settings.freezeLodCamera) {
-      gtaoPass.setPipeline(this.hizMip0Pipeline);
-      gtaoPass.setBindGroup(0, targets.hizMip0BG);
-      gtaoPass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
-      let curPipe4: boolean | null = null;
-      for (let i = 0; i < targets.hizSteps.length; i++) {
-        const st = targets.hizSteps[i];
-        if (curPipe4 !== st.is4Mip) {
-          gtaoPass.setPipeline(st.is4Mip ? this.hizReduce4Pipeline : this.hizReducePipeline);
-          curPipe4 = st.is4Mip;
+      if (!skipStaticCull) {
+        gtaoPass.setPipeline(this.hizMip0Pipeline);
+        gtaoPass.setBindGroup(0, targets.hizMip0BG);
+        gtaoPass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
+        let curPipe4: boolean | null = null;
+        for (let i = 0; i < targets.hizSteps.length; i++) {
+          const st = targets.hizSteps[i];
+          if (curPipe4 !== st.is4Mip) {
+            gtaoPass.setPipeline(st.is4Mip ? this.hizReduce4Pipeline : this.hizReducePipeline);
+            curPipe4 = st.is4Mip;
+          }
+          gtaoPass.setBindGroup(0, st.bg);
+          gtaoPass.dispatchWorkgroups(st.wgX, st.wgY);
         }
-        gtaoPass.setBindGroup(0, st.bg);
-        gtaoPass.dispatchWorkgroups(st.wgX, st.wgY);
+        this.prevViewMat.set(camera.viewMatrix);
+        this.prevProjMat.set(camera.projMatrix);
+        this.prevHizValid = true;
       }
-      this.prevViewMat.set(camera.viewMatrix);
-      this.prevProjMat.set(camera.projMatrix);
-      this.prevHizValid = true;
     } else if (!settings.enableOcclusionCulling) {
       this.prevHizValid = false;
+      this.stationaryCullSettled = 0;
     }
     gtaoPass.end();
 

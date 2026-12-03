@@ -64,13 +64,13 @@ struct MeshInstance {
 
 struct VisibleInstCluster {
   clusterId: u32,
-  globalInstAndVert: u32, // (vertCount << 16u) | (globalInstIdx & 0xFFFFu)
-  instAndTri: u32,        // ((groupIdPlus1 & 31u) << 24u) | ((triCnt & 0xFFu) << 16u) | (instIdx & 0xFFFFu)
+  globalInstAndVert: u32, // (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
+  instAndTri: u32,        // (bv & 31u) << 25 | (groupIdPlus1 & 31u) << 20 | (triCnt & 0xFFu) << 12 | (instIdx & 0xFFFu)
   dataBaseWord: u32,      // clusterBaseWord + select(3u, 5u, hasUvs)
   h0: u32,                // minX | (minY << 16u)
   h1: u32,                // minZ | (bx << 16u) | (by << 21u) | (bz << 26u)
   h2Packed: u32,          // idxBits(4) | triDeltaBits(4) | vertBits(8) | triBitOff(16)
-  clusterBaseWord: u32,   // base header word (used in fs_vis_tile only when hasUvs)
+  uvMin: u32,             // h3: minU | (minV << 16u) when hasUvs (eliminates 2 per-pixel rPagePool loads in fs_vis_tile!)
 };
 
 struct GlobalVisControl {
@@ -662,28 +662,32 @@ fn cull_scene(
     let h0 = cPagePool[clusterBaseWord + 0u];
     let h1 = cPagePool[clusterBaseWord + 1u];
     let h2 = cPagePool[clusterBaseWord + 2u];
-    var uvBits = 0u;
+    var uvMin = 0u;
+    var bu = 0u;
+    var bv = 0u;
     if (hasUvs) {
+      uvMin = cPagePool[clusterBaseWord + 3u];
       let h4 = cPagePool[clusterBaseWord + 4u];
-      uvBits = (h4 & 31u) + ((h4 >> 5u) & 31u);
+      bu = h4 & 31u;
+      bv = (h4 >> 5u) & 31u;
     }
     let bx = (h1 >> 16u) & 31u;
     let by = (h1 >> 21u) & 31u;
     let bz = (h1 >> 26u) & 31u;
-    let vertBits = bx + by + bz + select(22u, 16u, hasUvs) + uvBits;
+    let vertBits = bx + by + bz + select(22u, 16u, hasUvs) + bu + bv;
     let h2Packed = (h2 & 0xFFFF00FFu) | ((vertBits & 0xFFu) << 8u);
     let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
     let globalInstIdx = u.visInstMeta.w + instIdx;
     let groupIdPlus1 = select(0u, (groupIdx + 1u) & 31u, !isShadow);
     visibleList[visIdx] = VisibleInstCluster(
       cid,
-      (vertCnt << 16u) | (globalInstIdx & 0xFFFFu),
-      (groupIdPlus1 << 24u) | ((triCnt & 0xFFu) << 16u) | (instIdx & 0xFFFFu),
+      ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
+      ((bv & 31u) << 25u) | (groupIdPlus1 << 20u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),
       dataBaseWord,
       h0,
       h1,
       h2Packed,
-      clusterBaseWord
+      uvMin
     );
     if (recordStats) {
       atomicAdd(&allCtrl.groups[groupIdx].visibleClusters, 1u);
@@ -743,10 +747,10 @@ fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
 fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32, checkTriCount: bool) -> vec4<f32> {
   let vis = rVisible[instanceIndex];
   if (checkTriCount) {
-    let triCount = (vis.instAndTri >> 16u) & 0xFFu;
+    let triCount = (vis.instAndTri >> 12u) & 0xFFu;
     if (triIdx >= triCount) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
   }
-  let mvpIdx = vis.globalInstAndVert & 0xFFFFu;
+  let mvpIdx = vis.globalInstAndVert & 0x3FFFu;
   let dataBaseWord = vis.dataBaseWord;
   let h0 = vis.h0;
   let h1 = vis.h1;
@@ -786,8 +790,10 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32, checkTriC
   let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
   var gzRaw = pLo >> bxy;
   if (posBits > 32u) {
-    let pw2 = rPagePool[pWIdx + 2u];
-    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+    var pHi = pw1 >> pBitOff;
+    if (pBitOff + posBits > 64u) {
+      pHi = pHi | (rPagePool[pWIdx + 2u] << pRShift);
+    }
     gzRaw = gzRaw | (pHi << (32u - bxy));
   }
   let gz = minZ + (gzRaw & ((1u << bz) - 1u));
@@ -833,7 +839,7 @@ struct VisRasterOut {
 // Pre-unpacked (i0, i1, i2) from tri_cull_scene eliminates 2 rPagePool loads & 1 full serial hop per vertex!
 fn pullClusterPosDirect(localVert: u32, visIdx: u32) -> vec4<f32> {
   let vis = rVisible[visIdx];
-  let mvpIdx = vis.globalInstAndVert & 0xFFFFu;
+  let mvpIdx = vis.globalInstAndVert & 0x3FFFu;
   let dataBaseWord = vis.dataBaseWord;
   let h0 = vis.h0;
   let h1 = vis.h1;
@@ -859,8 +865,10 @@ fn pullClusterPosDirect(localVert: u32, visIdx: u32) -> vec4<f32> {
   let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
   var gzRaw = pLo >> bxy;
   if (posBits > 32u) {
-    let pw2 = rPagePool[pWIdx + 2u];
-    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+    var pHi = pw1 >> pBitOff;
+    if (pBitOff + posBits > 64u) {
+      pHi = pHi | (rPagePool[pWIdx + 2u] << pRShift);
+    }
     gzRaw = gzRaw | (pHi << (32u - bxy));
   }
   let gz = minZ + (gzRaw & ((1u << bz) - 1u));
@@ -1203,9 +1211,9 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let visIdx = (visRaw >> 7u) & 0xFFFFFu;
   let triIdx = visRaw & 0x7Fu;
   let vis = rVisible[visIdx];
-  let instIdx = vis.instAndTri & 0xFFFFu;
+  let instIdx = vis.instAndTri & 0xFFFu;
   let inst = rInstances[instIdx];
-  let mvpQ = rInstMvpNorm[vis.globalInstAndVert & 0xFFFFu];
+  let mvpQ = rInstMvpNorm[vis.globalInstAndVert & 0x3FFFu];
   let hasUvs = select(SPEC_HAS_UVS, (ru.params1.w & 1u) != 0u, SPEC_DEBUG_VIS);
   let visMode = ru.params0.y;
 
@@ -1213,18 +1221,10 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let h0 = vis.h0;
   let h1 = vis.h1;
   let h2p = vis.h2Packed;
-  var minU = 0u;
-  var minV = 0u;
-  var bu = 0u;
-  var bv = 0u;
-  if (hasUvs) {
-    let h3 = rPagePool[vis.clusterBaseWord + 3u];
-    let h4 = rPagePool[vis.clusterBaseWord + 4u];
-    minU = h3 & 0xFFFFu;
-    minV = h3 >> 16u;
-    bu = h4 & 31u;
-    bv = (h4 >> 5u) & 31u;
-  }
+  let minU = vis.uvMin & 0xFFFFu;
+  let minV = vis.uvMin >> 16u;
+  let bu = (vis.globalInstAndVert >> 23u) & 31u;
+  let bv = (vis.instAndTri >> 25u) & 31u;
 
   let minX = h0 & 0xFFFFu;
   let minY = h0 >> 16u;
@@ -1253,12 +1253,11 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let c1 = mvpQ * vec4<f32>(v1.qPos, 1.0);
   let c2 = mvpQ * vec4<f32>(v2.qPos, 1.0);
 
-  let W = max(clight.viewportAndVis.x, 1.0);
-  let H = max(clight.viewportAndVis.y, 1.0);
-  let screenUv = clamp(clipPos.xy / vec2<f32>(W, H), vec2<f32>(0.001), vec2<f32>(0.999));
+  let invWH = vec2<f32>(1.0 / max(clight.viewportAndVis.x, 1.0), 1.0 / max(clight.viewportAndVis.y, 1.0));
+  let screenUv = clamp(clipPos.xy * invWH, vec2<f32>(0.001), vec2<f32>(0.999));
   let ndc = vec2<f32>(screenUv.x * 2.0 - 1.0, 1.0 - screenUv.y * 2.0);
-  let dX = 2.0 / W;
-  let dY = -2.0 / H;
+  let dX = 2.0 * invWH.x;
+  let dY = -2.0 * invWH.y;
 
   // Exact analytical homogeneous barycentrics + screen-space derivatives in ONE division
   let q0 = c0.xy - ndc * c0.w;
@@ -1295,7 +1294,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let localN = v0.localNormal * b.x + v1.localNormal * b.y + v2.localNormal * b.z;
   let baseN  = normalize((inst.normalMat * vec4<f32>(localN, 0.0)).xyz);
   let cavity = v0.cavity * b.x + v1.cavity * b.y + v2.cavity * b.z;
-  let sunDir = normalize(clight.sunDirAndShadow.xyz);
+  let sunDir = clight.sunDirAndShadow.xyz;
 
   var surf: SceneSurface;
   if (hasUvs) {
