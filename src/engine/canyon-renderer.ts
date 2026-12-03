@@ -910,7 +910,7 @@ export class CanyonSanctumRenderer {
     // Fetch all .vgm metadata prefixes in parallel FIRST so we know exact page ceilings for water-filling budget allocation!
     const fetchedMetas = await Promise.all(
       activeSpecs.map(async (spec) => {
-        const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta?v=5`);
+        const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta?v=6`);
         if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
         const clHeader = resp.headers.get('content-length');
         const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;

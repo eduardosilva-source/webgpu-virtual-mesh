@@ -774,7 +774,7 @@ export class VirtualMeshRenderer {
       return null;
     }
 
-    const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta?v=5`);
+    const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta?v=6`);
     if (!resp.ok) {
       throw new Error(`Failed to fetch asset metadata for ${assetId}: HTTP ${resp.status}`);
     }

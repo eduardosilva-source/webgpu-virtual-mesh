@@ -1,5 +1,5 @@
 import type { Vec3 } from './math.ts';
-import { decodeVzb5Batch, VZB5_MAGIC } from './meshlet-decoder.ts';
+import { decodeVzb5BatchInto, measureVzb5DecodedBytes, VZB5_MAGIC } from './meshlet-decoder.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
 
@@ -100,24 +100,16 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
       if (buf.byteLength < 4 || dv.getUint32(0, true) !== VZB5_MAGIC) {
         throw new Error('Invalid VZB5 batch magic');
       }
-      const decoded = decodeVzb5Batch(buf, msg.aabbExtent);
-      const count = decoded.length;
-      const pageIds = new Uint32Array(count);
-      const byteOffsets = new Uint32Array(count);
-      const byteLengths = new Uint32Array(count);
-      let totalBytes = 0;
-      for (let i = 0; i < count; i++) {
-        pageIds[i] = decoded[i].pageId;
-        byteOffsets[i] = totalBytes;
-        const len = decoded[i].payload.byteLength;
-        byteLengths[i] = len;
-        totalBytes += len;
-      }
+      const totalBytes = measureVzb5DecodedBytes(buf, 0);
       const packedBuffer = new ArrayBuffer(totalBytes);
-      const packedU8 = new Uint8Array(packedBuffer);
-      for (let i = 0; i < count; i++) {
-        packedU8.set(decoded[i].payload, byteOffsets[i]);
-      }
+      const { pageIds, byteOffsets, byteLengths } = decodeVzb5BatchInto(
+        buf,
+        msg.aabbExtent,
+        packedBuffer,
+        0,
+        0,
+        buf.byteLength
+      );
 
       const res: Vzb5WorkerResult = {
         type: 'vzb5_ok',
@@ -165,63 +157,46 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
       off += (subLen + 3) & ~3;
     }
 
-    const decodedGroups: Array<{
-      assetId: string;
-      wireShare: number;
-      rawGeomBytes: number;
-      pages: ReturnType<typeof decodeVzb5Batch>;
-    }> = [];
+    // Pre-size ONE packedBuffer across all sub-batches -> zero intermediate allocations & zero memcpy!
     let totalPackedBytes = 0;
-
+    const validParsed: Array<{
+      assetId: string;
+      subOff: number;
+      subLen: number;
+      rawGeomBytes: number;
+      ext: Vec3;
+      wireShare: number;
+    }> = [];
     for (let g = 0; g < parsed.length; g++) {
       const p = parsed[g];
       const ext = msg.extents[p.assetId];
       if (!ext) continue;
-      const wireShare =
-        sumSubLen > 0 ? Math.round((wireBytes * p.subLen) / sumSubLen) : wireBytes;
       if (p.subLen >= 4 && dv.getUint32(p.subOff, true) === VZB5_MAGIC) {
-        const pages = decodeVzb5Batch(buf, ext, p.subOff, p.subLen);
-        for (let i = 0; i < pages.length; i++) {
-          totalPackedBytes += pages[i].payload.byteLength;
-        }
-        decodedGroups.push({
-          assetId: p.assetId,
-          wireShare,
-          rawGeomBytes: p.rawGeomBytes,
-          pages,
-        });
+        totalPackedBytes += measureVzb5DecodedBytes(buf, p.subOff);
+        const wireShare =
+          sumSubLen > 0 ? Math.round((wireBytes * p.subLen) / sumSubLen) : wireBytes;
+        validParsed.push({ ...p, ext, wireShare });
       }
     }
 
     const packedBuffer = new ArrayBuffer(totalPackedBytes);
-    const packedU8 = new Uint8Array(packedBuffer);
-    const groupsOut: VgmmWorkerGroupResult[] = new Array(decodedGroups.length);
+    const groupsOut: VgmmWorkerGroupResult[] = new Array(validParsed.length);
     const transfers: Transferable[] = [packedBuffer];
     let writeOff = 0;
 
-    for (let g = 0; g < decodedGroups.length; g++) {
-      const dg = decodedGroups[g];
-      const cnt = dg.pages.length;
-      const pageIds = new Uint32Array(cnt);
-      const byteOffsets = new Uint32Array(cnt);
-      const byteLengths = new Uint32Array(cnt);
-      for (let i = 0; i < cnt; i++) {
-        const pay = dg.pages[i].payload;
-        pageIds[i] = dg.pages[i].pageId;
-        byteOffsets[i] = writeOff;
-        byteLengths[i] = pay.byteLength;
-        packedU8.set(pay, writeOff);
-        writeOff += pay.byteLength;
-      }
+    for (let g = 0; g < validParsed.length; g++) {
+      const vp = validParsed[g];
+      const dec = decodeVzb5BatchInto(buf, vp.ext, packedBuffer, writeOff, vp.subOff, vp.subLen);
+      writeOff = dec.nextWriteOffset;
       groupsOut[g] = {
-        assetId: dg.assetId,
-        wireShare: dg.wireShare,
-        rawGeomBytes: dg.rawGeomBytes,
-        pageIds,
-        byteOffsets,
-        byteLengths,
+        assetId: vp.assetId,
+        wireShare: vp.wireShare,
+        rawGeomBytes: vp.rawGeomBytes,
+        pageIds: dec.pageIds,
+        byteOffsets: dec.byteOffsets,
+        byteLengths: dec.byteLengths,
       };
-      transfers.push(pageIds.buffer, byteOffsets.buffer, byteLengths.buffer);
+      transfers.push(dec.pageIds.buffer, dec.byteOffsets.buffer, dec.byteLengths.buffer);
     }
 
     const res: VgmmWorkerResult = {

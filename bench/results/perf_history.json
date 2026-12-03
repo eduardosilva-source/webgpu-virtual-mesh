@@ -268,5 +268,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "cycle23-vmt3-stream",
+    "timestamp": "2026-12-03T12:16:44.238Z",
+    "steadyAvgGpuMs": 3.538,
+    "steadyAvgFps": 282.6,
+    "steadyPassAvg": {
+      "cullMs": 0.328,
+      "shadowMs": 0,
+      "prezMs": 2.254,
+      "gtaoMs": 0.244,
+      "mainMs": 0.518,
+      "volMs": 0.111,
+      "postMs": 0.077
+    },
+    "flightAvgGpuP50Ms": 4.13,
+    "flightAvgGpuP95Ms": 5.38,
+    "flightAvgGpuFps": 253.7,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 34.03,
+    "flightMaxRafMs": 36.9,
+    "flightAvgCpuP50Ms": 1.33,
+    "flightAvgCpuP95Ms": 2.77,
+    "flightMaxCpuMs": 4.8,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 116.12,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

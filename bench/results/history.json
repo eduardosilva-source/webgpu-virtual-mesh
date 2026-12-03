@@ -775,5 +775,79 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle23-vmt3-stream",
+    "timestamp": "2026-12-03T12:15:27.670Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 39.07,
+      "avgPsnrMasked": 36.21,
+      "avgSsim": 0.98836,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 17.07,
+      "avgResidentMB": 17.81,
+      "avgWireStreamedMB": 11.31,
+      "avgGpuTotalMs": 0.531,
+      "avgRefGpuTotalMs": 2.387,
+      "gpuSpeedupVsRef": 4.49,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 224.6,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.52,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 121,
+      "midFlightFallbackClusters": 1384,
+      "midFlightInteriorCrackPx": 15,
+      "midFlightPsnr": 20.24,
+      "batchesAborted": 1,
+      "validationErrors": 0
+    }
+  },
+  {
+    "label": "cycle23-vmt3-final",
+    "timestamp": "2026-12-03T12:17:26.549Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 39.07,
+      "avgPsnrMasked": 36.21,
+      "avgSsim": 0.98836,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 17.07,
+      "avgResidentMB": 17.08,
+      "avgWireStreamedMB": 10.9,
+      "avgGpuTotalMs": 0.453,
+      "avgRefGpuTotalMs": 2.627,
+      "gpuSpeedupVsRef": 5.8,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 226.2,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.52,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 121,
+      "midFlightFallbackClusters": 1337,
+      "midFlightInteriorCrackPx": 15,
+      "midFlightPsnr": 20.24,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]
