@@ -332,10 +332,11 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
         // Perceptually calibrated world-space error capturing geometry, normal creases & cavity contrast
         double combinedWorldErr = std::max({qemWorldErr * 0.68, perpPull * 0.72, creaseSagErr, cavityWorldErr});
 
-        // Strong attribute-aware priority ordering: collapse flat smooth interiors first, preserve sharp ridges!
+        // Strong attribute-aware priority ordering: collapse flat uniform-cavity interiors first,
+        // preserving high-contrast carved ridges, creases & grooves at the exact same triangle count!
         double avgW = (Qsum.planeCount > 0.5) ? (Qsum.weight / Qsum.planeCount) : 1e-6;
         double attrPenalty =
-            (creaseSagErr * creaseSagErr * 5.0 + cavityWorldErr * cavityWorldErr * 2.5 + uvSeamPen) *
+            (creaseSagErr * creaseSagErr * 11.0 + cavityWorldErr * cavityWorldErr * 8.0 + uvSeamPen) *
             std::max(avgW, 1e-6);
         double cost = rawQ + attrPenalty;
 
@@ -458,12 +459,17 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
             float dU = length(c.targetPos - verts[u].pos);
             float dV = length(c.targetPos - verts[v].pos);
             float tBlend = (dU + dV > 1e-8f) ? (dV / (dU + dV)) : 0.5f;
+            float areaFracU = static_cast<float>(
+                verts[u].Q.weight / std::max(verts[u].Q.weight + verts[v].Q.weight, 1e-12)
+            );
+            // Area + proximity filtered shading attributes represent the integrated LOD-0 BRDF patch!
+            float attrAlphaU = std::clamp(0.55f * tBlend + 0.45f * areaFracU, 0.0f, 1.0f);
             verts[v].pos = c.targetPos;
-            verts[v].normal = normalize(verts[v].normal * (1.0f - tBlend) + verts[u].normal * tBlend);
+            verts[v].normal = normalize(verts[v].normal * (1.0f - attrAlphaU) + verts[u].normal * attrAlphaU);
             if (hasUvs) {
                 verts[v].uv = verts[v].uv * (1.0f - tBlend) + verts[u].uv * tBlend;
             }
-            verts[v].cavity = verts[v].cavity * (1.0f - tBlend) + verts[u].cavity * tBlend;
+            verts[v].cavity = verts[v].cavity * (1.0f - attrAlphaU) + verts[u].cavity * attrAlphaU;
             verts[v].globalId = INVALID_IDX; // mark as newly created unlocked vertex
         }
         verts[v].Q += verts[u].Q;
@@ -534,7 +540,10 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
         float gLen = length(geomNormalSum[i]);
         if (gLen > 1e-12f) {
             Vec3 gn = geomNormalSum[i] / gLen;
-            verts[i].normal = normalize(verts[i].normal * 0.55f + gn * 0.45f);
+            // Preserve true area-integrated LOD-0 shading normals (minimal coarse-face washout)
+            // while keeping strong octahedral wire predictability & guarding extreme coarse silhouettes.
+            float gBlend = (dot(verts[i].normal, gn) < 0.25f) ? 0.35f : 0.22f;
+            verts[i].normal = normalize(verts[i].normal * (1.0f - gBlend) + gn * gBlend);
         }
     }
 

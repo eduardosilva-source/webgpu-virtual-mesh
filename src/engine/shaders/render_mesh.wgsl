@@ -718,33 +718,47 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let isOpenWorld = (uniforms.params0.z & 64u) != 0u;
   let isBigSur = (uniforms.params0.z & 128u) != 0u;
 
-  let worldUv = clamp(
-    (in.worldPos.xz - uniforms.aabbMinAndPageStride.xz) / max(uniforms.aabbExtentAndTotalClusters.xz, vec2<f32>(0.01)),
-    vec2<f32>(0.0),
-    vec2<f32>(1.0)
-  );
-  // Sample ALL textures unconditionally in uniform control flow!
-  let sdf = textureSampleLevel(roadSdfTex, roadSdfSampler, worldUv, 0.0);
-  let orthoSrgb = textureSample(orthoTex, orthoSampler, worldUv).rgb;
-  let shadowAo = textureSample(shadowAoTex, clampSampler, worldUv);
+  var sdf = vec4<f32>(100.0, 0.0, 0.0, 0.0);
+  var orthoSrgb = vec3<f32>(0.5);
+  var shadowAo = vec4<f32>(1.0);
   let sunDir = normalize(wl.sunDirAndMode.xyz);
-  let liveShadow = sampleLiveShadowPCF(in.worldPos, N, sunDir);
+  var liveShadow = 1.0;
+  var aspDiff = vec3<f32>(0.5);
+  var aspNor = vec3<f32>(0.0, 0.0, 1.0);
+  var cliffDiff = vec3<f32>(0.5);
+  var cliffNor = vec3<f32>(0.0, 0.0, 1.0);
+  var chapDiff = vec3<f32>(0.5);
+  var chapNor = vec3<f32>(0.0, 0.0, 1.0);
 
-  let aspDiff = pow(textureSample(detailDiffArray, detailSampler, in.worldPos.xz * 0.16, 0).rgb, vec3<f32>(2.2));
-  let aspNor  = textureSample(detailNorArray, detailSampler, in.worldPos.xz * 0.16, 0).xyz * 2.0 - 1.0;
+  // `isOpenWorld` is derived strictly from uniform buffer -> 100% uniform control flow!
+  // Skips 12 unused terrain texture fetches + 9-tap shadow PCF on every pixel of Studio models!
+  if (isOpenWorld) {
+    let worldUv = clamp(
+      (in.worldPos.xz - uniforms.aabbMinAndPageStride.xz) / max(uniforms.aabbExtentAndTotalClusters.xz, vec2<f32>(0.01)),
+      vec2<f32>(0.0),
+      vec2<f32>(1.0)
+    );
+    sdf = textureSampleLevel(roadSdfTex, roadSdfSampler, worldUv, 0.0);
+    orthoSrgb = textureSample(orthoTex, orthoSampler, worldUv).rgb;
+    shadowAo = textureSample(shadowAoTex, clampSampler, worldUv);
+    liveShadow = sampleLiveShadowPCF(in.worldPos, N, sunDir);
 
-  let wTri = pow(abs(N), vec3<f32>(4.0));
-  let ws = wTri / max(wTri.x + wTri.y + wTri.z, 1e-4);
-  let cDx = textureSample(detailDiffArray, detailSampler, in.worldPos.zy * 0.055, 1).rgb;
-  let cDy = textureSample(detailDiffArray, detailSampler, in.worldPos.xz * 0.055, 1).rgb;
-  let cDz = textureSample(detailDiffArray, detailSampler, in.worldPos.xy * 0.055, 1).rgb;
-  let cliffDiff = pow(cDx * ws.x + cDy * ws.y + cDz * ws.z, vec3<f32>(2.2));
-  let cNx = textureSample(detailNorArray, detailSampler, in.worldPos.zy * 0.055, 1).xyz * 2.0 - 1.0;
-  let cNz = textureSample(detailNorArray, detailSampler, in.worldPos.xy * 0.055, 1).xyz * 2.0 - 1.0;
-  let cliffNor = cNx * ws.x + cNz * (1.0 - ws.x);
+    aspDiff = pow(textureSample(detailDiffArray, detailSampler, in.worldPos.xz * 0.16, 0).rgb, vec3<f32>(2.2));
+    aspNor  = textureSample(detailNorArray, detailSampler, in.worldPos.xz * 0.16, 0).xyz * 2.0 - 1.0;
 
-  let chapDiff = pow(textureSample(detailDiffArray, detailSampler, in.worldPos.xz * 0.085, 2).rgb, vec3<f32>(2.2));
-  let chapNor  = textureSample(detailNorArray, detailSampler, in.worldPos.xz * 0.085, 2).xyz * 2.0 - 1.0;
+    let wTri = pow(abs(N), vec3<f32>(4.0));
+    let ws = wTri / max(wTri.x + wTri.y + wTri.z, 1e-4);
+    let cDx = textureSample(detailDiffArray, detailSampler, in.worldPos.zy * 0.055, 1).rgb;
+    let cDy = textureSample(detailDiffArray, detailSampler, in.worldPos.xz * 0.055, 1).rgb;
+    let cDz = textureSample(detailDiffArray, detailSampler, in.worldPos.xy * 0.055, 1).rgb;
+    cliffDiff = pow(cDx * ws.x + cDy * ws.y + cDz * ws.z, vec3<f32>(2.2));
+    let cNx = textureSample(detailNorArray, detailSampler, in.worldPos.zy * 0.055, 1).xyz * 2.0 - 1.0;
+    let cNz = textureSample(detailNorArray, detailSampler, in.worldPos.xy * 0.055, 1).xyz * 2.0 - 1.0;
+    cliffNor = cNx * ws.x + cNz * (1.0 - ws.x);
+
+    chapDiff = pow(textureSample(detailDiffArray, detailSampler, in.worldPos.xz * 0.085, 2).rgb, vec3<f32>(2.2));
+    chapNor  = textureSample(detailNorArray, detailSampler, in.worldPos.xz * 0.085, 2).xyz * 2.0 - 1.0;
+  }
 
   let Lkey = select(normalize(vec3<f32>(0.62, 0.72, 0.32)), sunDir, isOpenWorld);
   let ndl = 0.34 + 0.66 * max(dot(N, Lkey), 0.0);
