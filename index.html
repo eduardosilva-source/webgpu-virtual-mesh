@@ -73,7 +73,7 @@
       <!-- Bottom-Left X-Ray Lens Bar + Hints -->
       <div id="hud-bottom-left">
         <div class="vis-pills" id="vis-pills">
-          <button data-vis="0" class="active" id="btn-vis-0">1 · Racing World</button>
+          <button data-vis="0" class="active" id="btn-vis-0">1 · Sun Canyon</button>
           <button data-vis="1">2 · Meshlet Mosaic</button>
           <button data-vis="2">3 · Detail Distance</button>
           <button data-vis="3">4 · Wireframe</button>
@@ -89,55 +89,19 @@
           <span class="leg"><i style="background:#eb3361"></i>LOD 5+ (Distant)</span>
         </div>
         <div class="hint-line" id="hint-line">
-          <code>W A S D</code> / Arrows: Drive · <code>Shift</code> Nitro · <code>Space</code> Drift · <code>F</code> Freeze &amp; Fly Up · <code>1–6</code> X-Ray Lenses
+          Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray
         </div>
       </div>
 
-      <!-- Bottom-Right Canyon Sanctum Cinema Bar -->
+      <!-- Bottom-Right Virtualized World Cinema Bar -->
       <div id="canyon-hud" class="hidden">
         <div class="canyon-hud-header">
-          <span class="canyon-badge">SANCTUM OF THE SUN CANYON</span>
+          <span class="canyon-badge" id="canyon-badge">SANCTUM OF THE SUN CANYON</span>
           <button id="btn-canyon-tour" class="btn-tour-pill">▶ Guided Tour</button>
         </div>
-        <div class="canyon-bm-grid" id="canyon-bookmarks">
-          <button data-bm="sanctum" class="active">1 · Sunlit Sanctum</button>
-          <button data-bm="statue_closeup">2 · Statue Macro</button>
-          <button data-bm="canyon_gate">3 · Canyon Gate</button>
-          <button data-bm="valley_aerial">4 · Sun Valley</button>
-        </div>
+        <div class="canyon-bm-grid" id="canyon-bookmarks"></div>
         <button id="btn-canyon-freeze" class="btn-hero-xray">
           ⚡ Freeze Camera &amp; Inspect Cut (F)
-        </button>
-      </div>
-
-      <!-- Bottom-Right Open-World Racing Cockpit & "See What's Loaded" Hero CTA -->
-      <div id="racing-hud" class="hidden">
-        <div class="speed-header">
-          <div class="speed-main">
-            <span id="car-speed">0</span>
-            <span class="speed-unit">KM/H</span>
-          </div>
-          <div class="gear-col">
-            <span class="gear-badge" id="car-gear">G1</span>
-            <span class="drive-pill ai" id="drive-mode-pill">AI DEMO LAP</span>
-          </div>
-        </div>
-        <div class="rpm-track"><div class="rpm-fill" id="car-rpm"></div></div>
-        <div class="sector-row">
-          <span id="car-sector">Coastal Promenade</span>
-          <span id="car-lap">LAP 1</span>
-        </div>
-
-        <div class="cam-row" id="world-cam-pills">
-          <button data-cam="chase" class="active">Chase</button>
-          <button data-cam="hood">Hood</button>
-          <button data-cam="helicopter">Heli</button>
-          <button data-cam="orbit">Free Orbit</button>
-          <button id="btn-toggle-ai" title="Switch between AI Demo Lap and Manual WASD Driving">AI On</button>
-        </div>
-
-        <button id="btn-freeze-fly" class="btn-hero-xray">
-          ⚡ Freeze &amp; Fly Up — See What's Loaded (F)
         </button>
       </div>
 

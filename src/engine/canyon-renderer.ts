@@ -4,7 +4,7 @@ import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
 import volumetricLightWgsl from './shaders/volumetric_light.wgsl?raw';
 
 import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
-import { GpuPagePool } from './gpu-pool.ts';
+import { SharedGpuPageArena, type SharedGpuPagePoolSlice } from './shared-pool.ts';
 import {
   extractFrustumPlanesWebGPU,
   mat4Invert,
@@ -14,6 +14,7 @@ import {
 } from './math.ts';
 import type { HdrPostProcessor } from './postprocess.ts';
 import type { EngineSettings, GpuTimingStats, TelemetrySnapshot } from './renderer.ts';
+import { MultiAssetStreamCoordinator } from './multi-stream.ts';
 import { StreamingManager } from './streaming-manager.ts';
 import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
 import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
@@ -21,21 +22,21 @@ import {
   buildInstanceMat4,
   buildNormalMat4,
   buildSanctumOfTheSunCanyonScene,
-  evaluateCanyonTourCamera,
+  evaluateKeyframedTour,
   type CanyonAssetSpec,
   type CanyonSceneDefinition,
 } from '../world/canyon-scene.ts';
 
 const INST_UNIFORM_BYTES = 432; // 108 floats exact (includes prevView, prevProj, hizInfo!)
-const LIGHT_UNIFORM_BYTES = 240; // 60 floats exact
+const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
-const VOL_PARAM_BYTES = 176; // 44 floats exact
+const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
 const VOL_COMP_PARAM_BYTES = 16; // 4 floats exact
 
 interface CanyonAssetGroup {
   spec: CanyonAssetSpec;
   meta: VgmMetadata;
-  pool: GpuPagePool;
+  pool: SharedGpuPagePoolSlice;
   streaming: StreamingManager;
   feedback: GpuFeedbackRing;
   instanceCount: number;
@@ -195,6 +196,12 @@ const FRUSTUM_EDGE_INDICES = [
  *       6. Shadow-Mapped 3D Volumetric Sunbeams (half-res ray-march -> 9-tap smooth additive composite)
  *       7. Cinematic HDR Bloom + Filmic ACES Post-Processing
  */
+/**
+ * Water-filling proportional VRAM budget allocator across multi-asset scenes:
+ * Caps every asset at its exact full-file ceiling (`totalPages * maxPageBytes`) so zero MB
+ * is wasted on small rocks/ruins, redistributing 100% of surplus budget to multi-million-tri
+ * centerpiece sculptures and large cliffs!
+ */
 export class CanyonSanctumRenderer {
   readonly device: GPUDevice;
   readonly scene: CanyonSceneDefinition;
@@ -203,7 +210,9 @@ export class CanyonSanctumRenderer {
   tourTimeSec = 0;
   activeBookmarkId = 'sanctum';
 
+  private sharedArena: SharedGpuPageArena | null = null;
   private groups: CanyonAssetGroup[] = [];
+  private streamCoord = new MultiAssetStreamCoordinator();
   private texCache = new Map<string, GPUTexture>();
   private floorDiffTex!: GPUTexture;
   private floorNorTex!: GPUTexture;
@@ -289,12 +298,15 @@ export class CanyonSanctumRenderer {
   private totalPages = 0;
   private maxLodLevel = 0;
   private frameIndex = 0;
+  private cameraMovingFrames = 24;
+  private freeFlyVel: Vec3 = [0, 0, 0];
   private lastCpuToGpuBytes = 0;
   private steadyStateBytesWindow: number[] = [];
 
-  constructor(device: GPUDevice) {
+  constructor(device: GPUDevice, scene?: CanyonSceneDefinition) {
     this.device = device;
-    this.scene = buildSanctumOfTheSunCanyonScene();
+    this.scene = scene ?? buildSanctumOfTheSunCanyonScene();
+    this.activeBookmarkId = this.scene.bookmarks[0]?.id ?? 'sanctum';
     this.initPipelinesAndSharedResources();
   }
 
@@ -740,13 +752,11 @@ export class CanyonSanctumRenderer {
     }
 
     const activeSpecs = this.scene.assets.filter((s) => (byAsset.get(s.id)?.length ?? 0) > 0);
-    const baseSumMB = activeSpecs.reduce((acc, s) => acc + s.poolBudgetMB, 0);
-    const budgetScale = Math.max(0.25, totalBudgetMB / Math.max(1, baseSumMB));
 
     // Preload all unique texture URLs in parallel (deduplicated!)
     const uniqueUrls = new Set<string>([
-      '/assets/cs_sandstone_diff.jpg',
-      '/assets/cs_sandstone_nor.jpg',
+      this.scene.floorDiffUrl,
+      this.scene.floorNorUrl,
     ]);
     for (const spec of activeSpecs) {
       uniqueUrls.add(spec.diffUrl);
@@ -759,22 +769,34 @@ export class CanyonSanctumRenderer {
     );
     if (this.destroyed) return;
 
-    this.floorDiffTex = this.texCache.get('/assets/cs_sandstone_diff.jpg')!;
-    this.floorNorTex = this.texCache.get('/assets/cs_sandstone_nor.jpg')!;
+    this.floorDiffTex = this.texCache.get(this.scene.floorDiffUrl)!;
+    this.floorNorTex = this.texCache.get(this.scene.floorNorUrl)!;
 
-    // Fetch all .vgm metadata prefixes in parallel
-    const loadedGroups = await Promise.all(
+    // Fetch all .vgm metadata prefixes in parallel FIRST so we know exact page ceilings for water-filling budget allocation!
+    const fetchedMetas = await Promise.all(
       activeSpecs.map(async (spec) => {
-        const list = byAsset.get(spec.id)!;
         const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta`);
         if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
+        const clHeader = resp.headers.get('content-length');
+        const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
         const buf = await resp.arrayBuffer();
         if (this.destroyed) return null;
+        return { spec, meta: parseVgmMetaPrefix(spec.id, buf, wireLen) };
+      })
+    );
+    if (this.destroyed) return;
+    const validMetas = fetchedMetas.filter(
+      (x): x is { spec: CanyonAssetSpec; meta: VgmMetadata } => x !== null
+    );
+    // Unified 4 KB-granular cross-asset GPU page arena: 100% of VRAM dynamically shared across all assets!
+    const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
+    this.sharedArena = arena;
 
-        const meta = parseVgmMetaPrefix(spec.id, buf);
-        const budgetBytes = Math.max(2 * 1024 * 1024, Math.round(spec.poolBudgetMB * budgetScale * 1024 * 1024));
-        const pool = new GpuPagePool(this.device, meta, budgetBytes);
+    const loadedGroups = validMetas.map(({ spec, meta }) => {
+        const list = byAsset.get(spec.id)!;
+        const pool = arena.createSlice(meta);
         const streaming = new StreamingManager(meta, pool);
+        this.streamCoord.register(spec.id, streaming);
         const feedback = new GpuFeedbackRing(this.device, meta.header.totalPages, meta.header.totalGroups);
 
         const clusterMetaBuf = this.device.createBuffer({
@@ -900,11 +922,10 @@ export class CanyonSanctumRenderer {
         };
         this.bindAssetGroup(g);
         return g;
-      })
-    );
+    });
 
     if (this.destroyed) return;
-    this.groups = loadedGroups.filter((g): g is CanyonAssetGroup => g !== null);
+    this.groups = loadedGroups;
 
     this.totalEffectiveSourceTris = 0;
     this.totalDagClusters = 0;
@@ -1211,30 +1232,35 @@ export class CanyonSanctumRenderer {
 
   rebuildPools(totalBudgetMB: number): void {
     if (!this.loaded || this.groups.length === 0) return;
-    const baseSumMB = this.groups.reduce((acc, g) => acc + g.spec.poolBudgetMB, 0);
-    const scale = Math.max(0.25, totalBudgetMB / Math.max(1, baseSumMB));
+    this.streamCoord.clear();
     for (const g of this.groups) {
       g.streaming.destroy();
-      g.pool.destroy();
-      const budgetBytes = Math.max(2 * 1024 * 1024, Math.round(g.spec.poolBudgetMB * scale * 1024 * 1024));
-      g.pool = new GpuPagePool(this.device, g.meta, budgetBytes);
+    }
+    this.sharedArena?.destroy();
+    const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
+    this.sharedArena = arena;
+    for (let i = 0; i < this.groups.length; i++) {
+      const g = this.groups[i];
+      g.pool = arena.createSlice(g.meta);
       g.streaming = new StreamingManager(g.meta, g.pool);
+      this.streamCoord.register(g.spec.id, g.streaming);
       this.bindAssetGroup(g);
     }
   }
 
   resetPoolsToRoot(): void {
+    this.streamCoord.abortAll();
+    this.cameraMovingFrames = 24;
     for (const g of this.groups) {
       g.streaming.resetCountersAndAbort();
-      g.pool.resetToRootOnly();
       g.feedback.clearLatest();
     }
+    this.sharedArena?.resetAllToRootOnly();
   }
 
   notifyCameraChanged(): void {
-    for (const g of this.groups) {
-      g.pool.notifyCameraOrLodChanged();
-    }
+    this.cameraMovingFrames = 24;
+    this.sharedArena?.notifyCameraOrLodChanged();
   }
 
   applyBookmark(bookmarkId: string, camera: OrbitCamera, snap = false): void {
@@ -1261,6 +1287,7 @@ export class CanyonSanctumRenderer {
     } else {
       camera.animateToPose(pose);
     }
+    this.freeFlyVel = [0, 0, 0];
     this.prevHizValid = false;
     this.notifyCameraChanged();
   }
@@ -1280,39 +1307,70 @@ export class CanyonSanctumRenderer {
       target: [target[0], target[1], target[2]],
       fovYDeg,
     });
+    this.freeFlyVel = [0, 0, 0];
     this.prevHizValid = false;
     this.notifyCameraChanged();
   }
 
   stepFreeFly(camera: OrbitCamera, dtSec: number, keys: FreeFlyInputs): boolean {
+    const dt = Math.min(Math.max(dtSec, 0.001), 0.05);
     const moveFwd = (keys.fwd ? 1 : 0) - (keys.back ? 1 : 0);
     const moveRight = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
     const moveUp = (keys.up ? 1 : 0) - (keys.down ? 1 : 0);
-    if (moveFwd === 0 && moveRight === 0 && moveUp === 0) return false;
+    const hasInput = moveFwd !== 0 || moveRight !== 0 || moveUp !== 0;
 
-    this.tourActive = false;
-    camera.clearDirectLookAt();
-    const speed = (keys.fast ? 44.0 : 16.0) * Math.min(dtSec, 0.05);
+    let targetVx = 0;
+    let targetVy = 0;
+    let targetVz = 0;
 
-    const fx = camera.target[0] - camera.eyePos[0];
-    const fy = camera.target[1] - camera.eyePos[1];
-    const fz = camera.target[2] - camera.eyePos[2];
-    const fl = Math.hypot(fx, fy, fz) || 1;
-    const fwd: Vec3 = [fx / fl, fy / fl, fz / fl];
-    // right = normalize(cross(fwd, up))
-    let rx = -fwd[2];
-    let rz = fwd[0];
-    const rl = Math.hypot(rx, rz) || 1;
-    rx /= rl;
-    rz /= rl;
+    if (hasInput) {
+      this.tourActive = false;
+      camera.clearDirectLookAt();
+      // High-speed responsive free-fly: 55 m/s cruise, 165 m/s with Shift turbo (crosses 260m canyon in 1.5s!)
+      const maxSpeed = keys.fast ? 165.0 : 55.0;
 
-    const dx = (fwd[0] * moveFwd + rx * moveRight) * speed;
-    const dy = (fwd[1] * moveFwd + moveUp) * speed;
-    const dz = (fwd[2] * moveFwd + rz * moveRight) * speed;
+      const fx = camera.target[0] - camera.eyePos[0];
+      const fy = camera.target[1] - camera.eyePos[1];
+      const fz = camera.target[2] - camera.eyePos[2];
+      const fl = Math.hypot(fx, fy, fz) || 1;
+      const fwdX = fx / fl;
+      const fwdY = fy / fl;
+      const fwdZ = fz / fl;
+      // right = normalize(cross(fwd, up))
+      let rx = -fwdZ;
+      let rz = fwdX;
+      const rl = Math.hypot(rx, rz) || 1;
+      rx /= rl;
+      rz /= rl;
 
-    const pose = camera.getPose();
-    pose.target = [pose.target[0] + dx, pose.target[1] + dy, pose.target[2] + dz];
-    camera.animateToPose(pose);
+      let dirX = fwdX * moveFwd + rx * moveRight;
+      let dirY = fwdY * moveFwd + moveUp;
+      let dirZ = fwdZ * moveFwd + rz * moveRight;
+      const dl = Math.hypot(dirX, dirY, dirZ) || 1;
+      targetVx = (dirX / dl) * maxSpeed;
+      targetVy = (dirY / dl) * maxSpeed;
+      targetVz = (dirZ / dl) * maxSpeed;
+    }
+
+    const rate = hasInput ? 11.0 : 14.0;
+    const blend = 1.0 - Math.exp(-dt * rate);
+    this.freeFlyVel[0] += (targetVx - this.freeFlyVel[0]) * blend;
+    this.freeFlyVel[1] += (targetVy - this.freeFlyVel[1]) * blend;
+    this.freeFlyVel[2] += (targetVz - this.freeFlyVel[2]) * blend;
+
+    const speed = Math.hypot(this.freeFlyVel[0], this.freeFlyVel[1], this.freeFlyVel[2]);
+    if (!hasInput && speed < 0.08) {
+      this.freeFlyVel[0] = 0;
+      this.freeFlyVel[1] = 0;
+      this.freeFlyVel[2] = 0;
+      return false;
+    }
+
+    camera.translateTarget(
+      this.freeFlyVel[0] * dt,
+      this.freeFlyVel[1] * dt,
+      this.freeFlyVel[2] * dt
+    );
     this.notifyCameraChanged();
     return true;
   }
@@ -1469,13 +1527,15 @@ export class CanyonSanctumRenderer {
 
     if (this.tourActive && !settings.freezeLodCamera && !snapCamera) {
       this.tourTimeSec += dtSec;
-      const tCam = evaluateCanyonTourCamera(this.tourTimeSec);
+      const tCam = evaluateKeyframedTour(this.scene.tourKeyframes, this.tourTimeSec);
       camera.setDirectLookAt(tCam.eye, tCam.target, [0, 1, 0], tCam.fovYDeg);
     }
 
     const moved = camera.update(dtSec, width / height, snapCamera);
     if (moved) {
       this.notifyCameraChanged();
+    } else if (this.cameraMovingFrames > 0) {
+      this.cameraMovingFrames--;
     }
 
     this.frameIndex++;
@@ -1488,13 +1548,11 @@ export class CanyonSanctumRenderer {
     const cullPlanes = useFrozen ? this.frozenFrustumPlanes : camera.frustumPlanes;
     const projScale = useFrozen ? this.frozenProjScale : camera.getProjScale(height);
 
-    // Adaptive shadow frustum: razor-sharp 52m half-extent inside the Sunlit Cavern Sanctum
-    // (gives ~5cm shadow texels for crisp Zenobia drapery & skylight beam edges!),
-    // expanding smoothly to 128m when flying out across the vast 220m Sun Canyon Valley!
+    // Adaptive shadow frustum tailored per showcase world
     const inValley = Math.max(0, Math.min(1, (-camera.eyePos[2] - 18.0) / 36.0));
-    const shadowHalfExt = 52.0 + inValley * 76.0;
-    const shadowDepthRange = 280.0 + inValley * 180.0;
-    const shadowFocus: Vec3 =
+    let shadowHalfExt = 52.0 + inValley * 76.0;
+    let shadowDepthRange = 280.0 + inValley * 180.0;
+    let shadowFocus: Vec3 =
       inValley < 0.35
         ? [0.0, 5.5, -8.0]
         : [
@@ -1502,6 +1560,15 @@ export class CanyonSanctumRenderer {
             8.0,
             Math.max(-165.0, Math.min(-16.0, camera.target[2] * 0.55 + camera.eyePos[2] * 0.45)),
           ];
+    if (this.scene.themeId !== 0) {
+      shadowHalfExt = this.scene.themeId === 1 ? 92.0 : 68.0;
+      shadowDepthRange = 320.0;
+      shadowFocus = [
+        camera.target[0] * 0.55 + camera.eyePos[0] * 0.45,
+        6.0,
+        camera.target[2] * 0.55 + camera.eyePos[2] * 0.45,
+      ];
+    }
     const shadowVP = computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, shadowDepthRange);
     extractFrustumPlanesWebGPU(this.shadowPlanes, shadowVP);
 
@@ -1514,10 +1581,12 @@ export class CanyonSanctumRenderer {
     const shadowProjScale = (SHADOW_MAP_SIZE / (2.0 * shadowHalfExt)) * (shadowDepthRange * 0.5);
 
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
+    const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
     const cullFlags =
       (settings.enableFrustumCulling ? 1 : 0) |
       (settings.enableBackfaceCulling ? 2 : 0) |
-      (useHiZ ? 16 : 0);
+      (useHiZ ? 16 : 0) |
+      (waitingHizWarmup ? 32 : 0);
 
     // Update shared lighting uniform buffer
     const lf = this.lightUniformF32;
@@ -1527,6 +1596,7 @@ export class CanyonSanctumRenderer {
     lf[48] = camera.eyePos[0]; lf[49] = camera.eyePos[1]; lf[50] = camera.eyePos[2]; lf[51] = timeSec;
     lf[52] = sunDir[0]; lf[53] = sunDir[1]; lf[54] = sunDir[2]; lf[55] = 1.0 / SHADOW_MAP_SIZE;
     lf[56] = width; lf[57] = height; lf[58] = settings.visMode; lf[59] = 1.0;
+    lf[60] = this.scene.themeId; lf[61] = this.scene.floorY; lf[62] = 1.0; lf[63] = 1.0;
     this.device.queue.writeBuffer(this.lightUniformBuf, 0, lf);
 
     // Update GTAO uniform buffers (3 separate buffers for raw, blurH, blurV!)
@@ -1550,9 +1620,13 @@ export class CanyonSanctumRenderer {
     vf.set(shadowVP, 16);
     vf[32] = camera.eyePos[0]; vf[33] = camera.eyePos[1]; vf[34] = camera.eyePos[2]; vf[35] = timeSec;
     vf[36] = sunDir[0]; vf[37] = sunDir[1]; vf[38] = sunDir[2];
-    // Focused volumetric sunbeam intensity inside cavern, clean crisp air in the open canyon valley!
-    vf[39] = 0.015 * (1.0 - inValley * 0.65);
-    vf[40] = width; vf[41] = height; vf[42] = 62.0; vf[43] = settings.visMode;
+    const volAtten = this.scene.themeId === 0 ? 1.0 - inValley * 0.65 : 1.0;
+    vf[39] = this.scene.volStrength * volAtten;
+    vf[40] = width; vf[41] = height; vf[42] = this.scene.themeId === 0 ? 62.0 : 88.0; vf[43] = settings.visMode;
+    vf[44] = this.scene.volBeamColor[0];
+    vf[45] = this.scene.volBeamColor[1];
+    vf[46] = this.scene.volBeamColor[2];
+    vf[47] = this.scene.themeId;
     this.device.queue.writeBuffer(this.volParamBuf, 0, vf);
 
     this.volCompParamF32[0] = 1.0 / targets.halfW;
@@ -1579,6 +1653,8 @@ export class CanyonSanctumRenderer {
         : {}),
     });
 
+    this.streamCoord.transportMode = settings.transportMode;
+    this.streamCoord.netSim = settings.netSim;
     cullPass.setBindGroup(1, targets.computeHizBG1);
     for (const g of this.groups) {
       g.streaming.transportMode = settings.transportMode;
@@ -1832,16 +1908,20 @@ export class CanyonSanctumRenderer {
       0.16  // Clean subtle golden skylight & portal bloom halo without washing out highlights!
     );
 
-    // Encode async GPU->CPU residency feedback for all 13 virtualized asset pools
+    // Encode async GPU->CPU residency feedback for all virtualized asset pools:
+    // Poll every 1 frame during camera motion or active streaming for minimal convergence latency,
+    // then back off to every 16 frames once stationary & converged!
     const pendingFeedback: Array<{ g: CanyonAssetGroup; slot: number }> = [];
+    const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
     for (const g of this.groups) {
       const fb = g.feedback.getLatest();
       const active =
+        this.cameraMovingFrames > 0 ||
         !g.streaming.isConverged() ||
         this.frameIndex < 35 ||
         moved ||
-        (fb !== null && fb.stats.fallbackClusters > 0);
-      const interval = active ? 2 : 18;
+        (fb !== null && fb.stats.fallbackClusters > 0 && !arenaAtCap);
+      const interval = active ? 1 : 16;
       const slot = g.feedback.encodeIfReady(
         encoder,
         g.mainCtrlBuf,
@@ -1870,12 +1950,11 @@ export class CanyonSanctumRenderer {
 
   isAllConverged(): boolean {
     if (!this.loaded || this.groups.length === 0) return false;
+    const atCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
     for (const g of this.groups) {
       if (!g.streaming.isConverged()) return false;
       const fb = g.feedback.getLatest();
       if (!fb) return false;
-      const ps = g.pool.getStats();
-      const atCap = ps.residentPages >= ps.maxSlots - 2;
       if (!atCap && (fb.stats.fallbackClusters > 0 || fb.stats.requestedPages > 0)) {
         return false;
       }
@@ -1902,16 +1981,18 @@ export class CanyonSanctumRenderer {
       occludedCulled: 0,
     };
 
-    let residentPages = 0;
-    let maxSlots = 0;
-    let residentGeometryBytes = 0;
-    let poolAllocatedBytes = 0;
-    let totalEvictions = 0;
-    let totalInstalls = 0;
+    const arenaStats = this.sharedArena?.getArenaStats();
+    let residentPages = arenaStats?.residentPages ?? 0;
+    let maxSlots = arenaStats?.maxSlots ?? 0;
+    let residentGeometryBytes = arenaStats?.residentGeometryBytes ?? 0;
+    let poolAllocatedBytes = arenaStats?.poolAllocatedBytes ?? 0;
+    let totalEvictions = arenaStats?.totalEvictions ?? 0;
+    let totalInstalls = arenaStats?.totalInstalls ?? 0;
 
     let totalNetworkBytes = 0;
     let totalWireBytes = 0;
     let pagesStreamed = 0;
+    let droppedPages = 0;
     let batchesCompleted = 0;
     let batchesAborted = 0;
     let inFlightPages = 0;
@@ -1930,18 +2011,12 @@ export class CanyonSanctumRenderer {
         gpuStats.requestedPages += fb.stats.requestedPages;
         gpuStats.occludedCulled += fb.stats.occludedCulled;
       }
-      const ps = g.pool.getStats();
-      residentPages += ps.residentPages;
-      maxSlots += ps.maxSlots;
-      residentGeometryBytes += ps.residentGeometryBytes;
-      poolAllocatedBytes += ps.poolAllocatedBytes;
-      totalEvictions += ps.totalEvictions;
-      totalInstalls += ps.totalInstalls;
 
       const ss = g.streaming.getStats();
       totalNetworkBytes += ss.totalNetworkBytes;
       totalWireBytes += ss.totalWireBytes;
       pagesStreamed += ss.pagesStreamed;
+      droppedPages += ss.droppedPages;
       batchesCompleted += ss.batchesCompleted;
       batchesAborted += ss.batchesAborted;
       inFlightPages += ss.inFlightPages;
@@ -1957,7 +2032,7 @@ export class CanyonSanctumRenderer {
         : this.lastCpuToGpuBytes;
 
     return {
-      assetId: 'sanctum_canyon',
+      assetId: this.scene.id,
       sourceTriangles: this.totalEffectiveSourceTris,
       totalDagClusters: this.totalDagClusters,
       totalPages: this.totalPages,
@@ -1985,6 +2060,7 @@ export class CanyonSanctumRenderer {
         totalNetworkBytes,
         totalWireBytes,
         pagesStreamed,
+        droppedPages,
         batchesCompleted,
         batchesAborted,
         inFlightPages,
@@ -2006,10 +2082,10 @@ export class CanyonSanctumRenderer {
 
   destroy(): void {
     this.destroyed = true;
+    this.streamCoord.destroy();
     this.destroyScreenTargets();
     for (const g of this.groups) {
       g.streaming.destroy();
-      g.pool.destroy();
       g.feedback.destroy();
       g.clusterMetaBuf.destroy();
       g.instancesBuf.destroy();
@@ -2022,6 +2098,8 @@ export class CanyonSanctumRenderer {
       g.groupReqBuf.destroy();
       g.pageUseBuf.destroy();
     }
+    this.sharedArena?.destroy();
+    this.sharedArena = null;
     this.groups = [];
     for (const tex of this.texCache.values()) {
       tex.destroy();

@@ -33,6 +33,7 @@ struct CanyonLightUniforms {
   camPosAndTime: vec4<f32>,    // xyz = camPos, w = timeSec
   sunDirAndShadow: vec4<f32>,  // xyz = sunDir, w = invShadowSize (1/2048)
   viewportAndVis: vec4<f32>,   // x = width, y = height, z = visMode, w = hdrOutput
+  themeParams: vec4<f32>,      // x = themeId (0=Canyon, 1=Rimefrost Fjord, 2=Emerald Cloister), y = floorY, z = fogScale, w = bounceIntensity
 };
 
 struct ClusterMeta {
@@ -110,8 +111,8 @@ fn projectError(worldErr: f32, sphere: vec4<f32>, camPos: vec3<f32>, projScale: 
   return (worldErr * projScale) / dist;
 }
 
-fn sphereInFrustum(sphere: vec4<f32>) -> bool {
-  let r = sphere.w;
+fn sphereInFrustumScaled(sphere: vec4<f32>, radiusScale: f32) -> bool {
+  let r = sphere.w * radiusScale;
   for (var i = 0u; i < 6u; i = i + 1u) {
     let p = u.frustumPlanes[i];
     if (dot(p.xyz, sphere.xyz) + p.w < -r) {
@@ -119,6 +120,10 @@ fn sphereInFrustum(sphere: vec4<f32>) -> bool {
     }
   }
   return true;
+}
+
+fn sphereInFrustum(sphere: vec4<f32>) -> bool {
+  return sphereInFrustumScaled(sphere, 1.0);
 }
 
 fn unpackSnorm8(b: u32) -> f32 {
@@ -273,21 +278,27 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cl = clusters[cid];
   let pageId = cl.pageAndChildPage & 0xFFFFu;
   let slot = pageTable[pageId];
-  if (slot == PAGE_NOT_RESIDENT) { return; }
-
   let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
-  if (!isGroupReady(ownGroupId)) { return; }
+  let isReady = (slot != PAGE_NOT_RESIDENT) && isGroupReady(ownGroupId);
+  let isShadow = u.matExtra.y > 0.5;
+  let flags = u.params0.z;
+  let waitingHizWarmup = (flags & 32u) != 0u;
+
+  // Shadow pass skips non-resident clusters immediately; during 1-frame Hi-Z warmup,
+  // still allow coarse/medium (lod >= 2) direct target-cut requests so Wave 1 launches on Frame 1!
+  let lodLevel = cl.lodAndGroup & 0xFFu;
+  if (!isReady && (isShadow || (waitingHizWarmup && lodLevel < 2u))) { return; }
 
   let inst = instances[instIdx];
   let sc = inst.instInfo.x;
   let cullCamPos = u.cullCamPosAndThresh.xyz;
   let errorThreshold = u.cullCamPosAndThresh.w;
   let projScale = u.camPosAndProjScale.w;
-  let isShadow = u.matExtra.y > 0.5;
 
   let wParentSphere = transformSphereMat(cl.parentSphere, inst);
   let parentErr = select(cl.parentError * sc, cl.parentError, cl.parentError > 1e20);
-  if (projectError(parentErr, wParentSphere, cullCamPos, projScale) <= errorThreshold) {
+  let parentErrPx = projectError(parentErr, wParentSphere, cullCamPos, projScale);
+  if (parentErrPx <= errorThreshold) {
     return;
   }
 
@@ -295,6 +306,27 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ownErr = select(cl.ownError * sc, -1.0, cl.ownError < 0.0);
   let ownErrPx = projectError(ownErr, wOwnSphere, cullCamPos, projScale);
   let wantsFiner = (cl.childGroupId != INVALID_GROUP) && (ownErrPx > errorThreshold);
+
+  // =========================================================================
+  // DIRECT TARGET-CUT REQUESTING (Eliminates 11-level serial LOD cascade!)
+  // If this non-resident cluster sits right on the exact ideal target LOD cut
+  // AND is visible (passes frustum, normal-cone & Hi-Z), request its ownGroupId
+  // directly in Frame 0! CPU ancestor walk pulls the entire narrow cone in 1 RTT!
+  // =========================================================================
+  if (!isReady) {
+    if (wantsFiner) { return; }
+    let wCullSphere = transformSphereMat(cl.cullSphere, inst);
+    if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) { return; }
+    if ((flags & 2u) != 0u && isBackfaceCulledMat(wCullSphere, cl.normalConePacked, inst, cullCamPos)) { return; }
+    if ((flags & 16u) != 0u && isOccludedByHiZ(wCullSphere)) { return; }
+
+    let prio = u32(clamp(parentErrPx * 1024.0, 1.0, 268435455.0));
+    let prev = atomicMax(&groupRequests[ownGroupId], prio);
+    if (prev == 0u) {
+      atomicAdd(&ctrl.requestedGroups, 1u);
+    }
+    return;
+  }
 
   var isFallback = false;
   if (wantsFiner) {
@@ -305,7 +337,6 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let wCullSphere = transformSphereMat(cl.cullSphere, inst);
-  let flags = u.params0.z;
   if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
     atomicAdd(&ctrl.frustumCulled, 1u);
     return;
@@ -390,6 +421,18 @@ fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   return normalize(n);
 }
 
+fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
+  if (bitCnt == 0u) { return 0u; }
+  let wIdx = baseWord + (bitPos >> 5u);
+  let bitOff = bitPos & 31u;
+  let mask = (1u << bitCnt) - 1u;
+  var val = rPagePool[wIdx] >> bitOff;
+  if (bitOff + bitCnt > 32u) {
+    val |= rPagePool[wIdx + 1u] << (32u - bitOff);
+  }
+  return val & mask;
+}
+
 fn pullClusterVertex(vertexIndex: u32, instanceIndex: u32) -> DecodedVert {
   var dv: DecodedVert;
   dv.valid = false;
@@ -397,11 +440,8 @@ fn pullClusterVertex(vertexIndex: u32, instanceIndex: u32) -> DecodedVert {
 
   let vis = rVisible[instanceIndex];
   let cl = rClusters[vis.clusterId];
-  let vertCount = cl.vertCountTriCnt & 0xFFFFu;
   let triCount = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
-  let isWide = (cl.vertCountTriCnt & 0x80000000u) != 0u;
   let hasUvs = (ru.params1.w & 1u) != 0u;
-  let uvStride = select(0u, 1u, hasUvs);
 
   let triIdx = vertexIndex / 3u;
   let corner = vertexIndex - triIdx * 3u;
@@ -410,55 +450,81 @@ fn pullClusterVertex(vertexIndex: u32, instanceIndex: u32) -> DecodedVert {
   let pageStrideWords = bitcast<u32>(ru.aabbMinAndPageStride.w);
   let clusterBaseWord = vis.pageSlot * pageStrideWords + cl.clusterDataOff;
 
-  let vertSectionWords = select(2u + vertCount * (2u + uvStride), vertCount * (3u + uvStride), isWide);
-  let idxByte = triIdx * 3u + corner;
-  let idxWord = rPagePool[clusterBaseWord + vertSectionWords + (idxByte >> 2u)];
-  let localVert = (idxWord >> ((idxByte & 3u) * 8u)) & 0xFFu;
+  // O(1) GPU Bit-Packed Cluster Header (.vgm v3 / VMZ5: 3 words non-UV, 5 words UV!)
+  let h0 = rPagePool[clusterBaseWord + 0u];
+  let h1 = rPagePool[clusterBaseWord + 1u];
+  let h2 = rPagePool[clusterBaseWord + 2u];
+  var minU = 0u;
+  var minV = 0u;
+  var bu = 0u;
+  var bv = 0u;
+  if (hasUvs) {
+    let h3 = rPagePool[clusterBaseWord + 3u];
+    let h4 = rPagePool[clusterBaseWord + 4u];
+    minU = h3 & 0xFFFFu;
+    minV = h3 >> 16u;
+    bu = h4 & 31u;
+    bv = (h4 >> 5u) & 31u;
+  }
+  let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
 
-  var gx: u32;
-  var gy: u32;
-  var gz: u32;
-  var localN: vec3<f32>;
-  var cavity: f32;
-  var uv = vec2<f32>(0.0);
+  let minX = h0 & 0xFFFFu;
+  let minY = h0 >> 16u;
+  let minZ = h1 & 0xFFFFu;
+  let bx = (h1 >> 16u) & 31u;
+  let by = (h1 >> 21u) & 31u;
+  let bz = (h1 >> 26u) & 31u;
+  let idxBits = h2 & 15u;
+  let triDeltaBits = (h2 >> 4u) & 15u;
+  let norBits = (h2 >> 8u) & 15u;
+  let cavBits = (h2 >> 12u) & 15u;
+  let triBitOff = h2 >> 16u;
 
-  if (isWide) {
-    let vBase = clusterBaseWord + localVert * (3u + uvStride);
-    let w0 = rPagePool[vBase + 0u];
-    let w1 = rPagePool[vBase + 1u];
-    let w2 = rPagePool[vBase + 2u];
-    gx = w0 & 0x3FFFFu;
-    gy = (w0 >> 18u) | ((w1 & 0xFu) << 14u);
-    gz = (w1 >> 4u) & 0x3FFFFu;
-    let ox = (f32(w2 & 0xFFFu) - 2048.0) / 2047.0;
-    let oy = (f32((w2 >> 12u) & 0xFFFu) - 2048.0) / 2047.0;
-    localN = decodeOctNormal(ox, oy);
-    cavity = f32((w2 >> 24u) & 0xFFu) / 255.0;
-    if (hasUvs) {
-      uv = unpack2x16float(rPagePool[vBase + 3u]);
-    }
-  } else {
-    let h0 = rPagePool[clusterBaseWord + 0u];
-    let h1 = rPagePool[clusterBaseWord + 1u];
-    let ox0 = h0 & 0x3FFFFu;
-    let oy0 = (h0 >> 18u) | ((h1 & 0xFu) << 14u);
-    let oz0 = (h1 >> 4u) & 0x3FFFFu;
-    let vBase = clusterBaseWord + 2u + localVert * (2u + uvStride);
-    let w0 = rPagePool[vBase + 0u];
-    let w1 = rPagePool[vBase + 1u];
-    gx = ox0 + (w0 & 0xFFFu);
-    gy = oy0 + ((w0 >> 12u) & 0xFFFu);
-    gz = oz0 + ((w0 >> 24u) | ((w1 & 0xFu) << 8u));
-    let ox = (f32((w1 >> 4u) & 0x3FFu) - 512.0) / 511.0;
-    let oy = (f32((w1 >> 14u) & 0x3FFu) - 512.0) / 511.0;
-    localN = decodeOctNormal(ox, oy);
-    cavity = f32((w1 >> 24u) & 0xFFu) / 255.0;
-    if (hasUvs) {
-      uv = unpack2x16float(rPagePool[vBase + 2u]);
-    }
+  let triBits = idxBits + 2u * triDeltaBits;
+  let tBitPos = triBitOff + triIdx * triBits;
+  let v0 = readPoolBits(dataBaseWord, tBitPos, idxBits);
+  var localVert = v0;
+  if (corner == 1u) {
+    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits, triDeltaBits);
+  } else if (corner == 2u) {
+    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits + triDeltaBits, triDeltaBits);
   }
 
-  let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * (1.0 / 65535.0);
+  let vertBits = bx + by + bz + 2u * norBits + cavBits + bu + bv;
+  var vBitPos = localVert * vertBits;
+
+  let gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
+  vBitPos += bx;
+  let gy = minY + readPoolBits(dataBaseWord, vBitPos, by);
+  vBitPos += by;
+  let gz = minZ + readPoolBits(dataBaseWord, vBitPos, bz);
+  vBitPos += bz;
+
+  let nxQ = readPoolBits(dataBaseWord, vBitPos, norBits);
+  vBitPos += norBits;
+  let nyQ = readPoolBits(dataBaseWord, vBitPos, norBits);
+  vBitPos += norBits;
+  let nBias = f32(1u << (norBits - 1u));
+  let nScale = nBias - 1.0;
+  let ox = (f32(nxQ) - nBias) / nScale;
+  let oy = (f32(nyQ) - nBias) / nScale;
+  let localN = decodeOctNormal(ox, oy);
+
+  var cavity = 1.0;
+  if (cavBits > 0u) {
+    let cavMax = f32((1u << cavBits) - 1u);
+    cavity = f32(readPoolBits(dataBaseWord, vBitPos, cavBits)) / cavMax;
+    vBitPos += cavBits;
+  }
+  var uv = vec2<f32>(0.0);
+  if (hasUvs) {
+    let uQ = i32(minU + readPoolBits(dataBaseWord, vBitPos, bu)) - 32768;
+    let vQ = i32(minV + readPoolBits(dataBaseWord, vBitPos + bu, bv)) - 32768;
+    uv = vec2<f32>(f32(uQ), f32(vQ)) * (1.0 / 2048.0);
+  }
+
+  let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);
+  let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invPosMax;
   let localPos = ru.aabbMinAndPageStride.xyz + normPos * ru.aabbExtentAndTotalClusters.xyz;
   let inst = rInstances[vis.instIdx];
 
@@ -560,11 +626,104 @@ fn acesFilm(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn evalDesertSky(dir: vec3<f32>, sunDir: vec3<f32>) -> vec3<f32> {
+fn hash21(pIn: vec2<f32>) -> f32 {
+  var p = fract(pIn * vec2<f32>(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+fn vnoise2(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = hash21(i);
+  let b = hash21(i + vec2<f32>(1.0, 0.0));
+  let c = hash21(i + vec2<f32>(0.0, 1.0));
+  let d = hash21(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm2(pIn: vec2<f32>) -> f32 {
+  var p = pIn;
+  var v = 0.0;
+  var a = 0.5;
+  for (var i = 0; i < 4; i = i + 1) {
+    v += a * vnoise2(p);
+    p = mat2x2<f32>(1.62, 1.18, -1.18, 1.62) * p;
+    a *= 0.5;
+  }
+  return v;
+}
+
+fn evalWorldSky(dir: vec3<f32>, sunDir: vec3<f32>, themeId: i32, timeSec: f32) -> vec3<f32> {
   let up = clamp(dir.y, -0.1, 1.0);
   let sunDot = max(dot(dir, sunDir), 0.0);
 
-  // Dramatic Southwestern desert canyon sky (deep vivid cobalt-azure zenith -> warm golden-apricot horizon!)
+  if (themeId == 1) {
+    // === THEME 1: RIMEFROST FJORD SANCTUARY — Deep Polar Indigo Twilight + Vivid Shimmering Aurora Borealis! ===
+    let zenithCol = vec3<f32>(0.008, 0.022, 0.082);
+    let midCol    = vec3<f32>(0.028, 0.088, 0.215);
+    let iceHoriz  = vec3<f32>(0.10, 0.26, 0.44);
+    let roseHoriz = vec3<f32>(0.58, 0.34, 0.42);
+
+    var sky = mix(zenithCol, midCol, pow(1.0 - clamp(up, 0.0, 1.0), 1.35));
+    let hTint = mix(iceHoriz, roseHoriz, pow(sunDot, 3.2) * 0.72);
+    sky = mix(sky, hTint, pow(1.0 - clamp(up, 0.0, 1.0), 3.4) * 0.88);
+
+    // Crisp low Arctic golden-amber twilight sun + ice-crystal halo (tight around sun so water stays jewel sapphire!)
+    sky += vec3<f32>(1.15, 0.62, 0.45) * pow(sunDot, 10.0) * 0.42;
+    sky += vec3<f32>(2.40, 1.50, 1.05) * pow(sunDot, 56.0) * 0.95;
+    sky += vec3<f32>(12.0, 9.2, 7.0) * smoothstep(0.9990, 0.9998, sunDot);
+
+    // Vivid live shimmering Aurora Borealis curtains undulating across the upper Arctic hemisphere!
+    if (dir.y > 0.02) {
+      let skyProj = dir.xz / (dir.y + 0.24);
+      let t = timeSec * 0.11;
+      let warp = fbm2(skyProj * 0.55 + vec2<f32>(t * 0.4, -t * 0.25));
+      let bandA = sin(skyProj.x * 1.45 + skyProj.y * 0.85 + warp * 4.4 + t * 0.8);
+      let bandB = sin(skyProj.x * 0.90 - skyProj.y * 1.35 + warp * 3.8 - t * 0.6);
+      let ribbonA = pow(clamp(1.0 - abs(bandA), 0.0, 1.0), 3.4);
+      let ribbonB = pow(clamp(1.0 - abs(bandB), 0.0, 1.0), 4.0);
+      let streak = 0.52 + 0.48 * vnoise2(vec2<f32>(skyProj.x * 5.8 + warp * 2.5, dir.y * 2.4 - t));
+      let elevMask = smoothstep(0.03, 0.20, dir.y) * smoothstep(0.96, 0.30, dir.y);
+      let auroraColA = mix(vec3<f32>(0.06, 1.75, 0.92), vec3<f32>(0.12, 0.95, 1.75), clamp(dir.y * 1.6, 0.0, 1.0));
+      let auroraColB = mix(vec3<f32>(0.18, 1.35, 1.08), vec3<f32>(0.68, 0.22, 1.45), clamp(dir.y * 1.9, 0.0, 1.0));
+      sky += (auroraColA * ribbonA * 0.95 + auroraColB * ribbonB * 0.68) * streak * elevMask;
+
+      // Subtle pinpoint Arctic stars in the deep upper indigo dome
+      let starGrid = floor(skyProj * 42.0);
+      let starRnd = hash21(starGrid);
+      if (starRnd > 0.992) {
+        let f = fract(skyProj * 42.0) - 0.5;
+        let d = dot(f, f);
+        let tw = 0.65 + 0.35 * sin(timeSec * 2.4 + starRnd * 90.0);
+        sky += vec3<f32>(0.75, 0.90, 1.0) * smoothstep(0.06, 0.0, d) * smoothstep(0.20, 0.55, dir.y) * tw * 1.5;
+      }
+    }
+    return sky;
+  }
+
+  if (themeId == 2) {
+    // === THEME 2: EMERALD CANOPY CLOISTER — Dramatic Lush Tropical Rainforest Emerald-Gold Sky! ===
+    let zenithCol = vec3<f32>(0.035, 0.135, 0.115);
+    let midCol    = vec3<f32>(0.095, 0.245, 0.195);
+    let mistHoriz = vec3<f32>(0.24, 0.39, 0.29);
+    let sunBreak  = vec3<f32>(0.98, 0.90, 0.52);
+
+    var sky = mix(zenithCol, midCol, pow(1.0 - clamp(up, 0.0, 1.0), 1.35));
+    let cloudProj = dir.xz / (max(dir.y, 0.08) + 0.32);
+    let clouds = fbm2(cloudProj * 0.78 + vec2<f32>(timeSec * 0.015, -timeSec * 0.01));
+    sky = mix(sky, sky * 1.28 + vec3<f32>(0.04, 0.08, 0.05), smoothstep(0.38, 0.78, clouds) * 0.50);
+
+    let hTint = mix(mistHoriz, sunBreak, pow(sunDot, 2.2) * 0.78 + 0.08);
+    sky = mix(sky, hTint, pow(1.0 - clamp(up, 0.0, 1.0), 3.2) * 0.85);
+    sky += vec3<f32>(1.15, 1.05, 0.52) * pow(sunDot, 6.0) * 0.48;
+    sky += vec3<f32>(2.40, 2.00, 1.05) * pow(sunDot, 36.0) * 0.92;
+    sky += vec3<f32>(10.0, 8.8, 5.0) * smoothstep(0.9985, 0.9997, sunDot);
+    return sky;
+  }
+
+  // === THEME 0: SANCTUM OF THE SUN CANYON — Blazing Southwestern Desert Cobalt & Golden Horizon! ===
   let zenithCol = vec3<f32>(0.032, 0.135, 0.44);
   let midCol    = vec3<f32>(0.15, 0.34, 0.64);
   let dustHoriz = vec3<f32>(1.15, 0.66, 0.36);
@@ -622,7 +781,7 @@ fn sampleCanyonShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>) -
   return mix(1.0, pcf, inBox);
 }
 
-// Shared film-grade Desert Canyon PBR + Multi-Bounce GI lighting core!
+// Shared film-grade Multi-World PBR + Multi-Bounce GI lighting core!
 fn shadeCanyonSurface(
   worldPos: vec3<f32>,
   N: vec3<f32>,
@@ -632,6 +791,8 @@ fn shadeCanyonSurface(
   sunVis: f32
 ) -> vec3<f32> {
   let camPos = clight.camPosAndTime.xyz;
+  let timeSec = clight.camPosAndTime.w;
+  let themeId = i32(round(clight.themeParams.x));
   let toCam = camPos - worldPos;
   let dist = length(toCam);
   let V = toCam / max(dist, 0.001);
@@ -649,13 +810,20 @@ fn shadeCanyonSurface(
   let NdotH = max(dot(N, H), 0.0);
   let VdotH = max(dot(V, H), 0.0);
 
-  let F0 = vec3<f32>(0.042);
+  let F0 = select(vec3<f32>(0.042), vec3<f32>(0.055), themeId == 1);
   let a = roughness * roughness;
   let a2 = a * a;
   let k = ((roughness + 1.0) * (roughness + 1.0)) / 8.0;
 
-  // Blazing warm desert afternoon key sun (balanced so sunlit stone glows richly without blowing out!)
-  let sunCol = vec3<f32>(5.40, 3.65, 2.02);
+  var sunCol = vec3<f32>(5.40, 3.65, 2.02);
+  if (themeId == 1) {
+    // Low Arctic golden-rose polar twilight sun!
+    sunCol = vec3<f32>(4.45, 3.15, 2.65);
+  } else if (themeId == 2) {
+    // Dappled warm tropical canopy sun-break!
+    sunCol = vec3<f32>(4.65, 4.10, 2.48);
+  }
+
   var lo = vec3<f32>(0.0);
   if (NdotL > 0.0) {
     let denomD = (NdotH * NdotH * (a2 - 1.0) + 1.0);
@@ -668,39 +836,84 @@ fn shadeCanyonSurface(
     lo = (kD * albedo / 3.14159265 + spec) * sunCol * NdotL * sunVis;
   }
 
-  // === MULTI-BOUNCE DESERT CANYON GI APPROXIMATION ===
-  // 1. Inside the sunlit cavern (z in [-22, +22]), warm fiery ochre-amber light bounces straight up
-  //    from the sun-blasted sandstone floor at (0, 0.8, -4.5) onto the shadowed cavern walls, ceiling & Zenobia's drapery!
-  let bounceSpot = vec3<f32>(0.4, 0.8, -4.5);
-  let toBounce = bounceSpot - worldPos;
-  let bDist = length(toBounce);
-  let bDir = toBounce / max(bDist, 0.25);
-  let bAtten = 1.0 / (1.0 + bDist * bDist * 0.018);
-  let bNdot = max(dot(N, bDir) * 0.65 + 0.35, 0.0);
-  let cavernSunBounce = vec3<f32>(1.28, 0.68, 0.32) * bAtten * bNdot * 1.15;
+  var indirect = vec3<f32>(0.0);
+  var rimCol = vec3<f32>(1.05, 0.52, 0.18);
+  var dustCol = vec3<f32>(0.72, 0.38, 0.20);
+  var fogStart = 44.0;
+  var fogDens = 0.0022;
+  var fogMax = 0.48;
 
-  // 2. Canyon-wide sunlit red-rock bounce (warm terracotta radiance reflecting from sun-facing cliffs & desert floor!)
-  let portalGlowDir = normalize(vec3<f32>(0.08, -0.15, -0.98));
-  let portalBounce = vec3<f32>(0.42, 0.17, 0.075) * max(dot(N, portalGlowDir) * 0.55 + 0.45, 0.0);
-  let floorBounce = vec3<f32>(0.34, 0.14, 0.062) * clamp(-N.y * 0.6 + 0.45, 0.0, 1.0);
+  if (themeId == 1) {
+    // === THEME 1 GI: Luminous Cyan-Emerald Aurora Sky Fill + Glacial Water Caustic Bounce + Warm Ancient Brazier! ===
+    let auroraFill = vec3<f32>(0.09, 0.28, 0.38) * clamp(N.y * 0.55 + 0.45, 0.10, 1.0);
+    let glacialWaterBounce = vec3<f32>(0.06, 0.22, 0.30) * clamp(-N.y * 0.65 + 0.40, 0.0, 1.0) * exp(-max(worldPos.y, 0.0) * 0.06);
+    // Warm flickering ancient Nordic hearth/brazier light at the central fjord shrine (0, 2.5, -18) for vivid warm-vs-cold contrast!
+    let flicker = 0.90 + 0.10 * sin(timeSec * 7.5) * cos(timeSec * 11.3);
+    let bSpot = vec3<f32>(0.0, 2.8, -18.0);
+    let toB = bSpot - worldPos;
+    let bD = length(toB);
+    let bAtt = (1.0 / (1.0 + bD * bD * 0.0065)) * flicker;
+    let bNdot = max(dot(N, toB / max(bD, 0.25)) * 0.65 + 0.35, 0.0);
+    let brazierGlow = vec3<f32>(1.75, 0.72, 0.24) * bAtt * bNdot * 1.35;
 
-  // 3. Cool desert-zenith cobalt sky fill (deep moody dark indigo inside shadowed cavern, richer cobalt outside!)
-  let outsideFactor = smoothstep(-10.0, -28.0, worldPos.z);
-  let skyCol = mix(vec3<f32>(0.018, 0.036, 0.082), vec3<f32>(0.11, 0.21, 0.42), outsideFactor);
-  let skyFill = skyCol * clamp(N.y * 0.5 + 0.5, 0.06, 1.0);
+    indirect = (auroraFill + glacialWaterBounce + brazierGlow) * albedo * aoCombined;
+    rimCol = vec3<f32>(0.42, 0.88, 1.18);
+    let viewDir = -V;
+    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.02), viewDir.z)), sunDir, themeId, timeSec);
+    dustCol = mix(vec3<f32>(0.06, 0.16, 0.28), skyHaze * 0.55, 0.42);
+    fogStart = 38.0;
+    fogDens = 0.0026;
+    fogMax = 0.50;
+  } else if (themeId == 2) {
+    // === THEME 2 GI: Lush Deep Rainforest Canopy Sky + Emerald Pool Bounce + Warm Shrine Torchlight! ===
+    let canopySky = vec3<f32>(0.10, 0.24, 0.16) * clamp(N.y * 0.55 + 0.45, 0.10, 1.0);
+    let poolBounce = vec3<f32>(0.05, 0.16, 0.10) * clamp(-N.y * 0.55 + 0.45, 0.0, 1.0);
+    // Warm golden temple brazier glow illuminating the Ta Prohm shrine centerpiece at (0, 3.2, -23)
+    let flicker = 0.92 + 0.08 * sin(timeSec * 6.2 + 1.1);
+    let bSpot = vec3<f32>(0.0, 3.2, -22.5);
+    let toB = bSpot - worldPos;
+    let bD = length(toB);
+    let bAtt = (1.0 / (1.0 + bD * bD * 0.0065)) * flicker;
+    let bNdot = max(dot(N, toB / max(bD, 0.25)) * 0.65 + 0.35, 0.0);
+    let shrineGlow = vec3<f32>(1.55, 0.88, 0.30) * bAtt * bNdot * 1.25;
 
-  let indirect = (skyFill + floorBounce * (0.35 + 0.65 * outsideFactor) + portalBounce * 0.42 + cavernSunBounce) * albedo * aoCombined;
+    indirect = (canopySky + poolBounce + shrineGlow) * albedo * aoCombined;
+    rimCol = vec3<f32>(0.82, 1.08, 0.52);
+    let viewDir = -V;
+    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.03), viewDir.z)), sunDir, themeId, timeSec);
+    dustCol = mix(vec3<f32>(0.065, 0.155, 0.115), skyHaze * 0.48, 0.38);
+    fogStart = 34.0;
+    fogDens = 0.0032;
+    fogMax = 0.54;
+  } else {
+    // === THEME 0 GI: Multi-Bounce Warm Sunlit Desert Canyon GI ===
+    let bounceSpot = vec3<f32>(0.4, 0.8, -4.5);
+    let toBounce = bounceSpot - worldPos;
+    let bDist = length(toBounce);
+    let bDir = toBounce / max(bDist, 0.25);
+    let bAtten = 1.0 / (1.0 + bDist * bDist * 0.018);
+    let bNdot = max(dot(N, bDir) * 0.65 + 0.35, 0.0);
+    let cavernSunBounce = vec3<f32>(1.28, 0.68, 0.32) * bAtten * bNdot * 1.15;
 
-  // Crisp golden rim-light separating hero stone silhouettes cleanly from deep cavern shadow!
+    let portalGlowDir = normalize(vec3<f32>(0.08, -0.15, -0.98));
+    let portalBounce = vec3<f32>(0.42, 0.17, 0.075) * max(dot(N, portalGlowDir) * 0.55 + 0.45, 0.0);
+    let floorBounce = vec3<f32>(0.34, 0.14, 0.062) * clamp(-N.y * 0.6 + 0.45, 0.0, 1.0);
+
+    let outsideFactor = smoothstep(-10.0, -28.0, worldPos.z);
+    let skyCol = mix(vec3<f32>(0.018, 0.036, 0.082), vec3<f32>(0.11, 0.21, 0.42), outsideFactor);
+    let skyFill = skyCol * clamp(N.y * 0.5 + 0.5, 0.06, 1.0);
+
+    indirect = (skyFill + floorBounce * (0.35 + 0.65 * outsideFactor) + portalBounce * 0.42 + cavernSunBounce) * albedo * aoCombined;
+    let viewDir = -V;
+    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.04), viewDir.z)), sunDir, themeId, timeSec);
+    dustCol = mix(vec3<f32>(0.72, 0.38, 0.20), skyHaze * 0.58, 0.42);
+  }
+
   let rim = pow(1.0 - NdotV, 3.8) * max(dot(N, sunDir) * 0.5 + 0.5, 0.0) * (0.08 + 0.42 * sunVis);
-  var color = lo + indirect + vec3<f32>(1.05, 0.52, 0.18) * rim * aoCombined * 0.28;
+  var color = lo + indirect + rimCol * rim * aoCombined * 0.28;
 
-  // Subtle sun-warmed desert dust aerial perspective (ZERO milky wash inside cavern or foreground!)
-  let viewDir = -V;
-  let skyHaze = evalDesertSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.04), viewDir.z)), sunDir);
-  let dustCol = mix(vec3<f32>(0.72, 0.38, 0.20), skyHaze * 0.58, 0.42);
-  let fogDist = max(dist - 44.0, 0.0);
-  let fogAmt = clamp((1.0 - exp(-fogDist * 0.0022)) * 0.48, 0.0, 0.48);
+  let fogDist = max(dist - fogStart, 0.0);
+  let fogAmt = clamp((1.0 - exp(-fogDist * fogDens)) * fogMax, 0.0, fogMax);
   color = mix(color, dustCol, fogAmt);
   return color;
 }
@@ -749,6 +962,7 @@ fn fs_canyon_main(in: VsOut) -> @location(0) vec4<f32> {
   var roughness = 0.78;
   var matAo = 1.0;
 
+  let themeId = i32(round(clight.themeParams.x));
   if (hasUvs) {
     // 100% EXACT REAL 2K PHOTOGRAMMETRY DIFFUSE + COTANGENT NORMAL + ARM!
     let baseDiff = pow(uvDiffSrgb, vec3<f32>(2.2));
@@ -756,25 +970,72 @@ fn fs_canyon_main(in: VsOut) -> @location(0) vec4<f32> {
     albedo = baseDiff * ru.matTintAndScale.xyz * instVar;
     N = uvPerturbedN;
     matAo = mix(0.45, 1.0, uvArm.r);
-    roughness = clamp(uvArm.g * ru.matExtra.x, 0.35, 0.95);
-    // Subtle sun-baked golden desert sand accumulation on flat upward rock shelves!
-    let sandDust = smoothstep(0.58, 0.92, clamp(N.y, 0.0, 1.0));
-    albedo = mix(albedo, vec3<f32>(0.42, 0.24, 0.13), sandDust * 0.26);
+    roughness = clamp(uvArm.g * ru.matExtra.x, 0.20, 0.95);
+
+    if (themeId == 1) {
+      // Arctic Rimefrost Fjord: crisp wind-packed snow blankets upward rock shelves; wet wave-splashed dark basalt near water!
+      let snowMask = smoothstep(0.54, 0.86, clamp(N.y, 0.0, 1.0)) * smoothstep(1.4, 3.8, in.worldPos.y);
+      let snowDrift = 0.78 + 0.22 * vnoise2(in.worldPos.xz * 0.28);
+      albedo = mix(albedo, vec3<f32>(0.74, 0.84, 0.94) * snowDrift, snowMask * 0.86);
+      roughness = mix(roughness, 0.48, snowMask * 0.75);
+      // Wet glossy dark volcanic splash-zone right above glacial fjord waterline!
+      let wetZone = smoothstep(2.4, 0.15, in.worldPos.y);
+      albedo *= mix(1.0, 0.48, wetZone);
+      roughness = mix(roughness, 0.16, wetZone * 0.82);
+    } else if (themeId == 2) {
+      // Emerald Canopy Cloister: thick velvety emerald jungle moss on upward ledges + rain-slicked wet limestone!
+      let mossNoise = 0.72 + 0.28 * vnoise2(in.worldPos.xz * 0.42);
+      let mossMask = smoothstep(0.42, 0.82, clamp(N.y, 0.0, 1.0)) * mossNoise;
+      albedo = mix(albedo, vec3<f32>(0.055, 0.165, 0.038), mossMask * 0.62);
+      let dampZone = smoothstep(2.0, 0.1, in.worldPos.y);
+      albedo *= mix(1.0, 0.62, dampZone);
+      roughness = clamp(mix(roughness * 0.78, 0.20, dampZone * 0.75), 0.16, 0.90);
+    } else {
+      // Sun Canyon: golden desert sand accumulation on flat upward rock shelves!
+      let sandDust = smoothstep(0.58, 0.92, clamp(N.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.42, 0.24, 0.13), sandDust * 0.26);
+    }
   } else {
-    // Multi-Million-Triangle Laser-Scanned Museum Sculpture: Ancient Carved Desert Travertine / Sandstone!
+    // Multi-Million-Triangle Laser-Scanned Museum Sculpture!
     let stoneGrain = pow(triDiffSrgb, vec3<f32>(2.2));
     let cavPow = pow(clamp(in.cavity, 0.0, 1.0), 1.35);
-    let darkCrevice = vec3<f32>(0.08, 0.055, 0.042);
-    let carvedStone = stoneGrain * ru.matTintAndScale.xyz * 1.55;
-    let wornEdge = vec3<f32>(0.58, 0.44, 0.30) * ru.matTintAndScale.xyz;
-    albedo = mix(darkCrevice, carvedStone, smoothstep(0.08, 0.65, cavPow));
-    albedo = mix(albedo, wornEdge, smoothstep(0.68, 0.96, in.cavity) * 0.42);
-    // Subtle windblown desert ochre dust settled on upward-facing shoulders & crowns!
-    let dustMask = smoothstep(0.55, 0.92, clamp(baseN.y, 0.0, 1.0));
-    albedo = mix(albedo, vec3<f32>(0.46, 0.27, 0.15), dustMask * 0.28);
-    N = normalize(baseN + triPerturb * 0.26);
-    matAo = mix(0.22, 1.0, cavPow);
-    roughness = clamp(ru.matExtra.x - 0.22 * smoothstep(0.55, 0.95, in.cavity), 0.28, 0.88);
+    if (themeId == 1) {
+      // Frosted Nordic Pale Glacier Marble & Silver-Bronze Patina with rimefrost shoulders!
+      let darkCrevice = vec3<f32>(0.05, 0.09, 0.13);
+      let carvedMarble = stoneGrain * ru.matTintAndScale.xyz * 1.48;
+      let frostEdge = vec3<f32>(0.68, 0.82, 0.92) * ru.matTintAndScale.xyz;
+      albedo = mix(darkCrevice, carvedMarble, smoothstep(0.08, 0.62, cavPow));
+      albedo = mix(albedo, frostEdge, smoothstep(0.65, 0.96, in.cavity) * 0.45);
+      let rimeMask = smoothstep(0.52, 0.90, clamp(baseN.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.76, 0.87, 0.96), rimeMask * 0.54);
+      N = normalize(baseN + triPerturb * 0.22);
+      matAo = mix(0.24, 1.0, cavPow);
+      roughness = clamp(ru.matExtra.x - 0.28 * smoothstep(0.52, 0.95, in.cavity), 0.18, 0.78);
+    } else if (themeId == 2) {
+      // Overgrown Angkor Carved Sandstone / Oxidized Verdigris-Bronze with emerald moss in ledges!
+      let darkCrevice = vec3<f32>(0.032, 0.052, 0.038);
+      let carvedStone = stoneGrain * ru.matTintAndScale.xyz * 1.52;
+      let wornBronze = vec3<f32>(0.34, 0.44, 0.34) * ru.matTintAndScale.xyz;
+      albedo = mix(darkCrevice, carvedStone, smoothstep(0.08, 0.65, cavPow));
+      albedo = mix(albedo, wornBronze, smoothstep(0.66, 0.95, in.cavity) * 0.44);
+      let mossCap = smoothstep(0.46, 0.86, clamp(baseN.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.055, 0.18, 0.042), mossCap * 0.56);
+      N = normalize(baseN + triPerturb * 0.28);
+      matAo = mix(0.20, 1.0, cavPow);
+      roughness = clamp(ru.matExtra.x - 0.24 * smoothstep(0.50, 0.92, in.cavity), 0.22, 0.82);
+    } else {
+      // Sun Canyon: Ancient Carved Desert Travertine / Sandstone!
+      let darkCrevice = vec3<f32>(0.08, 0.055, 0.042);
+      let carvedStone = stoneGrain * ru.matTintAndScale.xyz * 1.55;
+      let wornEdge = vec3<f32>(0.58, 0.44, 0.30) * ru.matTintAndScale.xyz;
+      albedo = mix(darkCrevice, carvedStone, smoothstep(0.08, 0.65, cavPow));
+      albedo = mix(albedo, wornEdge, smoothstep(0.68, 0.96, in.cavity) * 0.42);
+      let dustMask = smoothstep(0.55, 0.92, clamp(baseN.y, 0.0, 1.0));
+      albedo = mix(albedo, vec3<f32>(0.46, 0.27, 0.15), dustMask * 0.28);
+      N = normalize(baseN + triPerturb * 0.26);
+      matAo = mix(0.22, 1.0, cavPow);
+      roughness = clamp(ru.matExtra.x - 0.22 * smoothstep(0.55, 0.95, in.cavity), 0.28, 0.88);
+    }
   }
   _ = matClass;
 
@@ -830,15 +1091,15 @@ struct FloorOut {
 @vertex
 fn vs_canyon_floor(@builtin(vertex_index) vid: u32) -> FloorOut {
   let corners = array<vec2<f32>, 6>(
-    vec2<f32>(-220.0, -320.0),
-    vec2<f32>(-220.0,   60.0),
-    vec2<f32>( 220.0,   60.0),
-    vec2<f32>(-220.0, -320.0),
-    vec2<f32>( 220.0,   60.0),
-    vec2<f32>( 220.0, -320.0)
+    vec2<f32>(-420.0, -420.0),
+    vec2<f32>(-420.0,  260.0),
+    vec2<f32>( 420.0,  260.0),
+    vec2<f32>(-420.0, -420.0),
+    vec2<f32>( 420.0,  260.0),
+    vec2<f32>( 420.0, -420.0)
   );
   let p = corners[vid];
-  let wp = vec3<f32>(p.x, -0.28, p.y);
+  let wp = vec3<f32>(p.x, clight.themeParams.y, p.y);
   var out: FloorOut;
   out.clipPos = clight.viewProj * vec4<f32>(wp, 1.0);
   out.worldPos = wp;
@@ -853,13 +1114,111 @@ fn fs_canyon_floor(in: FloorOut) -> @location(0) vec4<f32> {
   let screenUv = clamp(in.clipPos.xy / max(clight.viewportAndVis.xy, vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
   let gtao = textureSample(gtaoTex, clampSampler, screenUv).r;
   let sunDir = normalize(clight.sunDirAndShadow.xyz);
+  let themeId = i32(round(clight.themeParams.x));
+  let timeSec = clight.camPosAndTime.w;
+
+  if (clight.viewportAndVis.z > 0.5) {
+    return vec4<f32>(vec3<f32>(0.08, 0.09, 0.12), 1.0);
+  }
+
+  if (themeId == 1) {
+    // === THEME 1 FLOOR: MIRROR-REFLECTIVE GLACIAL FJORD WATER WITH LIVE AURORA REFLECTIONS! ===
+    let camPos = clight.camPosAndTime.xyz;
+    let toCam = camPos - in.worldPos;
+    let dist = length(toCam);
+    let V = toCam / max(dist, 0.001);
+    let p = in.worldPos.xz;
+    // Animated multi-directional arctic fjord swell + fine capillary ripples
+    let w1 = vnoise2(p * 0.22 + vec2<f32>(timeSec * 0.35, -timeSec * 0.24));
+    let w2 = vnoise2(p * 0.68 + vec2<f32>(-timeSec * 0.52, timeSec * 0.41));
+    let w3 = vnoise2(p * 1.95 + vec2<f32>(timeSec * 0.78, timeSec * 0.62));
+    let dx = (vnoise2(p * 0.22 + vec2<f32>(0.08 + timeSec * 0.35, -timeSec * 0.24)) - w1) * 0.42
+           + (vnoise2(p * 0.68 + vec2<f32>(0.08 - timeSec * 0.52, timeSec * 0.41)) - w2) * 0.24
+           + (vnoise2(p * 1.95 + vec2<f32>(0.08 + timeSec * 0.78, timeSec * 0.62)) - w3) * 0.12;
+    let dz = (vnoise2(p * 0.22 + vec2<f32>(timeSec * 0.35, 0.08 - timeSec * 0.24)) - w1) * 0.42
+           + (vnoise2(p * 0.68 + vec2<f32>(-timeSec * 0.52, 0.08 + timeSec * 0.41)) - w2) * 0.24
+           + (vnoise2(p * 1.95 + vec2<f32>(timeSec * 0.78, 0.08 + timeSec * 0.62)) - w3) * 0.12;
+    let fade = exp(-dist * 0.0045);
+    let N = normalize(vec3<f32>(-dx * fade, 1.0, -dz * fade));
+    let sunVis = sampleCanyonShadowPCF(in.worldPos, vec3<f32>(0.0, 1.0, 0.0), sunDir);
+
+    let NdotV = max(dot(N, V), 0.001);
+    let fresnel = 0.025 + 0.975 * pow(1.0 - NdotV, 4.4);
+    let R = reflect(-V, N);
+    // Bias reflection vector slightly skyward so mirror water picks up vivid Emerald-Cyan Aurora Borealis!
+    let reflSky = evalWorldSky(normalize(vec3<f32>(R.x, max(R.y, 0.08), R.z)), sunDir, 1, timeSec);
+
+    // Deep crystalline Nordic sapphire-teal water body + icy glacial turquoise scatter near basalt shoals
+    let deepWater = vec3<f32>(0.006, 0.038, 0.078);
+    let shoalIce = vec3<f32>(0.035, 0.24, 0.34);
+    let shoalFactor = clamp(1.0 - gtao, 0.0, 1.0);
+    let waterBody = mix(deepWater, shoalIce, shoalFactor * 0.78) * (0.48 + 0.52 * sunVis);
+
+    // Crisp sun specular glitter path across ripples
+    let H = normalize(V + sunDir);
+    let spec = pow(max(dot(N, H), 0.0), 220.0) * sunVis * vec3<f32>(5.5, 4.2, 3.6);
+    // Warm hearth reflection near central fjord shrine
+    let toB = vec3<f32>(0.0, 2.8, -18.0) - in.worldPos;
+    let bD = length(toB);
+    let hearthRefl = vec3<f32>(1.45, 0.62, 0.20) * (1.0 / (1.0 + bD * bD * 0.012)) * (0.35 + 0.65 * fresnel);
+    // Crisp icy shore rime-foam ring right where volcanic basalt emerges from water
+    let foamNoise = vnoise2(p * 1.4 + vec2<f32>(timeSec * 0.15, 0.0));
+    let shoreFoam = smoothstep(0.38, 0.76, shoalFactor * (0.78 + 0.45 * foamNoise)) * vec3<f32>(0.58, 0.80, 0.92) * 0.55;
+
+    var col = mix(waterBody, reflSky * vec3<f32>(0.68, 0.92, 1.05), clamp(fresnel * 0.78, 0.06, 0.76)) * mix(0.55, 1.0, gtao) + spec + hearthRefl + shoreFoam;
+    let fogDist = max(dist - 40.0, 0.0);
+    let fogAmt = clamp((1.0 - exp(-fogDist * 0.0026)) * 0.50, 0.0, 0.50);
+    let viewDir = -V;
+    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.02), viewDir.z)), sunDir, 1, timeSec);
+    col = mix(col, mix(vec3<f32>(0.06, 0.16, 0.28), skyHaze * 0.55, 0.42), fogAmt);
+    return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
+  }
+
+  if (themeId == 2) {
+    // === THEME 2 FLOOR: DARK MYSTERIOUS SHALLOW EMERALD TEMPLE MIRROR-POOL OVER SUNKEN MOSSY FLAGSTONES! ===
+    let camPos = clight.camPosAndTime.xyz;
+    let toCam = camPos - in.worldPos;
+    let dist = length(toCam);
+    let V = toCam / max(dist, 0.001);
+    let p = in.worldPos.xz;
+    let rip1 = vnoise2(p * 0.75 + vec2<f32>(timeSec * 0.20, -timeSec * 0.15));
+    let rip2 = vnoise2(p * 2.10 + vec2<f32>(-timeSec * 0.30, timeSec * 0.26));
+    let rdx = (vnoise2(p * 0.75 + vec2<f32>(0.07 + timeSec * 0.20, -timeSec * 0.15)) - rip1) * 0.15
+            + (vnoise2(p * 2.10 + vec2<f32>(0.07 - timeSec * 0.30, timeSec * 0.26)) - rip2) * 0.08;
+    let rdz = (vnoise2(p * 0.75 + vec2<f32>(timeSec * 0.20, 0.07 - timeSec * 0.15)) - rip1) * 0.15
+            + (vnoise2(p * 2.10 + vec2<f32>(-timeSec * 0.30, 0.07 + timeSec * 0.26)) - rip2) * 0.08;
+    let waterN = normalize(vec3<f32>(-rdx, 1.0, -rdz));
+    let stoneN = normalize(vec3<f32>(norRaw.x * 0.45, 1.0, norRaw.y * 0.45));
+    let sunVis = sampleCanyonShadowPCF(in.worldPos, stoneN, sunDir);
+
+    // Subtle dark submerged mossy Angkor flagstones beneath rich dark emerald-jade mirror water!
+    let stoneAlb = pow(diffSrgb, vec3<f32>(2.2)) * vec3<f32>(0.14, 0.22, 0.15);
+    let submergedLit = shadeCanyonSurface(in.worldPos, stoneN, stoneAlb, 0.55, gtao, sunVis) * vec3<f32>(0.32, 0.58, 0.44);
+
+    let NdotV = max(dot(waterN, V), 0.001);
+    let fresnel = 0.05 + 0.95 * pow(1.0 - NdotV, 3.8);
+    let R = reflect(-V, waterN);
+    let reflSky = evalWorldSky(normalize(vec3<f32>(R.x, max(R.y, 0.06), R.z)), sunDir, 2, timeSec);
+    let H = normalize(V + sunDir);
+    let spec = pow(max(dot(waterN, H), 0.0), 180.0) * sunVis * vec3<f32>(3.6, 3.4, 1.8);
+    // Warm golden Ta Prohm temple shrine reflection shimmering in the emerald mirror pool!
+    let toB = vec3<f32>(0.0, 3.2, -22.5) - in.worldPos;
+    let bD = length(toB);
+    let shrineRefl = vec3<f32>(1.25, 0.78, 0.26) * (1.0 / (1.0 + bD * bD * 0.010)) * (0.35 + 0.65 * fresnel);
+
+    var col = mix(submergedLit, reflSky * vec3<f32>(0.52, 0.76, 0.60), clamp(fresnel * 0.78, 0.10, 0.78)) * mix(0.45, 1.0, gtao) + spec + shrineRefl;
+    let fogDist = max(dist - 34.0, 0.0);
+    let fogAmt = clamp((1.0 - exp(-fogDist * 0.0032)) * 0.54, 0.0, 0.54);
+    let viewDir = -V;
+    let skyHaze = evalWorldSky(normalize(vec3<f32>(viewDir.x, max(viewDir.y, 0.03), viewDir.z)), sunDir, 2, timeSec);
+    col = mix(col, mix(vec3<f32>(0.065, 0.155, 0.115), skyHaze * 0.48, 0.38), fogAmt);
+    return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
+  }
+
   let N = normalize(vec3<f32>(norRaw.x * 0.65, 1.0, norRaw.y * 0.65));
   let sunVis = sampleCanyonShadowPCF(in.worldPos, N, sunDir);
   let albedo = pow(diffSrgb, vec3<f32>(2.2)) * vec3<f32>(0.82, 0.54, 0.36);
   let litHdr = shadeCanyonSurface(in.worldPos, N, albedo, 0.88, gtao, sunVis);
-  if (clight.viewportAndVis.z > 0.5) {
-    return vec4<f32>(vec3<f32>(0.08, 0.09, 0.12), 1.0);
-  }
   return vec4<f32>(max(litHdr, vec3<f32>(0.0)), 1.0);
 }
 
@@ -887,7 +1246,8 @@ fn fs_canyon_sky(in: SkyOut) -> @location(0) vec4<f32> {
   let pFar  = clight.invViewProj * vec4<f32>(in.ndc, 1.0, 1.0);
   let dir = normalize((pFar.xyz / pFar.w) - (pNear.xyz / pNear.w));
   let sunDir = normalize(clight.sunDirAndShadow.xyz);
-  let skyLin = evalDesertSky(dir, sunDir);
+  let themeId = i32(round(clight.themeParams.x));
+  let skyLin = evalWorldSky(dir, sunDir, themeId, clight.camPosAndTime.w);
   if (clight.viewportAndVis.z > 0.5) {
     return vec4<f32>(pow(acesFilm(skyLin * 0.75), vec3<f32>(1.0 / 2.2)), 0.0);
   }

@@ -31,13 +31,30 @@ export interface CanyonCameraBookmark {
   fovYDeg: number;
 }
 
+export interface TourKeyframe {
+  t: number;
+  eye: Vec3;
+  target: Vec3;
+  fov: number;
+}
+
 export interface CanyonSceneDefinition {
+  id: string;
   title: string;
+  badgeTitle: string;
+  vis0Label: string;
   subtitle: string;
+  themeId: 0 | 1 | 2;
+  floorY: number;
+  floorDiffUrl: string;
+  floorNorUrl: string;
+  volBeamColor: [number, number, number];
+  volStrength: number;
   sunDir: Vec3;
   assets: CanyonAssetSpec[];
   instances: CanyonInstanceSpec[];
   bookmarks: CanyonCameraBookmark[];
+  tourKeyframes: TourKeyframe[];
 }
 
 // Dramatic high-angle desert canyon sun (~51 deg elevation) pouring diagonally down from ahead-right-above
@@ -598,7 +615,7 @@ export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
     }
   }
 
-  // Curated Cinematic Movie-Still Camera Bookmarks (each framed like a film storyboard!)
+  // Curated Cinematic Movie-Still Camera Bookmarks (6 iconic vistas spanning the full 260m world!)
   const bookmarks: CanyonCameraBookmark[] = [
     {
       id: 'sanctum',
@@ -621,16 +638,31 @@ export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
       id: 'canyon_gate',
       label: '3 · Canyon Gate Sentinels',
       // Framed right inside the ancient rock portal looking out past twin 14m upright forward-facing Theodoric Sentinels
-      // into the towering sunlit red-rock canyon & soaring natural rock arch!
+      // into the towering sunlit red-rock canyon & soaring monolith spires!
       eye: [-0.5, 4.7, -15.6],
       target: [0.0, 10.5, -88.0],
       fovYDeg: 52,
     },
     {
+      id: 'sentinel_colonnade',
+      label: '4 · Colonnade Walk',
+      // Dramatic low canyon-floor vista looking down the monumental processional aisle of colossal armored sentinels & lions!
+      eye: [5.5, 6.2, -52.0],
+      target: [-8.0, 10.5, -138.0],
+      fovYDeg: 50,
+    },
+    {
+      id: 'cliff_sanctuary',
+      label: '5 · Cliff Sanctuary',
+      // Ascending close-up of the colossal 22m sunlit Zenobia goddess altar towering atop the red-rock plateau!
+      eye: [11.5, 19.5, -130.0],
+      target: [0.0, 21.0, -168.0],
+      fovYDeg: 44,
+    },
+    {
       id: 'valley_aerial',
-      label: '4 · Sun Canyon Valley',
-      // Unobstructed epic cinema vista sweeping down the 107M+ tri ancient red-rock canyon amphitheater,
-      // grounded colossal armored sentinels, towering stratified cliffs, and sunlit Zenobia sanctuary!
+      label: '6 · Sun Canyon Valley',
+      // Unobstructed epic cinema vista sweeping down the 108M+ tri ancient red-rock canyon amphitheater!
       eye: [13.5, 22.0, -32.0],
       target: [-1.0, 12.0, -156.0],
       fovYDeg: 48,
@@ -638,33 +670,49 @@ export function buildSanctumOfTheSunCanyonScene(): CanyonSceneDefinition {
   ];
 
   return {
+    id: 'sanctum_canyon',
     title: 'Sanctum of the Sun Canyon (100M+ Tris Real Photogrammetry & Laser Scans)',
+    badgeTitle: 'SANCTUM OF THE SUN CANYON',
+    vis0Label: '1 · Sun Canyon',
     subtitle:
       '100% real CC0 red-rock desert photogrammetry + multi-million-triangle museum laser scans · 2K UV PBR · GTAO · Virtualized Shadows · 3D Sunbeams',
+    themeId: 0,
+    floorY: -0.28,
+    floorDiffUrl: '/assets/cs_sandstone_diff.jpg',
+    floorNorUrl: '/assets/cs_sandstone_nor.jpg',
+    volBeamColor: [1.55, 0.86, 0.36],
+    volStrength: 0.015,
     sunDir: CANYON_SUN_DIR,
     assets,
     instances,
     bookmarks,
+    tourKeyframes: CANYON_TOUR_KEYFRAMES,
   };
 }
 
-/**
- * Evaluate the continuous smooth cinematic guided camera flythrough across the Sanctum & Sun Canyon!
- */
-export function evaluateCanyonTourCamera(
+export const CANYON_TOUR_KEYFRAMES: TourKeyframe[] = [
+  { t: 0.0,  eye: [  1.4,  3.6,   14.0], target: [  0.0,  5.0,   -5.0], fov: 47 },
+  { t: 6.0,  eye: [ -3.0,  2.8,    7.6], target: [ -5.8,  2.2,    4.0], fov: 44 },
+  { t: 12.5, eye: [  2.5,  7.6,    1.7], target: [ -0.15, 7.0,   -4.5], fov: 38 },
+  { t: 18.5, eye: [  3.2,  5.0,   -9.8], target: [  0.0,  5.6,  -24.0], fov: 48 },
+  { t: 23.5, eye: [ -0.5,  4.7,  -16.5], target: [  0.0,  9.8,  -84.0], fov: 52 },
+  { t: 28.0, eye: [  0.0,  5.0,  -26.0], target: [  0.0,  9.2,  -92.0], fov: 52 },
+  { t: 35.0, eye: [  5.5,  6.2,  -54.0], target: [ -6.5, 10.8, -138.0], fov: 50 },
+  { t: 42.5, eye: [-12.5, 13.0,  -90.0], target: [ 14.0, 14.5, -148.0], fov: 50 },
+  { t: 50.0, eye: [ 11.5, 19.5, -130.0], target: [  0.0, 21.2, -168.0], fov: 44 },
+  { t: 57.5, eye: [-14.5, 25.5, -144.0], target: [  0.0, 20.5, -169.0], fov: 42 },
+  { t: 65.5, eye: [-18.0, 32.0,  -88.0], target: [  2.0, 14.0, -162.0], fov: 50 },
+  { t: 72.5, eye: [ 13.5, 22.0,  -34.0], target: [  0.0,  8.5,  -22.0], fov: 48 },
+  { t: 78.0, eye: [  0.4,  4.8,  -24.0], target: [  0.0,  5.0,   -4.5], fov: 48 },
+  { t: 82.0, eye: [  3.2,  4.8,   -9.5], target: [  0.0,  5.0,    2.0], fov: 48 },
+  { t: 86.0, eye: [  1.4,  3.6,   14.0], target: [  0.0,  5.0,   -5.0], fov: 47 },
+];
+
+export function evaluateKeyframedTour(
+  keyframes: TourKeyframe[],
   timeSec: number
 ): { eye: Vec3; target: Vec3; fovYDeg: number } {
-  const keyframes: Array<{ t: number; eye: Vec3; target: Vec3; fov: number }> = [
-    { t: 0.0,  eye: [ 1.3,  3.4,  13.0], target: [ 0.0,  4.8,  -5.0], fov: 48 },
-    { t: 8.0,  eye: [-2.4,  4.2,   7.2], target: [ 0.0,  5.6,  -4.8], fov: 44 },
-    { t: 16.0, eye: [ 2.0,  5.0,  -1.2], target: [ 0.0,  5.8, -22.0], fov: 48 },
-    { t: 24.0, eye: [-0.8,  5.2, -16.5], target: [ 0.0,  9.8, -78.0], fov: 52 },
-    { t: 34.0, eye: [16.0, 20.0, -44.0], target: [-2.0, 12.0, -148.0], fov: 50 },
-    { t: 42.0, eye: [-18.0, 24.0, -82.0], target: [0.0, 14.0, -162.0], fov: 48 },
-    { t: 48.0, eye: [ 1.3,  3.4,  13.0], target: [ 0.0,  4.8,  -5.0], fov: 48 },
-  ];
-
-  const period = 48.0;
+  const period = keyframes[keyframes.length - 1].t;
   const u = ((timeSec % period) + period) % period;
   let seg = 0;
   for (let i = 0; i < keyframes.length - 1; i++) {
@@ -673,10 +721,11 @@ export function evaluateCanyonTourCamera(
       break;
     }
   }
-  const k0 = keyframes[Math.max(0, seg - 1)];
+  const nLast = keyframes.length - 1;
+  const k0 = keyframes[seg === 0 ? nLast - 1 : seg - 1];
   const k1 = keyframes[seg];
   const k2 = keyframes[seg + 1];
-  const k3 = keyframes[Math.min(keyframes.length - 1, seg + 2)];
+  const k3 = keyframes[seg + 1 === nLast ? 1 : seg + 2];
   const t = (u - k1.t) / Math.max(k2.t - k1.t, 0.001);
   const t2 = t * t;
   const t3 = t2 * t;
@@ -700,4 +749,10 @@ export function evaluateCanyonTourCamera(
     ],
     fovYDeg: cr(k0.fov, k1.fov, k2.fov, k3.fov),
   };
+}
+
+export function evaluateCanyonTourCamera(
+  timeSec: number
+): { eye: Vec3; target: Vec3; fovYDeg: number } {
+  return evaluateKeyframedTour(CANYON_TOUR_KEYFRAMES, timeSec);
 }

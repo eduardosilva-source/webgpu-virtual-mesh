@@ -6,9 +6,10 @@
 struct VolParams {
   invViewProj: mat4x4<f32>,
   shadowViewProj: mat4x4<f32>,
-  camPosAndTime: vec4<f32>, // xyz = camPos, w = timeSec
+  camPosAndTime: vec4<f32>,     // xyz = camPos, w = timeSec
   sunDirAndStrength: vec4<f32>, // xyz = sunDir, w = intensity
-  resInfo: vec4<f32>, // x = fullW, y = fullH, z = maxRayDist, w = visMode
+  resInfo: vec4<f32>,           // x = fullW, y = fullH, z = maxRayDist, w = visMode
+  beamColorAndTheme: vec4<f32>, // xyz = RGB beam color, w = themeId
 };
 
 @group(0) @binding(0) var<uniform> vp: VolParams;
@@ -86,15 +87,22 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
       clamp(ndc.z - 0.0008, 0.0, 1.0)
     );
 
-    // Focused dust motes inside the sunlit cavern sanctum & portal, clean air across the sunlit canyon!
     let hDens = exp(-max(wp.y - 0.5, 0.0) * 0.048);
-    let cavernBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
+    let themeId = i32(round(vp.beamColorAndTheme.w));
+    var zoneBoost = 0.28 + 1.45 * smoothstep(-28.0, -10.0, wp.z) * smoothstep(20.0, 4.0, wp.z);
+    if (themeId == 1) {
+      // Polar mist shafts slicing cleanly through the glacial fjord sea-stacks
+      zoneBoost = 0.58 + 0.65 * exp(-max(wp.y, 0.0) * 0.08);
+    } else if (themeId == 2) {
+      // Lush misty rainforest canopy shafts throughout the sunken Khmer temple courtyard
+      zoneBoost = 0.72 + 0.75 * smoothstep(-90.0, -35.0, wp.z) * smoothstep(28.0, -4.0, wp.z);
+    }
     let sampleLit = lit * inBox;
-    accum += sampleLit * hDens * cavernBoost * dt;
+    accum += sampleLit * hDens * zoneBoost * dt;
   }
 
   let beamStrength = accum * phase * vp.sunDirAndStrength.w * select(1.0, 0.0, vp.resInfo.w > 0.5);
-  let beamCol = vec3<f32>(1.55, 0.86, 0.36) * min(beamStrength, 1.15);
+  let beamCol = vp.beamColorAndTheme.xyz * min(beamStrength, 1.15);
   return vec4<f32>(beamCol, 1.0);
 }
 

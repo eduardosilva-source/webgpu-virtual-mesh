@@ -5,6 +5,7 @@ import renderMeshWgsl from './shaders/render_mesh.wgsl?raw';
 import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
 import { GpuPagePool } from './gpu-pool.ts';
 import { OrbitCamera, type CameraPose } from './math.ts';
+import { decodeVzb5Batch } from './meshlet-decoder.ts';
 import {
   StreamingManager,
   type NetworkSimulationConfig,
@@ -13,26 +14,19 @@ import {
 } from './streaming-manager.ts';
 import {
   parseVgmMetaPrefix,
-  VGM_FLAG_BIG_SUR_WORLD,
-  VGM_FLAG_SOLARIS_WORLD,
   type VgmMetadata,
 } from './vgm-format.ts';
-import { VirtualizedPropLayer } from './instanced-vgm.ts';
 import { CanyonSanctumRenderer, type FreeFlyInputs } from './canyon-renderer.ts';
+import { getSharedDecodePool } from './decode-pool.ts';
 import { HdrPostProcessor } from './postprocess.ts';
 import {
-  BIG_SUR_SUN_DIR,
   computeSunShadowViewProj,
   SOLARIS_SUN_DIR,
   WorldLightingResources,
 } from './world-lighting.ts';
-import {
-  HypercarController,
-  type DriveInputs,
-  type WorldCameraMode,
-} from '../world/car.ts';
-import { getSolarisTrack, loadBigSurTrack, type SolarisTrack } from '../world/track.ts';
-import { WorldCompanionsRenderer } from '../world/world-companions.ts';
+import { buildSanctumOfTheSunCanyonScene, type CanyonSceneDefinition } from '../world/canyon-scene.ts';
+import { buildRimefrostFjordScene } from '../world/fjord-scene.ts';
+import { buildEmeraldCloisterScene } from '../world/cloister-scene.ts';
 
 export type VisMode =
   | 0 // Lit Studio PBR
@@ -163,8 +157,6 @@ export class VirtualMeshRenderer {
 
   private renderPipelineCanvas!: GPURenderPipeline;
   private skyPipelineCanvas!: GPURenderPipeline;
-  private renderPipelineHdr!: GPURenderPipeline;
-  private skyPipelineHdr!: GPURenderPipeline;
   private renderPipelineRgba8!: GPURenderPipeline;
   private skyPipelineRgba8!: GPURenderPipeline;
 
@@ -219,13 +211,9 @@ export class VirtualMeshRenderer {
   private referenceComputeBG0: GPUBindGroup | null = null;
   private referenceRenderBG: GPUBindGroup | null = null;
 
-  // Open-World resources (Big Sur 1m LiDAR + 4K ortho + CC0 Photogrammetry OR Solaris Hydraulic Erosion)
-  isOpenWorld = false;
-  isBigSur = false;
+  // Multi-Asset Virtualized Showcase World resources (Sun Canyon, Rimefrost Fjord, Emerald Cloister)
   isCanyonSanctum = false;
   canyon: CanyonSanctumRenderer | null = null;
-  worldCameraMode: WorldCameraMode = 'chase';
-  car: HypercarController | null = null;
   private freeFlyInputs: FreeFlyInputs = {
     fwd: false,
     back: false,
@@ -235,34 +223,19 @@ export class VirtualMeshRenderer {
     down: false,
     fast: false,
   };
-  private activeTrack: SolarisTrack | null = null;
-  private activeTrackKind: 'none' | 'solaris' | 'bigsur' = 'none';
-  private worldCompanions: WorldCompanionsRenderer | null = null;
-  private propLayer: VirtualizedPropLayer | null = null;
   private roadSdfSampler!: GPUSampler;
   private orthoSampler!: GPUSampler;
   private dummySdfTex!: GPUTexture;
   private dummySdfView!: GPUTextureView;
   private dummyOrthoTex!: GPUTexture;
   private dummyOrthoView!: GPUTextureView;
-  private activeSdfTex: GPUTexture | null = null;
-  private activeSdfView: GPUTextureView | null = null;
-  private bigSurOrthoTex: GPUTexture | null = null;
-  private bigSurOrthoView: GPUTextureView | null = null;
-  private driveInputs: DriveInputs = {
-    throttle: false,
-    brake: false,
-    left: false,
-    right: false,
-    boost: false,
-    drift: false,
-  };
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
   }
 
   async init(): Promise<void> {
+    getSharedDecodePool().warmUp();
     if (!navigator.gpu) {
       throw new Error('WebGPU is not available in this browser.');
     }
@@ -578,10 +551,6 @@ export class VirtualMeshRenderer {
     this.renderPipelineCanvas = canvasPipes.meshPipe;
     this.skyPipelineCanvas = canvasPipes.skyPipe;
 
-    const hdrPipes = makeRenderPipelines('rgba16float');
-    this.renderPipelineHdr = hdrPipes.meshPipe;
-    this.skyPipelineHdr = hdrPipes.skyPipe;
-
     if (this.canvasFormat === 'rgba8unorm') {
       this.renderPipelineRgba8 = this.renderPipelineCanvas;
       this.skyPipelineRgba8 = this.skyPipelineCanvas;
@@ -744,96 +713,8 @@ export class VirtualMeshRenderer {
     }
   }
 
-  private async ensureOpenWorldResources(kind: 'bigsur' | 'solaris'): Promise<void> {
-    if (kind === 'bigsur' && !this.bigSurOrthoTex) {
-      const resp = await fetch('/assets/big_sur_ortho.jpg');
-      if (resp.ok) {
-        const blob = await resp.blob();
-        const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
-        this.bigSurOrthoTex = this.device.createTexture({
-          label: 'vgm-big-sur-ortho-4k',
-          size: { width: bmp.width, height: bmp.height },
-          format: 'rgba8unorm',
-          usage:
-            GPUTextureUsage.TEXTURE_BINDING |
-            GPUTextureUsage.COPY_DST |
-            GPUTextureUsage.RENDER_ATTACHMENT,
-        });
-        this.device.queue.copyExternalImageToTexture(
-          { source: bmp },
-          { texture: this.bigSurOrthoTex },
-          [bmp.width, bmp.height]
-        );
-        bmp.close();
-        this.bigSurOrthoView = this.bigSurOrthoTex.createView();
-      }
-    }
-
-    if (this.activeTrackKind !== kind || !this.activeTrack) {
-      const track = kind === 'bigsur' ? await loadBigSurTrack() : getSolarisTrack();
-      this.activeTrack = track;
-      this.activeTrackKind = kind;
-
-      // Rebuild 2048x2048 road SDF lookup texture (1.17m/texel!) for razor-smooth Highway 1 curves!
-      this.activeSdfTex?.destroy();
-      const size = 2048;
-      const halfData = track.buildRoadSdfHalfFloat(size);
-      this.activeSdfTex = this.device.createTexture({
-        label: `vgm-road-sdf-${kind}`,
-        size: { width: size, height: size },
-        format: 'rgba16float',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-      });
-      this.device.queue.writeTexture(
-        { texture: this.activeSdfTex },
-        halfData.buffer as ArrayBuffer,
-        { bytesPerRow: size * 8 },
-        { width: size, height: size }
-      );
-      this.activeSdfView = this.activeSdfTex.createView();
-
-      this.worldCompanions?.destroy();
-      this.worldCompanions = new WorldCompanionsRenderer(
-        this.device,
-        'rgba16float',
-        this.worldLighting,
-        track
-      );
-      this.car = new HypercarController(track);
-
-      // Load real Poly Haven CC0 Multi-Instance Virtualized Photogrammetry + PBR Textures + 203K Supercar + 4,200 Trees!
-      if (!this.propLayer) {
-        this.propLayer = new VirtualizedPropLayer(
-          this.device,
-          'rgba16float',
-          this.worldLighting.bindGroupLayout
-        );
-      }
-      await Promise.all([
-        this.worldLighting.ensureOpenWorldTextures(kind === 'bigsur'),
-        this.worldCompanions.loadRichAssets(this.car),
-        kind === 'bigsur' && track.photoInstances.length > 0
-          ? this.propLayer.loadPlacements(track.photoInstances)
-          : Promise.resolve(this.propLayer.clear()),
-      ]);
-    } else {
-      await this.worldLighting.ensureOpenWorldTextures(kind === 'bigsur');
-    }
-  }
-
-  setDriveInputs(inputs: Partial<DriveInputs>): void {
-    Object.assign(this.driveInputs, inputs);
-  }
-
   setFreeFlyInputs(inputs: Partial<FreeFlyInputs>): void {
     Object.assign(this.freeFlyInputs, inputs);
-  }
-
-  setWorldCameraMode(mode: WorldCameraMode): void {
-    this.worldCameraMode = mode;
-    if (mode === 'orbit') {
-      this.camera.clearDirectLookAt();
-    }
   }
 
   /**
@@ -853,57 +734,34 @@ export class VirtualMeshRenderer {
       }
       return;
     }
-    if (!this.isOpenWorld || !this.car) {
-      this.setFreezeLodCamera(enable);
-      return;
-    }
-    if (enable) {
-      this.setFreezeLodCamera(true);
-      this.worldCameraMode = 'orbit';
-      const carPos = this.car.worldPos;
-      const fwd = this.car.forwardDir;
-      const right = this.car.rightDir;
-      // Place aerial bird's-eye camera looking down across the car & its entire forward frustum cone!
-      const focusTarget: [number, number, number] = [
-        carPos[0] + fwd[0] * 115.0,
-        carPos[1] + 24.0,
-        carPos[2] + fwd[2] * 115.0,
-      ];
-      const az = Math.atan2(-fwd[0] * 0.72 + right[0] * 0.68, -fwd[2] * 0.72 + right[2] * 0.68);
-      this.camera.clearDirectLookAt();
-      this.camera.animateToPose({
-        distance: 365.0,
-        azimuth: az,
-        elevation: 0.74,
-        target: focusTarget,
-        fovYDeg: 52.0,
-      });
-    } else {
-      this.setFreezeLodCamera(false);
-      this.worldCameraMode = 'chase';
-      this.invalidateHiZ();
-    }
+    this.setFreezeLodCamera(enable);
+  }
+
+  private buildShowcaseScene(assetId: string): CanyonSceneDefinition | null {
+    if (assetId === 'sanctum_canyon') return buildSanctumOfTheSunCanyonScene();
+    if (assetId === 'rimefrost_fjord') return buildRimefrostFjordScene();
+    if (assetId === 'emerald_cloister') return buildEmeraldCloisterScene();
+    return null;
   }
 
   async loadAsset(assetId: string, initialCamera?: CameraPose): Promise<VgmMetadata | null> {
     this.unloadAsset();
 
-    if (assetId === 'sanctum_canyon') {
+    const showcaseScene = this.buildShowcaseScene(assetId);
+    if (showcaseScene) {
       this.isCanyonSanctum = true;
-      this.isOpenWorld = false;
-      this.isBigSur = false;
-      this.canyon = new CanyonSanctumRenderer(this.device);
+      this.canyon = new CanyonSanctumRenderer(this.device, showcaseScene);
       await this.canyon.load(this.settings.memoryBudgetMB);
       this.camera.near = 0.25;
       this.camera.far = 950.0;
       this.camera.minDistance = 0.85;
       this.camera.maxDistance = 380.0;
-      this.camera.fovYDeg = 46.0;
+      this.camera.fovYDeg = showcaseScene.bookmarks[0]?.fovYDeg ?? 46.0;
       this.camera.clearDirectLookAt();
       if (initialCamera) {
         this.camera.setPoseImmediate(initialCamera);
-      } else {
-        this.canyon.applyBookmark('sanctum', this.camera, true);
+      } else if (showcaseScene.bookmarks[0]) {
+        this.canyon.applyBookmark(showcaseScene.bookmarks[0].id, this.camera, true);
       }
       this.settings.freezeLodCamera = false;
       this.frameIndex = 0;
@@ -914,29 +772,18 @@ export class VirtualMeshRenderer {
     if (!resp.ok) {
       throw new Error(`Failed to fetch asset metadata for ${assetId}: HTTP ${resp.status}`);
     }
+    const clHeader = resp.headers.get('content-length');
+    const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
     const buf = await resp.arrayBuffer();
-    const meta = parseVgmMetaPrefix(assetId, buf);
+    const meta = parseVgmMetaPrefix(assetId, buf, wireLen);
     this.meta = meta;
-    this.isBigSur = (meta.header.flags & VGM_FLAG_BIG_SUR_WORLD) !== 0;
-    this.isOpenWorld = this.isBigSur || (meta.header.flags & VGM_FLAG_SOLARIS_WORLD) !== 0;
 
-    if (this.isOpenWorld) {
-      await this.ensureOpenWorldResources(this.isBigSur ? 'bigsur' : 'solaris');
-      this.camera.near = 0.35;
-      this.camera.far = this.isBigSur ? 6500.0 : 4500.0;
-      this.camera.minDistance = 4.0;
-      this.camera.maxDistance = this.isBigSur ? 2400.0 : 1500.0;
-      this.camera.fovYDeg = 58.0;
-      this.car!.resetToStart(true);
-    } else {
-      this.propLayer?.clear();
-      this.camera.near = 0.05;
-      this.camera.far = 160.0;
-      this.camera.minDistance = 0.55;
-      this.camera.maxDistance = 35.0;
-      this.camera.fovYDeg = 48.0;
-      this.camera.clearDirectLookAt();
-    }
+    this.camera.near = 0.05;
+    this.camera.far = 160.0;
+    this.camera.minDistance = 0.55;
+    this.camera.maxDistance = 35.0;
+    this.camera.fovYDeg = 48.0;
+    this.camera.clearDirectLookAt();
 
     this.clusterMetaBuffer = this.device.createBuffer({
       label: 'vgm-cluster-meta',
@@ -980,12 +827,7 @@ export class VirtualMeshRenderer {
     this.feedback = new GpuFeedbackRing(this.device, meta.header.totalPages, meta.header.totalGroups);
 
     if (initialCamera) {
-      this.worldCameraMode = 'orbit';
       this.camera.setPoseImmediate(initialCamera);
-    } else if (this.isOpenWorld && this.car) {
-      this.worldCameraMode = 'chase';
-      const cam = this.car.computeCamera('chase', 0.016);
-      this.camera.setDirectLookAt(cam.eye, cam.target, cam.up, cam.fovYDeg);
     }
     this.settings.freezeLodCamera = false;
     this.frameIndex = 0;
@@ -1055,8 +897,6 @@ export class VirtualMeshRenderer {
       ],
     });
 
-    const activeSdfView = this.isOpenWorld && this.activeSdfView ? this.activeSdfView : this.dummySdfView;
-    const activeOrthoView = this.isBigSur && this.bigSurOrthoView ? this.bigSurOrthoView : this.dummyOrthoView;
     this.renderBG = this.device.createBindGroup({
       label: 'vgm-render-bg',
       layout: this.renderBGL,
@@ -1066,9 +906,9 @@ export class VirtualMeshRenderer {
         { binding: 2, resource: { buffer: this.visibleClustersBuffer } },
         { binding: 3, resource: { buffer: this.pool.pagePoolBuffer } },
         { binding: 4, resource: { buffer: this.pool.pageLoadFramesBuffer } },
-        { binding: 5, resource: activeSdfView },
+        { binding: 5, resource: this.dummySdfView },
         { binding: 6, resource: this.roadSdfSampler },
-        { binding: 7, resource: activeOrthoView },
+        { binding: 7, resource: this.dummyOrthoView },
         { binding: 8, resource: this.orthoSampler },
       ],
     });
@@ -1096,9 +936,6 @@ export class VirtualMeshRenderer {
       this.frozenFrustumPlanes.set(this.camera.frustumPlanes);
       this.frozenCullEye = [this.camera.eyePos[0], this.camera.eyePos[1], this.camera.eyePos[2]];
       this.frozenProjScale = this.camera.getProjScale(h);
-      if (this.isOpenWorld && this.worldCompanions) {
-        this.worldCompanions.updateFrustumGeometry(this.frozenCullViewProj);
-      }
     }
     this.settings.freezeLodCamera = freeze;
   }
@@ -1170,8 +1007,6 @@ export class VirtualMeshRenderer {
     if (this.settings.enablePrefetchFrustum) flags |= 8;
     if (this.settings.enableOcclusionCulling && !referenceMode && !useFrozen) flags |= 16;
     if (usePrevHiZ && (flags & 16) !== 0) flags |= 32;
-    if (this.isOpenWorld) flags |= 64;
-    if (this.isBigSur) flags |= 128;
 
     u32[152] = this.frameIndex;
     u32[153] = this.settings.visMode;
@@ -1269,22 +1104,10 @@ export class VirtualMeshRenderer {
     const hiz = this.ensureDepthAndHiZ(width, height);
     if (!this.computeBG1) return;
 
-    // Advance open-world hypercar physics & follow camera (paused cleanly while Freeze & Fly Up is active!)
-    if (this.isOpenWorld && this.car && !snapCamera) {
-      if (!this.settings.freezeLodCamera) {
-        this.car.step(dtSec, this.driveInputs);
-      }
-      if (this.worldCameraMode !== 'orbit') {
-        const cam = this.car.computeCamera(this.worldCameraMode, dtSec);
-        this.camera.setDirectLookAt(cam.eye, cam.target, cam.up, cam.fovYDeg);
-      }
-    }
-
     const moved = this.camera.update(dtSec, width / height, snapCamera);
     if (moved) {
       this.cameraMovingFrames = 20;
       this.pool.notifyCameraOrLodChanged();
-      this.propLayer?.notifyCameraChanged();
     } else if (this.cameraMovingFrames > 0) {
       this.cameraMovingFrames--;
     }
@@ -1306,42 +1129,23 @@ export class VirtualMeshRenderer {
     this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ);
 
     const canvasView = this.context.getCurrentTexture().createView();
-    const useHdr = this.isOpenWorld;
-    const colorView = useHdr ? this.postProcessor.ensureHdrTarget(width, height) : canvasView;
-    const activeRenderPipe = useHdr ? this.renderPipelineHdr : this.renderPipelineCanvas;
-    const activeSkyPipe = useHdr ? this.skyPipelineHdr : this.skyPipelineCanvas;
+    const colorView = canvasView;
+    const activeRenderPipe = this.renderPipelineCanvas;
+    const activeSkyPipe = this.skyPipelineCanvas;
     const timeSec = performance.now() * 0.001 - this.startTimeSec;
-    const drawCompanions = this.isOpenWorld && this.worldCompanions !== null && this.car !== null;
-    const hideCarInHood = this.worldCameraMode === 'hood' && !this.settings.freezeLodCamera;
 
-    const sunDir = this.isBigSur ? BIG_SUR_SUN_DIR : SOLARIS_SUN_DIR;
-    const shadowHalfExt = this.isBigSur ? 235.0 : 210.0;
-    const shadowFocus: [number, number, number] = drawCompanions
-      ? this.worldCameraMode === 'orbit'
-        ? [this.camera.target[0], this.camera.target[1], this.camera.target[2]]
-        : [
-            this.car!.worldPos[0] + this.car!.forwardDir[0] * 55.0,
-            this.car!.worldPos[1],
-            this.car!.worldPos[2] + this.car!.forwardDir[2] * 55.0,
-          ]
-      : [0, 0, 0];
-    const shadowVP = computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, 680.0);
+    const shadowVP = computeSunShadowViewProj([0, 0, 0], SOLARIS_SUN_DIR, 210.0, 680.0);
     this.worldLighting.updateUniforms(
       shadowVP,
-      sunDir,
-      this.isBigSur,
-      useHdr,
-      drawCompanions,
+      SOLARIS_SUN_DIR,
+      false,
+      false,
+      false,
       timeSec,
-      shadowHalfExt
+      210.0
     );
 
     const encoder = this.device.createCommandEncoder({ label: 'vgm-frame' });
-
-    // 0. Live 2048x2048 Directional Sun Shadow Pass (Bixby Bridge + 203K Supercar + 4,200 Cypress Trees!)
-    if (drawCompanions) {
-      this.worldCompanions!.encodeShadowPass(encoder, shadowVP, this.car!, hideCarInHood);
-    }
 
     const useTimestamps = this.hasTimestampQuery && this.querySet !== null;
     const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
@@ -1371,29 +1175,6 @@ export class VirtualMeshRenderer {
     p1Compute.dispatchWorkgroups(1);
     p1Compute.end();
 
-    // 1b. Multi-Instance Virtualized CC0 Photogrammetry GPU Compute Culling (when Big Sur is active!)
-    const drawPropsVgm = this.isBigSur && this.propLayer !== null && this.propLayer.hasAssets();
-    if (drawPropsVgm) {
-      const useFrozen = this.settings.freezeLodCamera;
-      const instFlags =
-        (this.settings.enableFrustumCulling ? 1 : 0) |
-        (this.settings.enableBackfaceCulling ? 2 : 0);
-      this.propLayer!.prepareAndCull(
-        encoder,
-        this.frameIndex,
-        this.camera.viewProjMatrix,
-        useFrozen ? this.frozenFrustumPlanes : this.camera.frustumPlanes,
-        this.camera.eyePos,
-        useFrozen ? this.frozenCullEye : this.camera.eyePos,
-        useFrozen ? this.frozenProjScale : this.camera.getProjScale(height),
-        this.settings.errorThresholdPx,
-        this.settings.visMode,
-        instFlags,
-        this.settings.transportMode,
-        this.settings.netSim
-      );
-    }
-
     // 2. Phase 1 Render: Draw visible clusters (1 indirect draw)
     const p1Render = encoder.beginRenderPass({
       label: 'vgm-p1-render',
@@ -1421,42 +1202,11 @@ export class VirtualMeshRenderer {
           }
         : {}),
     });
-    const worldMinXZ: [number, number] = [
-      this.meta.header.aabbMin[0],
-      this.meta.header.aabbMin[2],
-    ];
-    const worldExtXZ: [number, number] = [
-      this.meta.header.aabbExtent[0],
-      this.meta.header.aabbExtent[2],
-    ];
-
     p1Render.setBindGroup(0, this.renderBG);
     p1Render.setBindGroup(1, this.worldLighting.bindGroup);
     p1Render.setPipeline(activeRenderPipe);
     p1Render.drawIndirect(this.controlBuffer, 0);
-    if (drawPropsVgm) {
-      this.propLayer!.encodeRenderPass(p1Render, this.worldLighting.bindGroup);
-      p1Render.setBindGroup(0, this.renderBG);
-      p1Render.setBindGroup(1, this.worldLighting.bindGroup);
-    }
     if (!doTwoPhaseHiZ) {
-      if (drawCompanions) {
-        this.worldCompanions!.encodePass(
-          p1Render,
-          this.camera.viewProjMatrix,
-          this.camera.eyePos,
-          sunDir,
-          worldMinXZ,
-          worldExtXZ,
-          timeSec,
-          this.settings.visMode,
-          this.car!,
-          this.settings.freezeLodCamera,
-          hideCarInHood
-        );
-        p1Render.setBindGroup(0, this.renderBG);
-        p1Render.setBindGroup(1, this.worldLighting.bindGroup);
-      }
       p1Render.setPipeline(activeSkyPipe);
       p1Render.draw(3);
     }
@@ -1520,23 +1270,6 @@ export class VirtualMeshRenderer {
         p2Render.setPipeline(activeRenderPipe);
         p2Render.drawIndirect(this.controlBuffer, 16);
       }
-      if (drawCompanions) {
-        this.worldCompanions!.encodePass(
-          p2Render,
-          this.camera.viewProjMatrix,
-          this.camera.eyePos,
-          sunDir,
-          worldMinXZ,
-          worldExtXZ,
-          timeSec,
-          this.settings.visMode,
-          this.car!,
-          this.settings.freezeLodCamera,
-          hideCarInHood
-        );
-        p2Render.setBindGroup(0, this.renderBG);
-        p2Render.setBindGroup(1, this.worldLighting.bindGroup);
-      }
       p2Render.setPipeline(activeSkyPipe);
       p2Render.draw(3);
       p2Render.end();
@@ -1553,17 +1286,6 @@ export class VirtualMeshRenderer {
       this.prevHizValid = true;
     } else {
       this.prevHizValid = false;
-    }
-
-    // 5b. HDR Bloom + Filmic ACES Post-Processing Composite onto Swapchain Canvas!
-    if (useHdr) {
-      this.postProcessor.encodePostProcess(
-        encoder,
-        canvasView,
-        this.settings.visMode,
-        this.isBigSur ? 1.12 : 1.04,
-        this.isBigSur ? 0.24 : 0.16
-      );
     }
 
     // 6. Throttled non-blocking GPU->CPU residency feedback copy
@@ -1587,10 +1309,6 @@ export class VirtualMeshRenderer {
       feedbackInterval
     );
 
-    const instFeedbackPending = drawPropsVgm
-      ? this.propLayer!.encodeFeedbackAndCollect(encoder, this.frameIndex)
-      : [];
-
     if (recordTs) {
       const qCount = doTwoPhaseHiZ ? 8 : 4;
       encoder.resolveQuerySet(this.querySet!, 0, qCount, this.queryResolveBuf!, 0);
@@ -1610,9 +1328,6 @@ export class VirtualMeshRenderer {
       this.feedback.beginAsyncReadback(fbSlot, (snap) => {
         this.streaming?.onGpuFeedback(snap.groupRequests, snap.pageLastUsed, submittedFrame);
       });
-    }
-    if (instFeedbackPending.length > 0) {
-      this.propLayer!.beginFeedbackReadbacks(instFeedbackPending, this.frameIndex);
     }
     if (recordTs) {
       this.readTimestampSlotAsync(querySlotIdx, doTwoPhaseHiZ);
@@ -1681,17 +1396,7 @@ export class VirtualMeshRenderer {
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`Reference fetch failed: HTTP ${resp.status}`);
       const buf = await resp.arrayBuffer();
-      const dv = new DataView(buf);
-      const count = dv.getUint32(0, true);
-      let off = 4;
-      const items: Array<{ pageId: number; payload: Uint8Array }> = [];
-      for (let k = 0; k < count; k++) {
-        const pid = dv.getUint32(off, true);
-        const size = dv.getUint32(off + 4, true);
-        off += 8;
-        items.push({ pageId: pid, payload: new Uint8Array(buf, off, size) });
-        off += size;
-      }
+      const items = decodeVzb5Batch(buf, this.meta.header.aabbExtent);
       refPool.installPagesBatch(items, 0, true);
     }
 
@@ -1710,8 +1415,6 @@ export class VirtualMeshRenderer {
         { binding: 7, resource: { buffer: this.occludedCandidatesBuffer! } },
       ],
     });
-    const activeSdfView = this.isOpenWorld && this.activeSdfView ? this.activeSdfView : this.dummySdfView;
-    const activeOrthoView = this.isBigSur && this.bigSurOrthoView ? this.bigSurOrthoView : this.dummyOrthoView;
     this.referenceRenderBG = this.device.createBindGroup({
       label: 'vgm-ref-render-bg',
       layout: this.renderBGL,
@@ -1721,9 +1424,9 @@ export class VirtualMeshRenderer {
         { binding: 2, resource: { buffer: this.visibleClustersBuffer! } },
         { binding: 3, resource: { buffer: refPool.pagePoolBuffer } },
         { binding: 4, resource: { buffer: refPool.pageLoadFramesBuffer } },
-        { binding: 5, resource: activeSdfView },
+        { binding: 5, resource: this.dummySdfView },
         { binding: 6, resource: this.roadSdfSampler },
-        { binding: 7, resource: activeOrthoView },
+        { binding: 7, resource: this.dummyOrthoView },
         { binding: 8, resource: this.orthoSampler },
       ],
     });
@@ -1764,9 +1467,8 @@ export class VirtualMeshRenderer {
 
     this.camera.update(0, width / height, true);
     this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ);
-    const sunDir = this.isBigSur ? BIG_SUR_SUN_DIR : SOLARIS_SUN_DIR;
-    const capShadowVP = computeSunShadowViewProj([0, 0, 0], sunDir, 220, 640);
-    this.worldLighting.updateUniforms(capShadowVP, sunDir, this.isBigSur, false, false, 0, 220);
+    const capShadowVP = computeSunShadowViewProj([0, 0, 0], SOLARIS_SUN_DIR, 220, 640);
+    this.worldLighting.updateUniforms(capShadowVP, SOLARIS_SUN_DIR, false, false, false, 0, 220);
 
     const colorTex = this.device.createTexture({
       label: 'vgm-capture-color',
@@ -1827,29 +1529,6 @@ export class VirtualMeshRenderer {
     p1Compute.setPipeline(this.preparePhase2Pipeline);
     p1Compute.dispatchWorkgroups(1);
     p1Compute.end();
-
-    // 1b. Multi-Instance Virtualized CC0 Photogrammetry GPU Compute Culling (when Big Sur is active!)
-    const drawPropsVgm = this.isBigSur && this.propLayer !== null && this.propLayer.hasAssets();
-    if (drawPropsVgm) {
-      const useFrozen = this.settings.freezeLodCamera;
-      const instFlags =
-        (this.settings.enableFrustumCulling ? 1 : 0) |
-        (this.settings.enableBackfaceCulling ? 2 : 0);
-      this.propLayer!.prepareAndCull(
-        encoder,
-        this.frameIndex,
-        this.camera.viewProjMatrix,
-        useFrozen ? this.frozenFrustumPlanes : this.camera.frustumPlanes,
-        this.camera.eyePos,
-        useFrozen ? this.frozenCullEye : this.camera.eyePos,
-        useFrozen ? this.frozenProjScale : this.camera.getProjScale(height),
-        this.settings.errorThresholdPx,
-        this.settings.visMode,
-        instFlags,
-        this.settings.transportMode,
-        this.settings.netSim
-      );
-    }
 
     // Phase 1 Render
     const p1Render = encoder.beginRenderPass({
@@ -2030,10 +1709,6 @@ export class VirtualMeshRenderer {
           this.steadyStateBytesWindow.length
         : this.lastCpuToGpuBytes;
 
-    const instStats =
-      this.isBigSur && this.propLayer && this.propLayer.hasAssets()
-        ? this.propLayer.getAggregateStats()
-        : null;
     const basePool = this.pool.getStats();
     const baseStream = this.streaming.getStats();
     const baseGpu = latestFb?.stats ?? {
@@ -2048,7 +1723,7 @@ export class VirtualMeshRenderer {
 
     return {
       assetId: this.meta.assetId,
-      sourceTriangles: this.meta.header.sourceTriangleCount + (instStats?.effectiveSourceTriangles ?? 0),
+      sourceTriangles: this.meta.header.sourceTriangleCount,
       totalDagClusters: this.meta.header.totalClusters,
       totalPages: this.meta.header.totalPages,
       maxLodLevel: this.meta.header.maxLodLevel,
@@ -2058,24 +1733,12 @@ export class VirtualMeshRenderer {
       cpuEncodeMs: this.smoothCpuMs,
       cpuToGpuBytesThisFrame: this.lastCpuToGpuBytes,
       steadyStateBytesPerFrame: avgBytes,
-      drawCalls: (this.settings.enableOcclusionCulling ? 2 : 1) + (instStats ? 3 : 0),
-      computeDispatches: (this.settings.enableOcclusionCulling ? 4 : 2) + (instStats ? 6 : 0),
-      gpuStats: {
-        ...baseGpu,
-        visibleClusters: baseGpu.visibleClusters + (instStats?.visibleClusters ?? 0),
-        visibleTriangles: baseGpu.visibleTriangles + (instStats?.visibleTriangles ?? 0),
-      },
+      drawCalls: this.settings.enableOcclusionCulling ? 2 : 1,
+      computeDispatches: this.settings.enableOcclusionCulling ? 4 : 2,
+      gpuStats: { ...baseGpu },
       gpuTiming: { ...this.gpuTiming },
-      pool: {
-        ...basePool,
-        residentGeometryBytes: basePool.residentGeometryBytes + (instStats?.residentBytes ?? 0),
-        poolAllocatedBytes: basePool.poolAllocatedBytes + (instStats?.poolBudgetBytes ?? 0),
-      },
-      streaming: {
-        ...baseStream,
-        totalWireBytes: baseStream.totalWireBytes + (instStats?.wireBytes ?? 0),
-        inFlightPages: baseStream.inFlightPages + (instStats?.inFlightPages ?? 0),
-      },
+      pool: { ...basePool },
+      streaming: { ...baseStream },
       validationErrorCount: this.validationErrors.length,
       adapterVendor: this.adapterVendor,
       adapterArch: this.adapterArch,
@@ -2121,10 +1784,6 @@ export class VirtualMeshRenderer {
     this.queryResolveBuf?.destroy();
     this.dummySdfTex?.destroy();
     this.dummyOrthoTex?.destroy();
-    this.activeSdfTex?.destroy();
-    this.bigSurOrthoTex?.destroy();
-    this.worldCompanions?.destroy();
-    this.propLayer?.destroy();
     this.worldLighting?.destroy();
     this.postProcessor?.destroy();
     for (const s of this.queryReadSlots) s.buf.destroy();

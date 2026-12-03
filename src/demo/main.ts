@@ -1,40 +1,39 @@
 import type { CameraPose } from '../engine/math.ts';
 import { VirtualMeshRenderer, type VisMode } from '../engine/renderer.ts';
 import type { VgmCatalogEntry } from '../engine/vgm-format.ts';
-import type { WorldCameraMode } from '../world/car.ts';
 
 interface CameraPreset {
   name: string;
   pose?: CameraPose;
-  trackS?: number; // For Solaris Coast: teleport car right to this scenic track sector!
-  camMode?: WorldCameraMode;
   canyonBookmarkId?: string;
 }
+
+const SHOWCASE_WORLD_IDS = new Set(['sanctum_canyon', 'rimefrost_fjord', 'emerald_cloister']);
 
 const ASSET_PRESETS: Record<string, CameraPreset[]> = {
   sanctum_canyon: [
     { name: 'Sunlit Sanctum', canyonBookmarkId: 'sanctum' },
     { name: 'Statue Macro', canyonBookmarkId: 'statue_closeup' },
     { name: 'Canyon Gate', canyonBookmarkId: 'canyon_gate' },
+    { name: 'Colonnade Walk', canyonBookmarkId: 'sentinel_colonnade' },
+    { name: 'Cliff Sanctuary', canyonBookmarkId: 'cliff_sanctuary' },
     { name: 'Sun Valley', canyonBookmarkId: 'valley_aerial' },
   ],
-  big_sur_pch: [
-    { name: 'Bixby Bridge', trackS: 685, camMode: 'chase' },
-    { name: 'Hurricane Point', trackS: 1420, camMode: 'chase' },
-    { name: 'Old Coast Ridge', trackS: 3850, camMode: 'chase' },
-    {
-      name: 'Big Sur Aerial',
-      pose: { distance: 860, azimuth: -1.18, elevation: 0.44, target: [-340, 65, -80], fovYDeg: 52 },
-    },
+  rimefrost_fjord: [
+    { name: 'Aurora Fjord', canyonBookmarkId: 'fjord_sanctum' },
+    { name: 'Neptune Macro', canyonBookmarkId: 'neptune_macro' },
+    { name: 'Titans Strait', canyonBookmarkId: 'titan_channel' },
+    { name: 'Storm Eagle', canyonBookmarkId: 'eagle_crag' },
+    { name: 'Glacial Arch', canyonBookmarkId: 'sea_arch' },
+    { name: 'Polar Vista', canyonBookmarkId: 'arctic_aerial' },
   ],
-  solaris_circuit: [
-    { name: 'Coastal Start', trackS: 32, camMode: 'chase' },
-    { name: 'Red-Rock Canyon', trackS: 920, camMode: 'chase' },
-    { name: 'Alpine Summit', trackS: 1620, camMode: 'chase' },
-    {
-      name: 'Island Aerial',
-      pose: { distance: 660, azimuth: 0.78, elevation: 0.48, target: [-25, 35, -15], fovYDeg: 52 },
-    },
+  emerald_cloister: [
+    { name: 'Mirror Cloister', canyonBookmarkId: 'cloister_pool' },
+    { name: 'Ta Prohm Macro', canyonBookmarkId: 'ta_prohm_macro' },
+    { name: 'Panther Lair', canyonBookmarkId: 'panther_lair' },
+    { name: 'Strangler Gate', canyonBookmarkId: 'root_archway' },
+    { name: 'Inner Sanctum', canyonBookmarkId: 'inner_sanctum' },
+    { name: 'Canopy Vista', canyonBookmarkId: 'canopy_aerial' },
   ],
   basalt_citadel: [
     {
@@ -199,24 +198,15 @@ async function bootstrap() {
   const panelHeader = controlPanel.querySelector('.panel-header') as HTMLDivElement;
   const panelBody = document.getElementById('panel-body') as HTMLDivElement;
 
-  // Canyon Sanctum Cinema HUD & Racing HUD & Freeze Banner elements
+  // Showcase World Cinema HUD & Freeze Banner elements
   const canyonHud = document.getElementById('canyon-hud') as HTMLDivElement;
+  const canyonBadge = document.getElementById('canyon-badge') as HTMLSpanElement;
   const canyonBookmarks = document.getElementById('canyon-bookmarks') as HTMLDivElement;
   const btnCanyonTour = document.getElementById('btn-canyon-tour') as HTMLButtonElement;
   const btnCanyonFreeze = document.getElementById('btn-canyon-freeze') as HTMLButtonElement;
-  const racingHud = document.getElementById('racing-hud') as HTMLDivElement;
   const freezeBanner = document.getElementById('freeze-banner') as HTMLDivElement;
   const freezeCopy = document.getElementById('freeze-copy') as HTMLDivElement;
   const btnResumeDrive = document.getElementById('btn-resume-drive') as HTMLButtonElement;
-  const btnFreezeFly = document.getElementById('btn-freeze-fly') as HTMLButtonElement;
-  const worldCamPills = document.getElementById('world-cam-pills') as HTMLDivElement;
-  const btnToggleAi = document.getElementById('btn-toggle-ai') as HTMLButtonElement;
-  const elCarSpeed = document.getElementById('car-speed') as HTMLSpanElement;
-  const elCarGear = document.getElementById('car-gear') as HTMLSpanElement;
-  const elCarRpm = document.getElementById('car-rpm') as HTMLDivElement;
-  const elCarSector = document.getElementById('car-sector') as HTMLSpanElement;
-  const elCarLap = document.getElementById('car-lap') as HTMLSpanElement;
-  const elDrivePill = document.getElementById('drive-mode-pill') as HTMLSpanElement;
 
   // Comparison overlay elements
   const compareOverlay = document.getElementById('compare-overlay') as HTMLDivElement;
@@ -235,12 +225,6 @@ async function bootstrap() {
     btnCollapse.textContent = collapsed ? '+' : '−';
   };
 
-  const syncWorldCamButtons = () => {
-    for (const btn of worldCamPills.querySelectorAll('button[data-cam]')) {
-      btn.classList.toggle('active', (btn as HTMLButtonElement).dataset.cam === renderer.worldCameraMode);
-    }
-  };
-
   const setVisMode = (mode: VisMode) => {
     renderer.settings.visMode = mode;
     for (const btn of visPills.querySelectorAll('button')) {
@@ -249,8 +233,21 @@ async function bootstrap() {
     lodLegend.classList.toggle('hidden', mode !== 2);
   };
 
+  const populateCanyonBookmarks = () => {
+    canyonBookmarks.innerHTML = '';
+    const scene = renderer.canyon?.scene;
+    if (!scene) return;
+    canyonBadge.textContent = scene.badgeTitle;
+    for (const bm of scene.bookmarks) {
+      const b = document.createElement('button');
+      b.dataset.bm = bm.id;
+      b.textContent = bm.label;
+      canyonBookmarks.appendChild(b);
+    }
+  };
+
   const syncCanyonBookmarkButtons = () => {
-    const activeBm = renderer.canyon?.activeBookmarkId ?? 'sanctum';
+    const activeBm = renderer.canyon?.activeBookmarkId ?? '';
     const tourOn = Boolean(renderer.canyon?.tourActive);
     for (const btn of canyonBookmarks.querySelectorAll('button[data-bm]')) {
       btn.classList.toggle('active', !tourOn && (btn as HTMLButtonElement).dataset.bm === activeBm);
@@ -261,36 +258,23 @@ async function bootstrap() {
 
   const syncFreezeUi = (frozen: boolean) => {
     chkFreeze.checked = frozen;
-    btnFreezeFly.classList.toggle('active', frozen);
-    btnFreezeFly.textContent = frozen
-      ? '▶ Resume Driving Behind the Wheel (F)'
-      : "⚡ Freeze & Fly Up — See What's Loaded (F)";
     btnCanyonFreeze.classList.toggle('active', frozen);
     btnCanyonFreeze.textContent = frozen
-      ? '▶ Return to Sanctum View (F)'
+      ? '▶ Return to World View (F)'
       : '⚡ Freeze Camera & Inspect Cut (F)';
-    if (renderer.isCanyonSanctum) {
-      freezeCopy.innerHTML =
-        '<strong>FROZEN SANCTUM CAMERA CUT</strong> — Everything outside the cyan cone was <b>culled live on the GPU</b> from 108M+ virtualized triangles. Drag to orbit!';
-      btnResumeDrive.textContent = 'Resume View (F)';
-    } else {
-      freezeCopy.innerHTML =
-        '<strong>FROZEN WINDSHIELD VIEW</strong> — Everything outside the cyan cone or hidden behind coastal cliffs was <b>culled live on the GPU</b>. Drag to orbit!';
-      btnResumeDrive.textContent = 'Resume Driving (F)';
-    }
-    freezeBanner.classList.toggle('hidden', !(frozen && (renderer.isOpenWorld || renderer.isCanyonSanctum)));
-    syncWorldCamButtons();
+    const worldTitle = renderer.canyon?.scene.badgeTitle ?? 'VIRTUALIZED WORLD';
+    freezeCopy.innerHTML = `<strong>FROZEN ${worldTitle} CUT</strong> — Everything outside the cyan cone was <b>culled live on the GPU</b> from 100M+ virtualized triangles. Drag to orbit!`;
+    btnResumeDrive.textContent = 'Resume View (F)';
+    freezeBanner.classList.toggle('hidden', !(frozen && renderer.isCanyonSanctum));
     syncCanyonBookmarkButtons();
   };
 
   const toggleFreezeAndFlyUp = (forceState?: boolean) => {
     const next = forceState !== undefined ? forceState : !renderer.settings.freezeLodCamera;
-    if (renderer.isOpenWorld || renderer.isCanyonSanctum) {
+    if (renderer.isCanyonSanctum) {
       if (next) {
         preFreezeVisMode = renderer.settings.visMode;
         renderer.triggerFreezeAndFlyUp(true);
-        // Automatically switch to Micro-LOD Cluster mosaic when flying up from normal view so the
-        // loaded frustum wedge + LOD granularity immediately blows visitors' minds!
         if (preFreezeVisMode === 0) {
           setVisMode(1);
         }
@@ -333,14 +317,8 @@ async function bootstrap() {
         if (p.canyonBookmarkId && renderer.canyon) {
           renderer.canyon.applyBookmark(p.canyonBookmarkId, renderer.camera, false);
           syncCanyonBookmarkButtons();
-        } else if (p.trackS !== undefined && renderer.car) {
-          renderer.car.setTrackLocation(p.trackS, 54.0);
-          renderer.setWorldCameraMode(p.camMode ?? 'chase');
-          syncWorldCamButtons();
         } else if (p.pose) {
-          renderer.setWorldCameraMode('orbit');
           renderer.camera.animateToPose(p.pose);
-          syncWorldCamButtons();
         }
       });
       presetsWrap.appendChild(b);
@@ -355,11 +333,10 @@ async function bootstrap() {
     assetSubtitle.textContent = entry.subtitle;
     populatePresets(entry.id, entry);
 
-    // Choose balanced pool budgets per showcase (56 MB for 13-asset 108M-tri Canyon, 32 MB for open worlds, 24 MB studio)
-    const isCanyonAsset = entry.id === 'sanctum_canyon';
-    const isWorldAsset = entry.id === 'big_sur_pch' || entry.id === 'solaris_circuit';
+    // Choose balanced pool budgets per showcase (56 MB for 100M+ tri multi-asset worlds, 24 MB studio)
+    const isShowcaseWorld = SHOWCASE_WORLD_IDS.has(entry.id);
     if (!benchMode) {
-      const targetMB = isCanyonAsset ? 56 : isWorldAsset ? 32 : 24;
+      const targetMB = isShowcaseWorld ? 56 : 24;
       renderer.settings.memoryBudgetMB = targetMB;
       rngBudget.value = String(targetMB);
       valBudget.textContent = `${targetMB} MB`;
@@ -367,35 +344,31 @@ async function bootstrap() {
 
     const defaultPose =
       explicitPose ??
-      (isCanyonAsset || (isWorldAsset && !benchMode)
+      (isShowcaseWorld
         ? undefined
         : ASSET_PRESETS[entry.id]?.[0]?.pose ?? entry.defaultCamera);
     await renderer.loadAsset(entry.id, defaultPose);
 
     const isCanyon = renderer.isCanyonSanctum;
-    const openWorld = renderer.isOpenWorld;
+    if (isCanyon) {
+      populateCanyonBookmarks();
+    }
     canyonHud.classList.toggle('hidden', !isCanyon);
-    racingHud.classList.toggle('hidden', !openWorld);
-    orbitBtnWrap.classList.toggle('hidden', openWorld || isCanyon);
+    orbitBtnWrap.classList.toggle('hidden', isCanyon);
     btnCompare.classList.toggle('hidden', isCanyon);
-    controlPanel.classList.toggle('full-height', !openWorld && !isCanyon);
+    controlPanel.classList.toggle('full-height', !isCanyon);
     btnVis0.textContent = isCanyon
-      ? '1 · Sun Canyon'
-      : openWorld
-      ? '1 · Racing World'
+      ? (renderer.canyon?.scene.vis0Label ?? '1 · Virtual World')
       : '1 · Studio PBR';
     hintLine.innerHTML = isCanyon
-      ? 'Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fly · <code>Shift</code> Fast · <code>F</code> Freeze &amp; Inspect Cut · <code>1–6</code> X-Ray'
-      : openWorld
-      ? '<code>W A S D</code> / Arrows: Drive · <code>Shift</code> Nitro · <code>Space</code> Drift · <code>F</code> Freeze &amp; Fly Up · <code>1–6</code> X-Ray'
+      ? 'Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray'
       : 'Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · <code>F</code> Freeze LOD · <code>Space</code> Auto-Orbit';
 
     // Keep hero showcases clean and full-bleed on load; open Inspector automatically on studio sculpts
     if (!benchMode) {
-      setPanelCollapsed(openWorld || isCanyon);
+      setPanelCollapsed(isCanyon);
     }
     syncFreezeUi(false);
-    syncWorldCamButtons();
     syncCanyonBookmarkButtons();
   };
 
@@ -411,26 +384,6 @@ async function bootstrap() {
     const target = (ev.target as HTMLElement).closest('button');
     if (!target) return;
     setVisMode(Number(target.dataset.vis) as VisMode);
-  });
-
-  worldCamPills.addEventListener('click', (ev) => {
-    const btn = (ev.target as HTMLElement).closest('button[data-cam]') as HTMLButtonElement | null;
-    if (!btn) return;
-    const mode = btn.dataset.cam as WorldCameraMode;
-    if (mode !== 'orbit' && renderer.settings.freezeLodCamera) {
-      toggleFreezeAndFlyUp(false);
-    }
-    renderer.setWorldCameraMode(mode);
-    syncWorldCamButtons();
-  });
-
-  btnToggleAi.addEventListener('click', () => {
-    if (!renderer.car) return;
-    renderer.car.aiDriven = !renderer.car.aiDriven;
-    if (renderer.car.aiDriven && renderer.worldCameraMode === 'orbit' && !renderer.settings.freezeLodCamera) {
-      renderer.setWorldCameraMode('chase');
-      syncWorldCamButtons();
-    }
   });
 
   canyonBookmarks.addEventListener('click', (ev) => {
@@ -455,9 +408,6 @@ async function bootstrap() {
     toggleFreezeAndFlyUp();
   });
 
-  btnFreezeFly.addEventListener('click', () => {
-    toggleFreezeAndFlyUp();
-  });
   btnResumeDrive.addEventListener('click', () => {
     toggleFreezeAndFlyUp(false);
   });
@@ -597,10 +547,6 @@ async function bootstrap() {
       renderer.camera.clearDirectLookAt();
       syncCanyonBookmarkButtons();
     }
-    if (renderer.isOpenWorld && renderer.worldCameraMode !== 'orbit') {
-      renderer.setWorldCameraMode('orbit');
-      syncWorldCamButtons();
-    }
     dragMode = ev.button === 2 || ev.shiftKey ? 'pan' : 'orbit';
     lastX = ev.clientX;
     lastY = ev.clientY;
@@ -631,50 +577,13 @@ async function bootstrap() {
         renderer.camera.clearDirectLookAt();
         syncCanyonBookmarkButtons();
       }
-      if (renderer.isOpenWorld && renderer.worldCameraMode !== 'orbit') {
-        renderer.setWorldCameraMode('orbit');
-        syncWorldCamButtons();
-      }
       const factor = Math.exp(ev.deltaY * 0.0012);
       renderer.camera.zoomFactor(factor);
     },
     { passive: false }
   );
 
-  // Keyboard controls: WASD / Arrows driving + X-Ray lenses 1-6 + F Freeze & Fly Up + C Cycle Cam!
-  const updateKeyInput = (code: string, down: boolean): boolean => {
-    switch (code) {
-      case 'KeyW':
-      case 'ArrowUp':
-        renderer.setDriveInputs({ throttle: down });
-        return true;
-      case 'KeyS':
-      case 'ArrowDown':
-        renderer.setDriveInputs({ brake: down });
-        return true;
-      case 'KeyA':
-      case 'ArrowLeft':
-        renderer.setDriveInputs({ left: down });
-        return true;
-      case 'KeyD':
-      case 'ArrowRight':
-        renderer.setDriveInputs({ right: down });
-        return true;
-      case 'ShiftLeft':
-      case 'ShiftRight':
-        renderer.setDriveInputs({ boost: down });
-        return true;
-      case 'Space':
-        if (renderer.isOpenWorld) {
-          renderer.setDriveInputs({ drift: down });
-          return true;
-        }
-        return false;
-      default:
-        return false;
-    }
-  };
-
+  // Keyboard controls: Fast WASD/QE free-fly + Shift turbo + X-Ray lenses 1-6 + F Freeze Cut!
   const updateFreeFlyInput = (code: string, down: boolean): boolean => {
     switch (code) {
       case 'KeyW':
@@ -721,40 +630,21 @@ async function bootstrap() {
       return;
     }
 
-    if (renderer.isOpenWorld && updateKeyInput(ev.code, true)) {
-      ev.preventDefault();
-      if (renderer.settings.freezeLodCamera) {
-        toggleFreezeAndFlyUp(false);
-      }
-      if (renderer.worldCameraMode === 'orbit') {
-        renderer.setWorldCameraMode('chase');
-        syncWorldCamButtons();
-      }
-      return;
-    }
-
     if (ev.key >= '1' && ev.key <= '6') {
       setVisMode((Number(ev.key) - 1) as VisMode);
     } else if (ev.key === 'f' || ev.key === 'F') {
       toggleFreezeAndFlyUp();
-    } else if (ev.key === 'c' || ev.key === 'C') {
-      if (renderer.isOpenWorld) {
-        const order: WorldCameraMode[] = ['chase', 'hood', 'helicopter', 'orbit'];
-        const next = order[(order.indexOf(renderer.worldCameraMode) + 1) % order.length];
-        if (next !== 'orbit' && renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
-        renderer.setWorldCameraMode(next);
-        syncWorldCamButtons();
-      }
-    } else if (ev.key === ' ' && !renderer.isOpenWorld) {
+    } else if (ev.key === ' ') {
       ev.preventDefault();
       autoOrbit = !autoOrbit;
       btnOrbit.classList.toggle('active', autoOrbit);
     } else if (ev.key === 'r' || ev.key === 'R') {
-      if (renderer.isOpenWorld && renderer.car) {
-        if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
-        renderer.car.resetToStart(true);
-        renderer.setWorldCameraMode('chase');
-        syncWorldCamButtons();
+      if (renderer.isCanyonSanctum && renderer.canyon) {
+        const firstBm = renderer.canyon.scene.bookmarks[0]?.id;
+        if (firstBm) {
+          renderer.canyon.applyBookmark(firstBm, renderer.camera, false);
+          syncCanyonBookmarkButtons();
+        }
       } else {
         const pose = ASSET_PRESETS[currentAssetEntry.id]?.[0]?.pose ?? currentAssetEntry.defaultCamera;
         renderer.camera.animateToPose(pose);
@@ -765,9 +655,6 @@ async function bootstrap() {
   window.addEventListener('keyup', (ev) => {
     if (renderer.isCanyonSanctum) {
       updateFreeFlyInput(ev.code, false);
-    }
-    if (renderer.isOpenWorld) {
-      updateKeyInput(ev.code, false);
     }
   });
 
@@ -780,14 +667,6 @@ async function bootstrap() {
       up: false,
       down: false,
       fast: false,
-    });
-    renderer.setDriveInputs({
-      throttle: false,
-      brake: false,
-      left: false,
-      right: false,
-      boost: false,
-      drift: false,
     });
   });
 
@@ -810,7 +689,7 @@ async function bootstrap() {
     const dt = (now - lastRafTime) * 0.001;
     lastRafTime = now;
 
-    if (autoOrbit && !benchMode && !renderer.isOpenWorld) {
+    if (autoOrbit && !benchMode) {
       renderer.camera.orbitDelta(dt * 0.28, 0);
     }
 
@@ -827,18 +706,14 @@ async function bootstrap() {
         elTris.textContent = `${fmtCount(t.gpuStats.visibleTriangles)} / ${fmtCount(t.sourceTriangles)}`;
         elTrisSub.textContent = renderer.isCanyonSanctum
           ? `${skippedPct.toFixed(2)}% culled live · ${fmtCount(t.gpuStats.visibleClusters)} meshlets`
-          : renderer.isOpenWorld
-          ? `${skippedPct.toFixed(1)}% culled live · ${fmtCount(t.gpuStats.occludedCulled)} Hi-Z`
           : `${triPct.toFixed(1)}% · ${fmtCount(t.gpuStats.visibleClusters)} cl · ${fmtCount(t.gpuStats.occludedCulled)} Hi-Z`;
-        barTris.style.width = `${Math.min(100, triPct * (renderer.isCanyonSanctum ? 40 : renderer.isOpenWorld ? 6 : 3))}%`;
+        barTris.style.width = `${Math.min(100, triPct * (renderer.isCanyonSanctum ? 40 : 3))}%`;
 
         const poolPct = (t.pool.residentPages / Math.max(1, t.pool.maxSlots)) * 100;
         const fullUncompMB = (t.sourceTriangles * 36) / (1024 * 1024);
         elVram.textContent = `${fmtBytes(t.pool.residentGeometryBytes)} / ${fmtBytes(t.pool.poolAllocatedBytes)}`;
         elVramSub.textContent = renderer.isCanyonSanctum
           ? `vs ~${(fullUncompMB / 1024).toFixed(1)} GB uncompressed · ${t.pool.totalEvictions} evicted`
-          : renderer.isOpenWorld
-          ? `vs ~${Math.round(fullUncompMB)} MB full · ${t.pool.totalEvictions} evicted`
           : `${t.pool.residentPages}/${t.pool.totalPages} pages · ${t.pool.totalEvictions} evicted`;
         barVram.style.width = `${Math.min(100, poolPct)}%`;
 
@@ -855,23 +730,14 @@ async function bootstrap() {
         const status = t.streaming.isConverged
           ? 'Converged'
           : `${t.streaming.inFlightPages} in-flight`;
+        const wireRatio =
+          t.streaming.totalWireBytes > 0
+            ? Math.max(1.0, t.streaming.totalNetworkBytes / t.streaming.totalWireBytes)
+            : 1.0;
         elStream.textContent = `${fmtBytes(t.streaming.totalWireBytes)} · ${status}`;
-        elStreamSub.textContent = renderer.isCanyonSanctum || renderer.isOpenWorld
-          ? `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} world · ${t.validationErrorCount} GPU errs`
-          : `CPU→GPU ${fmtBytes(t.steadyStateBytesPerFrame)}/f · ${t.validationErrorCount} errs`;
-      }
-
-      if (renderer.isOpenWorld && renderer.car) {
-        const ct = renderer.car.getTelemetry();
-        elCarSpeed.textContent = String(Math.round(ct.speedKmh));
-        elCarGear.textContent = ct.boosting ? `G${ct.gear}⚡` : `G${ct.gear}`;
-        elCarRpm.style.width = `${Math.round(ct.rpm01 * 100)}%`;
-        elCarSector.textContent = ct.sectorName;
-        elCarLap.textContent = `LAP ${ct.lapCount}`;
-        elDrivePill.textContent = ct.aiDriven ? 'AI DEMO LAP' : 'YOU ARE DRIVING';
-        elDrivePill.className = `drive-pill ${ct.aiDriven ? 'ai' : 'manual'}`;
-        btnToggleAi.textContent = ct.aiDriven ? 'AI On' : 'Drive';
-        btnToggleAi.classList.toggle('active', ct.aiDriven);
+        elStreamSub.textContent = renderer.isCanyonSanctum
+          ? `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} · ${wireRatio.toFixed(1)}× wire · ${t.streaming.droppedPages} drop · ${t.validationErrorCount} errs`
+          : `CPU→GPU ${fmtBytes(t.steadyStateBytesPerFrame)}/f · ${wireRatio.toFixed(1)}× wire · ${t.validationErrorCount} errs`;
       }
     }
 
@@ -889,7 +755,6 @@ async function bootstrap() {
       if (pose) renderer.camera.setPoseImmediate(pose);
     },
     setCamera(pose: CameraPose) {
-      renderer.setWorldCameraMode('orbit');
       renderer.camera.setPoseImmediate(pose);
       renderer.invalidateHiZ();
     },
@@ -904,15 +769,6 @@ async function bootstrap() {
       if (renderer.canyon) {
         renderer.canyon.setDirectCamera(renderer.camera, eye, target, fovYDeg);
         syncCanyonBookmarkButtons();
-      }
-    },
-    setWorldCarLocation(sMeters: number, mode: WorldCameraMode = 'chase') {
-      if (renderer.car) {
-        renderer.car.setTrackLocation(sMeters, 58.0);
-        renderer.setWorldCameraMode(mode);
-        const cam = renderer.car.computeCamera(mode, 0.016);
-        renderer.camera.setDirectLookAt(cam.eye, cam.target, cam.up, cam.fovYDeg);
-        renderer.invalidateHiZ();
       }
     },
     triggerFreezeAndFlyUp(enable: boolean) {
