@@ -24,6 +24,7 @@ struct CanyonInstUniforms {
   prevView: mat4x4<f32>,                 // previous-frame view matrix for GPU Hi-Z occlusion culling
   prevProj: mat4x4<f32>,                 // previous-frame proj matrix for GPU Hi-Z occlusion culling
   hizInfo: vec4<u32>,                    // x = hizW0, y = hizH0, z = maxMip, w = useHiZ (1 or 0)
+  instVisMask: vec4<u32>,                // 128-bit CPU frustum bitmask -> 1-cycle constant-cache early-out!
 };
 
 struct CanyonLightUniforms {
@@ -309,13 +310,13 @@ fn reset_canyon_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
     atomicStore(&ctrl.pad1, 0u);
   }
 
-  // Pre-multiply per-instance mvpQuant = viewProj * model * translate(aabbMin) * scale(aabbExtent * invPosMax)
-  // ONCE per instance on GPU -> takes raw integer (gx, gy, gz) directly across 28M+ vertices & 1.2M+ VisBuffer pixels!
+  // Pre-multiply per-instance mvpQuant ONLY for frustum-visible instances (zero Hi-Z barrier, zero ctrl reads!)
   let instCount = u.params1.x;
   let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (u.params1.w & 2u) != 0u);
   let aMin = u.aabbMinAndPageStride.xyz;
   let aExtQ = u.aabbExtentAndTotalClusters.xyz * invPosMax;
   for (var idx = lid.x; idx < instCount; idx = idx + 64u) {
+    if (idx < 128u && ((u.instVisMask[idx >> 5u] >> (idx & 31u)) & 1u) == 0u) { continue; }
     let m = instances[idx].model;
     let mQuant = mat4x4<f32>(
       m[0] * aExtQ.x,
@@ -335,11 +336,13 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
   let instIdx = gid.y;
   if (cid >= totalClusters || instIdx >= instCount) { return; }
 
+  // Cycle-1 constant-cache early-out BEFORE touching 160B instances[instIdx] (zero ctrl cacheline conflict!)
+  if (instIdx < 128u && ((u.instVisMask[instIdx >> 5u] >> (instIdx & 31u)) & 1u) == 0u) { return; }
+
   let inst = instances[instIdx];
   let flags = u.params0.z;
   let isShadow = u.matExtra.y > 0.5;
-  // Whole-wavefront uniform early-out: off-screen instances exit on cycle 1 (only 1 Hi-Z inline in kernel -> max RDNA3 occupancy!)
-  if ((flags & 1u) != 0u && !sphereInFrustum(inst.worldSphere)) { return; }
+  if (instIdx >= 128u && (flags & 1u) != 0u && !sphereInFrustum(inst.worldSphere)) { return; }
 
   let sc = inst.instInfo.x;
   let cullCamPos = u.cullCamPosAndThresh.xyz;
@@ -666,22 +669,27 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f
   let dMask = (1u << triDeltaBits) - 1u;
   let localVert = v0 + select(0u, (tRaw >> dShift) & dMask, corner != 0u);
 
+  // bx <= 15, by <= 15 -> bx + by <= 30 <= 32 ALWAYS: single 64-bit load unpacks gx & gy unconditionally,
+  // and +1 tail word unpacks gz ONLY when posBits > 32 (3 loads vs 6 loads on coarse clusters!).
   let posBits = bx + by + bz;
   let vertBits = posBits + 2u * norBits + cavBits + uvBits;
   let vBitPos = localVert * vertBits;
-  var gx: u32;
-  var gy: u32;
-  var gz: u32;
-  if (posBits <= 32u) {
-    let pRaw = readPoolU32(dataBaseWord, vBitPos);
-    gx = minX + (pRaw & ((1u << bx) - 1u));
-    gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
-    gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
-  } else {
-    gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
-    gy = minY + readPoolBits(dataBaseWord, vBitPos + bx, by);
-    gz = minZ + readPoolBits(dataBaseWord, vBitPos + bx + by, bz);
+  let pWIdx = dataBaseWord + (vBitPos >> 5u);
+  let pBitOff = vBitPos & 31u;
+  let pw0 = rPagePool[pWIdx];
+  let pw1 = rPagePool[pWIdx + 1u];
+  let pRShift = (32u - pBitOff) & 31u;
+  let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
+  let bxy = bx + by;
+  let gx = minX + (pLo & ((1u << bx) - 1u));
+  let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
+  var gzRaw = pLo >> bxy;
+  if (posBits > 32u) {
+    let pw2 = rPagePool[pWIdx + 2u];
+    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+    gzRaw = gzRaw | (pHi << (32u - bxy));
   }
+  let gz = minZ + (gzRaw & ((1u << bz) - 1u));
 
   return rInstMvpNorm[instIdx] * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
 }
@@ -1238,19 +1246,22 @@ fn decodeSingleClusterVert(
 ) -> TriVertAttr {
   var vBitPos = localVert * vertBits;
   let posBits = bx + by + bz;
-  var gx: u32;
-  var gy: u32;
-  var gz: u32;
-  if (posBits <= 32u) {
-    let pRaw = readPoolU32(dataBaseWord, vBitPos);
-    gx = minX + (pRaw & ((1u << bx) - 1u));
-    gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
-    gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
-  } else {
-    gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
-    gy = minY + readPoolBits(dataBaseWord, vBitPos + bx, by);
-    gz = minZ + readPoolBits(dataBaseWord, vBitPos + bx + by, bz);
+  let pWIdx = dataBaseWord + (vBitPos >> 5u);
+  let pBitOff = vBitPos & 31u;
+  let pw0 = rPagePool[pWIdx];
+  let pw1 = rPagePool[pWIdx + 1u];
+  let pRShift = (32u - pBitOff) & 31u;
+  let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
+  let bxy = bx + by;
+  let gx = minX + (pLo & ((1u << bx) - 1u));
+  let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
+  var gzRaw = pLo >> bxy;
+  if (posBits > 32u) {
+    let pw2 = rPagePool[pWIdx + 2u];
+    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+    gzRaw = gzRaw | (pHi << (32u - bxy));
   }
+  let gz = minZ + (gzRaw & ((1u << bz) - 1u));
   vBitPos += posBits;
 
   let ncBits = 2u * norBits + cavBits;
@@ -1270,17 +1281,10 @@ fn decodeSingleClusterVert(
   }
   var uv = vec2<f32>(0.0);
   if (hasUvs) {
-    let uvBits = bu + bv;
-    var uQ: i32;
-    var vQ: i32;
-    if (uvBits <= 32u) {
-      let uvRaw = readPoolU32(dataBaseWord, vBitPos);
-      uQ = i32(minU + (uvRaw & ((1u << bu) - 1u))) - 32768;
-      vQ = i32(minV + ((uvRaw >> bu) & ((1u << bv) - 1u))) - 32768;
-    } else {
-      uQ = i32(minU + readPoolBits(dataBaseWord, vBitPos, bu)) - 32768;
-      vQ = i32(minV + readPoolBits(dataBaseWord, vBitPos + bu, bv)) - 32768;
-    }
+    // bu <= 16, bv <= 16 -> bu + bv <= 32 ALWAYS -> unconditional single 64-bit load!
+    let uvRaw = readPoolU32(dataBaseWord, vBitPos);
+    let uQ = i32(minU + (uvRaw & ((1u << bu) - 1u))) - 32768;
+    let vQ = i32(minV + ((uvRaw >> bu) & ((1u << bv) - 1u))) - 32768;
     uv = vec2<f32>(f32(uQ), f32(vQ)) * (1.0 / 2048.0);
   }
 
@@ -1495,20 +1499,34 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     }
   } else {
     let n2 = baseN * baseN;
-    let wAbs = n2 * n2;
-    let wSum = wAbs / max(wAbs.x + wAbs.y + wAbs.z, 1e-4);
+    let wRaw = n2 * n2;
+    let wPruned = select(vec3<f32>(0.0), wRaw, wRaw > vec3<f32>(0.015 * (wRaw.x + wRaw.y + wRaw.z)));
+    let wSum = wPruned / max(wPruned.x + wPruned.y + wPruned.z, 1e-4);
     let ts = ru.matTintAndScale.w;
     let dLpDx = clamp((v0.qPos * db_dx.x + v1.qPos * db_dx.y + v2.qPos * db_dx.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
     let dLpDy = clamp((v0.qPos * db_dy.x + v1.qPos * db_dy.y + v2.qPos * db_dy.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
 
-    let txD = textureSampleGrad(diffTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).rgb;
-    let tyD = textureSampleGrad(diffTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).rgb;
-    let tzD = textureSampleGrad(diffTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).rgb;
-    let triDiffSrgb = txD * wSum.x + tyD * wSum.y + tzD * wSum.z;
-    let txN = textureSampleGrad(norTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).xyz * 2.0 - 1.0;
-    let tyN = textureSampleGrad(norTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).xyz * 2.0 - 1.0;
-    let tzN = textureSampleGrad(norTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).xyz * 2.0 - 1.0;
-    let triPerturb = vec3<f32>(tyN.x * wSum.y + tzN.x * wSum.z, txN.y * wSum.x + tzN.y * wSum.z, txN.x * wSum.x + tyN.y * wSum.y);
+    // Explicit-grad dominant-axis triplanar pruning (skips 2-4 redundant 2K fetches per statue pixel!)
+    var triDiffSrgb = vec3<f32>(0.0);
+    var triPerturb = vec3<f32>(0.0);
+    if (wSum.x > 0.0) {
+      triDiffSrgb += textureSampleGrad(diffTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).rgb * wSum.x;
+      let txN = textureSampleGrad(norTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).xyz * 2.0 - 1.0;
+      triPerturb.y += txN.y * wSum.x;
+      triPerturb.z += txN.x * wSum.x;
+    }
+    if (wSum.y > 0.0) {
+      triDiffSrgb += textureSampleGrad(diffTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).rgb * wSum.y;
+      let tyN = textureSampleGrad(norTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).xyz * 2.0 - 1.0;
+      triPerturb.x += tyN.x * wSum.y;
+      triPerturb.z += tyN.y * wSum.y;
+    }
+    if (wSum.z > 0.0) {
+      triDiffSrgb += textureSampleGrad(diffTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).rgb * wSum.z;
+      let tzN = textureSampleGrad(norTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).xyz * 2.0 - 1.0;
+      triPerturb.x += tzN.x * wSum.z;
+      triPerturb.y += tzN.y * wSum.z;
+    }
 
     let stoneGrain = srgbToLinear(triDiffSrgb);
     let c01 = clamp(cavity, 0.0, 1.0);

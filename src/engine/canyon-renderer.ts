@@ -33,7 +33,7 @@ import {
   type CanyonSceneDefinition,
 } from '../world/canyon-scene.ts';
 
-const INST_UNIFORM_BYTES = 432; // 108 floats exact (includes prevView, prevProj, hizInfo!)
+const INST_UNIFORM_BYTES = 448; // 112 floats exact (includes prevView, prevProj, hizInfo, 128-bit instVisMask!)
 const INST_UNIFORM_STRIDE = 512; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
 const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
@@ -231,7 +231,7 @@ export class CanyonSanctumRenderer {
 
   private sharedArena: SharedGpuPageArena | null = null;
   private groups: CanyonAssetGroup[] = [];
-  private visSortEntries: Array<{ g: CanyonAssetGroup; minD: number }> = [];
+  private visSortEntries: Array<{ g: CanyonAssetGroup; minD: number; inFrustum: boolean }> = [];
   private allInstUniformBuf: GPUBuffer | null = null;
   private allInstUniformArr: ArrayBuffer | null = null;
   private feedbackRing: CoalescedFeedbackRing | null = null;
@@ -1123,7 +1123,7 @@ export class CanyonSanctumRenderer {
 
     if (this.destroyed) return;
     this.groups = loadedGroups;
-    this.visSortEntries = loadedGroups.map((g) => ({ g, minD: 0 }));
+    this.visSortEntries = loadedGroups.map((g) => ({ g, minD: 0, inFrustum: true }));
     this.feedbackRing = new CoalescedFeedbackRing(
       this.device,
       loadedGroups.map((g) => ({
@@ -1808,6 +1808,39 @@ export class CanyonSanctumRenderer {
     u32[105] = targets.hizH0;
     u32[106] = Math.max(0, targets.hizMipCount - 1);
     u32[107] = !isShadow && useHiZ ? 1 : 0;
+
+    // 128-bit CPU frustum bitmask for constant-cache cycle-1 instance early-out in cull_canyon & reset_canyon_indirect!
+    const doFrust = (flags & 1) !== 0;
+    let m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+    const sp = g.instanceWorldSpheres;
+    const nInst = Math.min(g.instanceCount, 128);
+    if (!doFrust) {
+      m0 = 0xffffffff; m1 = 0xffffffff; m2 = 0xffffffff; m3 = 0xffffffff;
+    } else {
+      for (let i = 0; i < nInst; i++) {
+        const o = i * 4;
+        const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
+        if (
+          frustumPlanes[0] * cx + frustumPlanes[1] * cy + frustumPlanes[2] * cz + frustumPlanes[3] >= rPad &&
+          frustumPlanes[4] * cx + frustumPlanes[5] * cy + frustumPlanes[6] * cz + frustumPlanes[7] >= rPad &&
+          frustumPlanes[8] * cx + frustumPlanes[9] * cy + frustumPlanes[10] * cz + frustumPlanes[11] >= rPad &&
+          frustumPlanes[12] * cx + frustumPlanes[13] * cy + frustumPlanes[14] * cz + frustumPlanes[15] >= rPad &&
+          frustumPlanes[16] * cx + frustumPlanes[17] * cy + frustumPlanes[18] * cz + frustumPlanes[19] >= rPad &&
+          frustumPlanes[20] * cx + frustumPlanes[21] * cy + frustumPlanes[22] * cz + frustumPlanes[23] >= rPad
+        ) {
+          const bit = 1 << (i & 31);
+          const w = i >>> 5;
+          if (w === 0) m0 |= bit;
+          else if (w === 1) m1 |= bit;
+          else if (w === 2) m2 |= bit;
+          else m3 |= bit;
+        }
+      }
+    }
+    u32[108] = m0 >>> 0;
+    u32[109] = m1 >>> 0;
+    u32[110] = m2 >>> 0;
+    u32[111] = m3 >>> 0;
   }
 
   renderFrame(
@@ -2114,6 +2147,36 @@ export class CanyonSanctumRenderer {
     uploadedBytes += instUploadBytes;
     this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
 
+    // CPU front-to-back Early-Z sort + reuse exact 128-bit frustum bitmask from fillInstUniforms (< 0.003ms):
+    // skips cull_canyon dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
+    const eyeX = camera.eyePos[0];
+    const eyeY = camera.eyePos[1];
+    const eyeZ = camera.eyePos[2];
+    const sortedVisGroups = this.visSortEntries;
+    const groupInFrustum = new Uint8Array(numGroups);
+    for (let gi = 0; gi < sortedVisGroups.length; gi++) {
+      const entry = sortedVisGroups[gi];
+      const g = entry.g;
+      const u32 = g.mainUniformU32;
+      const anyIn =
+        g.instanceCount > 128 ||
+        (u32[108] | u32[109] | u32[110] | u32[111]) !== 0;
+      entry.inFrustum = anyIn;
+      groupInFrustum[g.groupIndex] = anyIn ? 1 : 0;
+      if (!anyIn) {
+        entry.minD = 1e9;
+        continue;
+      }
+      const sp = g.instanceWorldSpheres;
+      let minD = 1e9;
+      for (let i = 0; i < sp.length; i += 4) {
+        const d = Math.hypot(sp[i] - eyeX, sp[i + 1] - eyeY, sp[i + 2] - eyeZ) - sp[i + 3];
+        if (d < minD) minD = d;
+      }
+      entry.minD = minD;
+    }
+    sortedVisGroups.sort((a, b) => a.minD - b.minD);
+
     cullPass.setPipeline(this.resetPipeline);
     for (const g of this.groups) {
       cullPass.setBindGroup(0, g.mainResetBG);
@@ -2128,11 +2191,16 @@ export class CanyonSanctumRenderer {
     cullPass.setBindGroup(1, targets.computeHizBG1);
     for (const g of this.groups) {
       const wgX = Math.ceil(g.meta.header.totalClusters / 64);
-      cullPass.setBindGroup(0, g.mainComputeBG);
-      cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
-      if (shouldUpdateShadow) {
-        cullPass.setBindGroup(0, g.shadowComputeBG);
+      if (groupInFrustum[g.groupIndex]) {
+        cullPass.setBindGroup(0, g.mainComputeBG);
         cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
+      }
+      if (shouldUpdateShadow) {
+        const su = g.shadowUniformU32;
+        if (g.instanceCount > 128 || (su[108] | su[109] | su[110] | su[111]) !== 0) {
+          cullPass.setBindGroup(0, g.shadowComputeBG);
+          cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
+        }
       }
     }
     cullPass.end();
@@ -2190,26 +2258,6 @@ export class CanyonSanctumRenderer {
     // Front-to-back asset order maximizes GPU Early-Z rejection; 3 triangle-count
     // indirect buckets (192 / 288 / 384 verts) eliminate wasted degenerate VS lanes!
     // =========================================================================
-    // Zero-allocation front-to-back Early-Z sort over preallocated scratch array!
-    const eyeX = camera.eyePos[0];
-    const eyeY = camera.eyePos[1];
-    const eyeZ = camera.eyePos[2];
-    const sortedVisGroups = this.visSortEntries;
-    for (let gi = 0; gi < sortedVisGroups.length; gi++) {
-      const entry = sortedVisGroups[gi];
-      const sp = entry.g.instanceWorldSpheres;
-      let minD = 1e9;
-      for (let i = 0; i < sp.length; i += 4) {
-        const dx = sp[i] - eyeX;
-        const dy = sp[i + 1] - eyeY;
-        const dz = sp[i + 2] - eyeZ;
-        const d = Math.hypot(dx, dy, dz) - sp[i + 3];
-        if (d < minD) minD = d;
-      }
-      entry.minD = minD;
-    }
-    sortedVisGroups.sort((a, b) => a.minD - b.minD);
-
     const visPass = encoder.beginRenderPass({
       label: 'canyon-visbuffer-pass',
       colorAttachments: [
@@ -2237,9 +2285,12 @@ export class CanyonSanctumRenderer {
         : {}),
     });
     if (recordTs && querySet) tsMask |= 16; // bit 4: visbuffer raster [8..9]
-    // Draw nearest assets completely first (B2 -> B1 -> B0 per asset) so foreground depth rejects background Early-Z!
+    // Draw nearest in-frustum assets completely first (B2 -> B1 -> B0 per asset) so foreground depth rejects background Early-Z
+    // and keeps each asset's rPagePool/rVisible working set hot in L1/L2 cache!
     for (let i = 0; i < sortedVisGroups.length; i++) {
-      const g = sortedVisGroups[i].g;
+      const entry = sortedVisGroups[i];
+      if (!entry.inFrustum) continue;
+      const g = entry.g;
       visPass.setBindGroup(0, g.mainDepthBG);
       visPass.setPipeline(this.visMeshPipelineB2);
       visPass.drawIndirect(g.mainCtrlBuf, 32);
@@ -2344,6 +2395,7 @@ export class CanyonSanctumRenderer {
     mainPass.setBindGroup(1, targets.lightBG);
     mainPass.setPipeline(this.visResolvePipeline);
     for (const g of this.groups) {
+      if (!groupInFrustum[g.groupIndex]) continue;
       mainPass.setBindGroup(0, g.mainRenderBG);
       mainPass.drawIndirect(targets.tileIndirectBuf, g.groupIndex * 16);
     }

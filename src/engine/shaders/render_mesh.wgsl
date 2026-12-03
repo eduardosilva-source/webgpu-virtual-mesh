@@ -159,19 +159,24 @@ fn vs_main(
   let vertBits = posBits + ncBits;
   var vBitPos = localVert * vertBits;
 
-  var gx: u32;
-  var gy: u32;
-  var gz: u32;
-  if (posBits <= 32u) {
-    let pRaw = readPoolU32(dataBaseWord, vBitPos);
-    gx = minX + (pRaw & ((1u << bx) - 1u));
-    gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
-    gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
-  } else {
-    gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
-    gy = minY + readPoolBits(dataBaseWord, vBitPos + bx, by);
-    gz = minZ + readPoolBits(dataBaseWord, vBitPos + bx + by, bz);
+  // bx <= 15, by <= 15 -> bx + by <= 30 <= 32 ALWAYS: single 64-bit load unpacks gx & gy unconditionally,
+  // and +1 tail word unpacks gz ONLY when posBits > 32 (3 loads vs 6 loads on coarse clusters!).
+  let pWIdx = dataBaseWord + (vBitPos >> 5u);
+  let pBitOff = vBitPos & 31u;
+  let pw0 = pagePool[pWIdx];
+  let pw1 = pagePool[pWIdx + 1u];
+  let pRShift = (32u - pBitOff) & 31u;
+  let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
+  let bxy = bx + by;
+  let gx = minX + (pLo & ((1u << bx) - 1u));
+  let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
+  var gzRaw = pLo >> bxy;
+  if (posBits > 32u) {
+    let pw2 = pagePool[pWIdx + 2u];
+    let pHi = (pw1 >> pBitOff) | select(0u, pw2 << pRShift, pBitOff != 0u);
+    gzRaw = gzRaw | (pHi << (32u - bxy));
   }
+  let gz = minZ + (gzRaw & ((1u << bz) - 1u));
   vBitPos += posBits;
 
   let ncRaw = readPoolU32(dataBaseWord, vBitPos);
