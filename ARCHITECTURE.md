@@ -16,32 +16,35 @@ This document specifies the complete end-to-end architecture of `webgpu-virtual-
 │        Group adjacent clusters (G=4) → Lock exterior group boundary        │
 │        → Boundary-Constrained QEM Simplification (~50% reduction)          │
 │        → Re-partition into ~2 parent clusters → Propagate monotonic error  │
-│    → Global 21-bit Fixed-Point Position Quantization + Octahedral Normals  │
-│    → Spatial Page Packing (groups → ~48 KB pages) + Parent Dependency DAG  │
-│    → Output: static byte-range-addressable `.vgm` binary file              │
+│    → Global 14/15-bit Fixed-Point Lattice + Adaptive Octahedral Normals    │
+│    → Spatial Page Packing (groups → 16 KB pages) + Per-Group Parent DAG    │
+│    → Pre-Baked Adaptive `VMZ5` Predictive Meshlet Blobs                    │
+│    → Output: static byte-range-addressable `.vgm` v3 binary file           │
 └────────────────────────────────────┬───────────────────────────────────────┘
                                      │ static file on disk / CDN / origin
                                      ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ 2. STREAMING SERVER (server/index.mjs, Node HTTP)                          │
 │                                                                            │
-│  • Serves header/metadata + HTTP Byte-Range (`Range: bytes=s-e`) on `.vgm` │
-│  • Coalesced multi-page batch endpoint (`/api/assets/:id/pages?ids=...`)   │
-│  • Immutable ETag caching + optional deflate/gzip compression              │
-│  • Optional latency/bandwidth simulation for streaming stress tests        │
+│  • Serves `VMT2` group-deduplicated `/meta` + pinned root (cached `br q=6`)│
+│  • Coalesced single- & multi-asset batch endpoints (`VZB5` / `VGMM`)       │
+│    compressed on-the-fly with native HTTP `zstd` level 3 (`br` fallback)   │
+│  • Standard RFC 7233 HTTP Byte-Range (`Range: bytes=s-e`) on `.vgm`        │
+│  • Optional latency/bandwidth simulation for Fast 4G/3G stress tests       │
 └────────────────────────────────────┬───────────────────────────────────────┘
-                                     │ async prioritized page fetches
+                                     │ async progressive-ramp waves (14→28→72)
                                      ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ 3. CLIENT STREAMING & GPU POOL MANAGER (src/engine/)                       │
+│ 3. CLIENT STREAMING, 6-WORKER DECODE POOL & UNIFIED 4 KB GPU ARENA         │
 │                                                                            │
-│  • Bounded Fixed-Size GPU Resident Page Pool (e.g. 16–64 MB storage pool)  │
-│  • Always-resident pinned root page(s) (instant render, zero blank holes)  │
-│  • Dependency-Safe Allocator & LRU/Priority Eviction                       │
-│    (strict Parent-Before-Child residency invariant)                        │
-│  • Async Fetch Queue: deduplication, coalescing, stale-request abort       │
-│  • Pipelined Staging Uploads (zero per-frame reallocation, batched copy)   │
-│  • Throttled Double-Buffered Async Residency Feedback Readback             │
+│  • 6-Core Pre-Warmed Web Worker Pool (`decode-worker.ts` / `decode-pool.ts`)│
+│    fetches & decodes `VZB5`/`VGMM` off-thread (zero-copy Transferable!)    │
+│  • Unified 4 KB-Granular Cross-Asset `SharedGpuPageArena` (`shared-pool.ts`)│
+│    shares ONE bounded GPUBuffer dynamically across all assets in a world   │
+│  • Exact Contiguous Span Admission + Size-Class Zero-Crumb LRU Eviction    │
+│    (strict Per-Group Parent-Before-Child residency invariant)              │
+│  • Global Cross-Asset Priority Coordinator (`multi-stream.ts`) + stale abort│
+│  • 3-Slot Non-Blocking Async Residency Feedback Ring (`feedback.ts`)       │
 └────────────────────────────────────┬───────────────────────────────────────┘
                                      │ resident pages + page table on GPU
                                      ▼
@@ -128,33 +131,33 @@ When geometry is streamed dynamically, some pages are not yet resident in GPU me
 
 This guarantees zero cracks and zero missing triangles at every frame, even during sudden camera teleports over slow networks.
 
-### 2.4 Global Fixed-Point Lattice & Dual Compact/Wide Vertex Encoding (Zero Quantization Seams)
+### 2.4 Adaptive Global Fixed-Point Lattice & O(1) GPU Bit-Packed Cluster Storage (`.vgm` v3 / `VMZ5`)
 
-Per-cluster local bounding-box quantization introduces floating-point rounding drift between neighboring clusters at different LODs, causing sub-pixel hairline cracks. Instead, `webgpu-virtual-mesh` snaps all vertices across all LOD levels onto a **single global 16-bit integer lattice** (`65,535` steps across the mesh AABB — ~0.12 mm resolution on an 8 m asset, <0.04 px even at macro zoom):
+Per-cluster local bounding-box quantization introduces floating-point rounding drift between neighboring clusters at different LODs, causing sub-pixel hairline cracks. Instead, `webgpu-virtual-mesh` snaps all vertices across all LOD levels onto a **single global integer lattice** (`14-bit` / 16,383 steps on UV photogrammetry; `15-bit` / 32,767 steps on high-detail laser scans — sub-millimeter precision with zero visible error) and stores every cluster in `pagePoolBuffer` using an **O(1) random-access variable-bitwidth layout** (`VGM_FLAG_BITPACKED`):
 
-- **Compact Mode (~80–94% of all clusters, 8 bytes/vertex):** Stores a 2-word 18-bit-aligned cluster grid origin `(ox, oy, oz)` followed by `2 × u32` per vertex: 12+12+12-bit exact integer local delta `(dx, dy, dz)` + 10+10-bit octahedral normal + 8-bit baked cavity/AO = **64 bits/vertex**.
-- **Wide Mode (coarse clusters spanning > 4,095 grid steps, 12 bytes/vertex):** Stores `3 × u32` per vertex directly on the **exact same global 16-bit integer lattice** + 12+12-bit octahedral normal + 8-bit cavity/AO.
+- **3-Word Cluster Bit-Pack Header (`h0, h1, h2`):** Packs exact lattice origin `(minX, minY, minZ)`, per-axis vertex delta bit widths `(bx, by, bz)`, index width `idxBits`, min-rotated CCW triangle delta width `triDeltaBits`, adaptive octahedral normal width (`norBits = 8` on UV photogrammetry / `9` on museum laser scans), `cavBits = 0|6`, linear `1/2048` integer UV packing (`hasUvs`), and `triBitOff`.
+- **Variable-Bitwidth Vertices & Min-Rotated Delta Triangles:** Each vertex occupies `bx + by + bz + 2*norBits + cavBits + (hasUvs ? 32 : 0)` bits (fixed per-cluster stride -> O(1) random access via a 6-ALU `readPoolBits()` helper in WGSL), and each CCW triangle is rotated so `v0 = min(n0, n1, n2)` and packed as `(v0, v1 - v0, v2 - v0)` after DFS edge-strip reordering. Every decoded page appends one trailing zero guard `u32` word so 2-word unaligned bit lookahead is strictly in-bounds.
 
-Because both modes reconstruct exact global integer coordinates `(gx, gy, gz)` on the same lattice, any vertex shared across clusters or LOD levels decodes to **bit-for-bit identical `vec3<f32>` world coordinates** — delivering ~20 bytes/source tri (including the full 14-level DAG) with zero quantization cracks.
+Because every cluster reconstructs exact global integer coordinates `(gx, gy, gz)` on the same lattice, any vertex shared across clusters or LOD levels decodes to **bit-for-bit identical `vec3<f32>` world coordinates** — cutting both GPU VRAM footprint and wire bandwidth dramatically while accelerating GPU vertex pulling via higher L1/L2 cache density.
 
 ---
 
-## 3. Binary Streaming File Format Specification (`.vgm` v2)
+## 3. Binary Streaming File Format Specification (`.vgm` v3 + `VMT2` + `VMZ5`/`VZB5`)
 
-The `.vgm` v2 (Virtual Geometry Mesh) file is a static, little-endian, 4-byte-aligned binary format optimized for direct HTTP byte-range / coalesced streaming and zero-copy GPU storage upload.
+The `.vgm` v3 (Virtual Geometry Mesh) file is a static, little-endian binary format combining **16 KB fine-grained GPU pool pages** with **pre-baked adaptive-precision `VMZ5` predictive meshlet wire blobs** on disk (zero server-side JS mesh encoding even on cold start!), paired with the compact **`VMT2` group-deduplicated `/meta` wire prefix** (-50% to -57% cold-load metadata size):
 
 ```
 Offset   Section
 ────────────────────────────────────────────────────────────────────
 0x0000   FileHeader (128 bytes)
-         • magic[4] = "VGM2", version = 2, flags, totalClusters
+         • magic[4] = "VGM3", version = 3, flags (bit 3: HAS_UVS, bit 4: BITPACKED), totalClusters
          • totalPages, rootPageCount, maxLodLevel, sourceTriangleCount
-         • sourceVertexCount, totalDagTriangles, maxPageBytes (32 KB), totalGroups
+         • sourceVertexCount, totalDagTriangles, maxPageBytes (16 KB), totalGroups
          • aabbMin[4], aabbMax[4]
          • clusterMetaOffset, pageTableOffset, groupDirOffset, groupDepsOffset
          • pageDataOffset, totalGroupDeps, rootGroupId
 
-         ClusterMetaTable[totalClusters] (80 bytes per cluster, resident on GPU)
+         ClusterMetaTable[totalClusters] (80 bytes/cluster on GPU; served over wire as `VMT2` SoA)
          • cullSphere[4], ownSphere[4], parentSphere[4] : vec4<f32>
          • ownError, parentError                        : f32
          • normalConePacked                             : u32 (snorm8×3 axis + cutoff)
@@ -164,21 +167,22 @@ Offset   Section
          • vertCountTriCnt                              : u32 (lo16: verts, bits16..30: tris, bit31: wideFlag)
          • lodAndGroup                                  : u32 (lo8: lodLevel, hi24: own groupId)
 
-         PageDirectory[totalPages] (32 bytes per page, CPU streaming index)
-         • byteOffset (u64), byteSize (u32), clusterStart, clusterCount, groupStart, groupCount, lodLevel
+         PageDirectory[totalPages] (32 bytes per page)
+         • byteOffset (u64), byteSize (u32 on-disk VMZ5), decodedByteSize (u32 GPU pool),
+           clusterStart, clusterCount, groupCount, lodLevel
 
-         GroupDirectory[totalGroups] (16 bytes per group)
-         • pageId, parentGroupOffset, parentGroupCount (avg 1.86), lodLevel
+         GroupDirectory[totalGroups] (16 bytes/group) + GroupParentGroups[totalGroupDeps] (u32)
 
-         GroupParentGroups[totalGroupDeps] (u32 array of parent group IDs)
-
-         PagePayloads (concatenated raw 4-byte-aligned GPU-ready page blobs)
+         Per-Page VMZ5 Predictive Meshlet Blobs (repacked zero-parse into SoA VZB5/VGMM + HTTP zstd l=3)
+         • Header-free 2B/cluster (nv, nt) — 6-core Web Worker pool reconstructs dataOff/h0/h1/h2
+         • 16-entry Edge-FIFO connectivity + parallelogram 14/15-bit positions + world-space geometric normals
+         • Linear 1/2048 UV delta prediction + 6-bit cavity AO + Exp+RawBits (sub=2) residual split
 ```
 
-### Key Properties of `.vgm`
-- **Zero CPU Decompression on Upload:** Each page payload is already in exact WGSL storage-buffer word layout. After fetching bytes over HTTP, the client copies the `Uint32Array` straight into a staging buffer → `copyBufferToBuffer` into the GPU resident page pool slot!
-- **Compact Footprint:** At 12 bytes/vertex (~90 verts per 128 tris) + 3 bytes/triangle = **~11.5 bytes/triangle** on the GPU (nearly 3× smaller than standard uncompressed `vec3 pos + vec3 norm + u32×3 idx`), with zero vertex-attribute alignment waste.
-- **Metadata Efficiency:** For a 3.2M-triangle mesh (~50,000 total DAG clusters across all levels), `ClusterMetaTable` is only `50,000 × 80 B = 4.0 MB` (or even smaller once compressed in Phase 4!), while full-resolution geometry pages (~55 MB) stay on the server and stream on demand into a e.g. 16–32 MB GPU pool.
+### Key Properties of `.vgm` v3 + `VMT2` + `VMZ5`
+- **Off-Thread Zero-Copy Worker Decode:** All `VZB5`/`VGMM` responses are fetched and decoded across 6 persistent Web Workers (`decode-worker.ts`) using zero-copy `(byteOffset, byteLength)` sub-buffer views and transferred back to the main thread in a single `ArrayBuffer` for direct `queue.writeBuffer` upload into the GPU page arena.
+- **Unified 4 KB-Granular Cross-Asset GPU Arena (`SharedGpuPageArena`):** Multi-asset worlds share ONE bounded `GPUBuffer` (`pageStrideWords = 1024` u32 = 4 KB blocks, zero WGSL changes) with dual-ended allocation (16 KB low-end, 20–28 KB high-end), exact contiguous `free + stale` span admission, and size-class-aware zero-crumb eviction — eliminating idle VRAM in off-screen assets and driving waste to `1.00×`.
+- **Half-Size Cold-Load Metadata (`VMT2`):** Deduplicating group spheres/errors and delta-encoding cluster cull spheres cuts `/meta` by 50–57% (cached Brotli `q=6`) with bit-exact GPU `ClusterMeta` reconstruction.
 
 ---
 
