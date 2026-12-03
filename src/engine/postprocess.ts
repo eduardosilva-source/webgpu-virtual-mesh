@@ -166,10 +166,14 @@ export class HdrPostProcessor {
     outputCanvasView: GPUTextureView,
     visMode: number,
     exposure = 1.08,
-    bloomIntensity = 0.24
+    bloomIntensity = 0.24,
+    querySet: GPUQuerySet | null = null,
+    tsBeginIdx = -1,
+    tsEndIdx = -1
   ): void {
     const t = this.targets;
     if (!t) return;
+    const recordTs = querySet !== null && tsBeginIdx >= 0 && tsEndIdx >= 0;
 
     const writeU = (buf: GPUBuffer, ix: number, iy: number, thresh: number, inten: number, exp: number, vis: number, dx: number, dy: number) => {
       this.paramF32[0] = ix;
@@ -192,6 +196,9 @@ export class HdrPostProcessor {
       const p1 = encoder.beginRenderPass({
         label: 'vgm-bloom-extract-pass',
         colorAttachments: [{ view: t.bloomHalfView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+        ...(recordTs
+          ? { timestampWrites: { querySet: querySet!, beginningOfPassWriteIndex: tsBeginIdx } }
+          : {}),
       });
       p1.setPipeline(this.extractPipe);
       p1.setBindGroup(0, t.extractBG);
@@ -225,6 +232,18 @@ export class HdrPostProcessor {
     const p4 = encoder.beginRenderPass({
       label: 'vgm-tonemap-composite-pass',
       colorAttachments: [{ view: outputCanvasView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+      ...(recordTs
+        ? {
+            timestampWrites:
+              visMode === 0
+                ? { querySet: querySet!, endOfPassWriteIndex: tsEndIdx }
+                : {
+                    querySet: querySet!,
+                    beginningOfPassWriteIndex: tsBeginIdx,
+                    endOfPassWriteIndex: tsEndIdx,
+                  },
+          }
+        : {}),
     });
     p4.setPipeline(this.compositePipe);
     p4.setBindGroup(0, t.compositeBG);

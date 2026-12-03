@@ -1520,9 +1520,10 @@ export class CanyonSanctumRenderer {
     uploadedBytes: number;
     pendingFeedback: Array<{ g: CanyonAssetGroup; slot: number }>;
     frameIndex: number;
+    tsMask: number;
   } {
     if (!this.loaded || this.groups.length === 0) {
-      return { uploadedBytes: 0, pendingFeedback: [], frameIndex: this.frameIndex };
+      return { uploadedBytes: 0, pendingFeedback: [], frameIndex: this.frameIndex, tsMask: 0 };
     }
 
     if (this.tourActive && !settings.freezeLodCamera && !snapCamera) {
@@ -1721,6 +1722,8 @@ export class CanyonSanctumRenderer {
     // =========================================================================
     // PASS 2: 2048x2048 VIRTUALIZED SUN SHADOW MAP PASS
     // =========================================================================
+    let tsMask = 0;
+    if (recordTs && querySet) tsMask |= 1; // bit 0: cull [0..1]
     const shadowPass = encoder.beginRenderPass({
       label: 'canyon-shadow-pass',
       colorAttachments: [],
@@ -1730,7 +1733,17 @@ export class CanyonSanctumRenderer {
         depthLoadOp: 'clear',
         depthStoreOp: 'store',
       },
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: 6,
+              endOfPassWriteIndex: 7,
+            },
+          }
+        : {}),
     });
+    if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
     shadowPass.setPipeline(this.shadowDepthPipeline);
     for (const g of this.groups) {
       shadowPass.setBindGroup(0, g.shadowRenderBG);
@@ -1750,7 +1763,17 @@ export class CanyonSanctumRenderer {
         depthLoadOp: 'clear',
         depthStoreOp: 'store',
       },
+      ...(recordTs && querySet
+        ? {
+            timestampWrites: {
+              querySet,
+              beginningOfPassWriteIndex: 8,
+              endOfPassWriteIndex: 9,
+            },
+          }
+        : {}),
     });
+    if (recordTs && querySet) tsMask |= 16; // bit 4: prez [8..9]
     prezPass.setPipeline(this.prezMeshPipeline);
     for (const g of this.groups) {
       prezPass.setBindGroup(0, g.mainRenderBG);
@@ -1864,6 +1887,7 @@ export class CanyonSanctumRenderer {
     // =========================================================================
     // PASS 6: SHADOW-MAPPED 3D VOLUMETRIC SUNBEAMS (HALF-RES -> 9-TAP ADDITIVE!)
     // =========================================================================
+    if (recordTs && querySet) tsMask |= 4 | 2; // bit 2: gtao/hiz [4..5], bit 1: main [2..3]
     if (settings.visMode === 0) {
       const volMarchPass = encoder.beginRenderPass({
         label: 'canyon-vol-march-pass',
@@ -1875,6 +1899,9 @@ export class CanyonSanctumRenderer {
             storeOp: 'store',
           },
         ],
+        ...(recordTs && querySet
+          ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 10 } }
+          : {}),
       });
       volMarchPass.setPipeline(this.volMarchPipeline);
       volMarchPass.setBindGroup(0, targets.volMarchBG);
@@ -1890,7 +1917,11 @@ export class CanyonSanctumRenderer {
             storeOp: 'store',
           },
         ],
+        ...(recordTs && querySet
+          ? { timestampWrites: { querySet, endOfPassWriteIndex: 11 } }
+          : {}),
       });
+      if (recordTs && querySet) tsMask |= 32; // bit 5: volumetric [10..11]
       volCompPass.setPipeline(this.volCompPipeline);
       volCompPass.setBindGroup(0, targets.volCompBG);
       volCompPass.draw(3);
@@ -1905,8 +1936,12 @@ export class CanyonSanctumRenderer {
       canvasView,
       settings.visMode,
       0.94, // Crisp high-contrast cinema exposure (rich shadows + luminous sunlit focal point!)
-      0.16  // Clean subtle golden skylight & portal bloom halo without washing out highlights!
+      0.16, // Clean subtle golden skylight & portal bloom halo without washing out highlights!
+      recordTs ? querySet : null,
+      12,
+      13
     );
+    if (recordTs && querySet) tsMask |= 64; // bit 6: postprocess [12..13]
 
     // Encode async GPU->CPU residency feedback for all virtualized asset pools:
     // Poll every 1 frame during camera motion or active streaming for minimal convergence latency,
@@ -1934,7 +1969,7 @@ export class CanyonSanctumRenderer {
       if (slot >= 0) pendingFeedback.push({ g, slot });
     }
 
-    return { uploadedBytes, pendingFeedback, frameIndex: this.frameIndex };
+    return { uploadedBytes, pendingFeedback, frameIndex: this.frameIndex, tsMask };
   }
 
   beginFeedbackReadbacks(

@@ -54,6 +54,10 @@ export interface GpuTimingStats {
   cullMs: number;
   hizMs: number;
   renderMs: number;
+  shadowMs?: number;
+  prezMs?: number;
+  volMs?: number;
+  postMs?: number;
   totalGpuMs: number;
 }
 
@@ -185,6 +189,8 @@ export class VirtualMeshRenderer {
   private queryReadSlots: Array<{ buf: GPUBuffer; busy: boolean }> = [];
   private nextQuerySlot = 0;
   private gpuTiming: GpuTimingStats = { supported: false, cullMs: 0, hizMs: 0, renderMs: 0, totalGpuMs: 0 };
+  lastRawGpuTiming: GpuTimingStats = { supported: false, cullMs: 0, hizMs: 0, renderMs: 0, shadowMs: 0, prezMs: 0, volMs: 0, postMs: 0, totalGpuMs: 0 };
+  lastCpuEncodeMs = 0;
 
   // Frozen LOD camera state (for Inspect Frustum / Freeze LOD mode)
   private frozenCullViewProj = new Float32Array(16);
@@ -564,17 +570,17 @@ export class VirtualMeshRenderer {
       this.querySet = this.device.createQuerySet({
         label: 'vgm-timestamps',
         type: 'timestamp',
-        count: 8,
+        count: 16,
       });
       this.queryResolveBuf = this.device.createBuffer({
         label: 'vgm-timestamp-resolve',
-        size: 64,
+        size: 16 * 8,
         usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
       });
-      this.queryReadSlots = [0, 1].map((i) => ({
+      this.queryReadSlots = [0, 1, 2].map((i) => ({
         buf: this.device.createBuffer({
           label: `vgm-timestamp-read-${i}`,
-          size: 64,
+          size: 16 * 8,
           usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         }),
         busy: false,
@@ -1063,14 +1069,14 @@ export class VirtualMeshRenderer {
         recordTs
       );
 
-      if (recordTs) {
-        encoder.resolveQuerySet(this.querySet!, 0, 6, this.queryResolveBuf!, 0);
+      if (recordTs && res.tsMask !== 0) {
+        encoder.resolveQuerySet(this.querySet!, 0, 14, this.queryResolveBuf!, 0);
         encoder.copyBufferToBuffer(
           this.queryResolveBuf!,
           0,
           this.queryReadSlots[querySlotIdx].buf,
           0,
-          6 * 8
+          14 * 8
         );
       }
 
@@ -1080,11 +1086,12 @@ export class VirtualMeshRenderer {
       if (res.pendingFeedback.length > 0) {
         this.canyon.beginFeedbackReadbacks(res.pendingFeedback, res.frameIndex);
       }
-      if (recordTs) {
-        this.readTimestampSlotAsync(querySlotIdx, false, true);
+      if (recordTs && res.tsMask !== 0) {
+        this.readTimestampSlotAsync(querySlotIdx, false, true, res.tsMask);
       }
 
       const cpuMs = performance.now() - cpuStart;
+      this.lastCpuEncodeMs = cpuMs;
       this.smoothCpuMs = this.smoothCpuMs * 0.9 + cpuMs * 0.1;
       this.smoothFrameMs = this.smoothFrameMs * 0.9 + dtSec * 1000 * 0.1;
       this.smoothFps = 1000 / Math.max(this.smoothFrameMs, 0.01);
@@ -1335,6 +1342,7 @@ export class VirtualMeshRenderer {
 
     const cpuEnd = performance.now();
     const cpuMs = cpuEnd - cpuStart;
+    this.lastCpuEncodeMs = cpuMs;
     this.smoothCpuMs = this.smoothCpuMs * 0.9 + cpuMs * 0.1;
     this.smoothFrameMs = this.smoothFrameMs * 0.9 + dtSec * 1000 * 0.1;
     this.smoothFps = 1000 / Math.max(this.smoothFrameMs, 0.01);
@@ -1351,30 +1359,85 @@ export class VirtualMeshRenderer {
     return -1;
   }
 
-  private readTimestampSlotAsync(slotIdx: number, twoPhase: boolean, hasGtaoSlot = false): void {
+  private readTimestampSlotAsync(
+    slotIdx: number,
+    twoPhase: boolean,
+    hasGtaoSlot = false,
+    canyonTsMask = 0
+  ): void {
     const slot = this.queryReadSlots[slotIdx];
     slot.busy = true;
     slot.buf
       .mapAsync(GPUMapMode.READ)
       .then(() => {
         const ts = new BigUint64Array(slot.buf.getMappedRange());
-        const cullMs = ts[1] > ts[0] ? Number(ts[1] - ts[0]) * 1e-6 : 0;
-        const p1RenderMs = ts[3] > ts[2] ? Number(ts[3] - ts[2]) * 1e-6 : 0;
-        const hizMs = (twoPhase || hasGtaoSlot) && ts[5] > ts[4] ? Number(ts[5] - ts[4]) * 1e-6 : 0;
-        const p2RenderMs = twoPhase && ts[7] > ts[6] ? Number(ts[7] - ts[6]) * 1e-6 : 0;
+        const deltaMs = (a: number, b: number) => (ts[b] > ts[a] ? Number(ts[b] - ts[a]) * 1e-6 : 0);
+        const cullMs = canyonTsMask === 0 || (canyonTsMask & 1) !== 0 ? deltaMs(0, 1) : 0;
+        const p1RenderMs = canyonTsMask === 0 || (canyonTsMask & 2) !== 0 ? deltaMs(2, 3) : 0;
+        const hizMs =
+          (twoPhase || hasGtaoSlot) && (canyonTsMask === 0 || (canyonTsMask & 4) !== 0)
+            ? deltaMs(4, 5)
+            : 0;
+        const p2RenderMs = twoPhase ? deltaMs(6, 7) : 0;
+        const shadowMs = (canyonTsMask & 8) !== 0 ? deltaMs(6, 7) : 0;
+        const prezMs = (canyonTsMask & 16) !== 0 ? deltaMs(8, 9) : 0;
+        const volMs = (canyonTsMask & 32) !== 0 ? deltaMs(10, 11) : 0;
+        const postMs = (canyonTsMask & 64) !== 0 ? deltaMs(12, 13) : 0;
         slot.buf.unmap();
         slot.busy = false;
 
         const renderMs = p1RenderMs + p2RenderMs;
-        if (cullMs < 500 && renderMs < 500 && hizMs < 500) {
-          this.gpuTiming.cullMs =
-            this.gpuTiming.cullMs === 0 ? cullMs : this.gpuTiming.cullMs * 0.8 + cullMs * 0.2;
-          this.gpuTiming.hizMs =
-            this.gpuTiming.hizMs === 0 ? hizMs : this.gpuTiming.hizMs * 0.8 + hizMs * 0.2;
-          this.gpuTiming.renderMs =
-            this.gpuTiming.renderMs === 0 ? renderMs : this.gpuTiming.renderMs * 0.8 + renderMs * 0.2;
-          this.gpuTiming.totalGpuMs =
-            this.gpuTiming.cullMs + this.gpuTiming.hizMs + this.gpuTiming.renderMs;
+        const smooth = (prev: number | undefined, cur: number) =>
+          prev === undefined || prev === 0 ? cur : prev * 0.8 + cur * 0.2;
+        if (cullMs < 500 && renderMs < 500 && hizMs < 500 && shadowMs < 500 && prezMs < 500 && volMs < 500 && postMs < 500) {
+          this.gpuTiming.cullMs = smooth(this.gpuTiming.cullMs, cullMs);
+          this.gpuTiming.hizMs = smooth(this.gpuTiming.hizMs, hizMs);
+          this.gpuTiming.renderMs = smooth(this.gpuTiming.renderMs, renderMs);
+          if (canyonTsMask !== 0) {
+            const rawShadow = (canyonTsMask & 8) !== 0 ? shadowMs : 0;
+            const rawVol = (canyonTsMask & 32) !== 0 ? volMs : 0;
+            this.lastRawGpuTiming = {
+              supported: true,
+              cullMs,
+              hizMs,
+              renderMs,
+              shadowMs: rawShadow,
+              prezMs,
+              volMs: rawVol,
+              postMs,
+              totalGpuMs: cullMs + rawShadow + prezMs + hizMs + renderMs + rawVol + postMs,
+            };
+            this.gpuTiming.shadowMs = (canyonTsMask & 8) !== 0 ? smooth(this.gpuTiming.shadowMs, shadowMs) : (this.gpuTiming.shadowMs ?? 0) * 0.8;
+            this.gpuTiming.prezMs = smooth(this.gpuTiming.prezMs, prezMs);
+            this.gpuTiming.volMs = (canyonTsMask & 32) !== 0 ? smooth(this.gpuTiming.volMs, volMs) : 0;
+            this.gpuTiming.postMs = smooth(this.gpuTiming.postMs, postMs);
+            this.gpuTiming.totalGpuMs =
+              this.gpuTiming.cullMs +
+              (this.gpuTiming.shadowMs ?? 0) +
+              (this.gpuTiming.prezMs ?? 0) +
+              this.gpuTiming.hizMs +
+              this.gpuTiming.renderMs +
+              (this.gpuTiming.volMs ?? 0) +
+              (this.gpuTiming.postMs ?? 0);
+          } else {
+            this.lastRawGpuTiming = {
+              supported: true,
+              cullMs,
+              hizMs,
+              renderMs,
+              shadowMs: 0,
+              prezMs: 0,
+              volMs: 0,
+              postMs: 0,
+              totalGpuMs: cullMs + hizMs + renderMs,
+            };
+            this.gpuTiming.shadowMs = 0;
+            this.gpuTiming.prezMs = 0;
+            this.gpuTiming.volMs = 0;
+            this.gpuTiming.postMs = 0;
+            this.gpuTiming.totalGpuMs =
+              this.gpuTiming.cullMs + this.gpuTiming.hizMs + this.gpuTiming.renderMs;
+          }
         }
       })
       .catch(() => {

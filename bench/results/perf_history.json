@@ -1,0 +1,32 @@
+[
+  {
+    "label": "cycle18-perf-baseline",
+    "timestamp": "2026-12-03T11:18:11.329Z",
+    "steadyAvgGpuMs": 10.421,
+    "steadyAvgFps": 96,
+    "steadyPassAvg": {
+      "cullMs": 0.432,
+      "shadowMs": 2.012,
+      "prezMs": 2.793,
+      "gtaoMs": 0.219,
+      "mainMs": 4.746,
+      "volMs": 0.133,
+      "postMs": 0.077
+    },
+    "flightAvgGpuP50Ms": 8.79,
+    "flightAvgGpuP95Ms": 12.12,
+    "flightAvgGpuFps": 115.1,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 40.97,
+    "flightMaxRafMs": 64.3,
+    "flightAvgCpuP50Ms": 2.27,
+    "flightAvgCpuP95Ms": 12.5,
+    "flightMaxCpuMs": 53.3,
+    "flightTotalHitch40": 23,
+    "flightTotalHitch60": 1,
+    "flightTotalWireMB": 127.21,
+    "flightTotalDrops": 112,
+    "valErrs": 0,
+    "consoleErrs": 0
+  }
+]
