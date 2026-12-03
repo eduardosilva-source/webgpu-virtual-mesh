@@ -39,8 +39,8 @@ fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
 }
 `;
 
-const INST_UNIFORM_BYTES = 448; // 112 floats exact (includes prevView, prevProj, hizInfo, 128-bit instVisMask!)
-const INST_UNIFORM_STRIDE = 512; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
+const INST_UNIFORM_BYTES = 832; // 208 floats exact (prevView, prevProj, hizInfo, visInstMeta + 128 u8 visInstPack + 128 u16 visInstMaxWgX!)
+const INST_UNIFORM_STRIDE = 1024; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
 const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
 const GTAO_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced gtaoAllUBuf!
@@ -61,6 +61,8 @@ interface SceneAssetGroup {
   mainUniformOffset: number;
   mainUniformF32: Float32Array;
   mainUniformU32: Uint32Array;
+  mainVisInstU8: Uint8Array;
+  mainVisWgU16: Uint16Array;
   mainVisibleBuf: GPUBuffer;
   mainCtrlBuf: GPUBuffer;
   mainInstMvpBuf: GPUBuffer;
@@ -68,11 +70,18 @@ interface SceneAssetGroup {
   shadowUniformOffset: number;
   shadowUniformF32: Float32Array;
   shadowUniformU32: Uint32Array;
+  shadowVisInstU8: Uint8Array;
+  shadowVisWgU16: Uint16Array;
   shadowVisibleBuf: GPUBuffer;
   shadowCtrlBuf: GPUBuffer;
   shadowInstMvpBuf: GPUBuffer;
-  // Per-instance world bounding spheres for 0.001ms front-to-back Early-Z draw sorting
+  // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
   instanceWorldSpheres: Float32Array;
+  instanceParentRadii: Float32Array;
+  instanceMaxScales: Float32Array;
+  lodCutoffsWgX: Uint32Array;
+  lodCutoffsMaxErr: Float32Array;
+  totalClusterWgX: number;
   // GPU feedback buffers (written only by Main camera cull pass)
   groupReqBuf: GPUBuffer;
   pageUseBuf: GPUBuffer;
@@ -292,11 +301,7 @@ export class VirtualMeshSceneRenderer {
   private visClassifyTilesPipeline!: GPUComputePipeline;
 
   private shadowDepthPipeline!: GPURenderPipeline;
-  private shadowDepthPipelineB1!: GPURenderPipeline;
-  private shadowDepthPipelineB2!: GPURenderPipeline;
   private visMeshPipeline!: GPURenderPipeline;
-  private visMeshPipelineB1!: GPURenderPipeline;
-  private visMeshPipelineB2!: GPURenderPipeline;
   private prezFloorPipeline!: GPURenderPipeline;
   private visResolvePipeline!: GPURenderPipeline;
   private mainFloorPipeline!: GPURenderPipeline;
@@ -456,6 +461,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -663,7 +669,7 @@ export class VirtualMeshSceneRenderer {
 
     // --- Compute Pipelines ---
     const resetLayout = device.createPipelineLayout({
-      bindGroupLayouts: [this.resetBGL],
+      bindGroupLayouts: [this.resetBGL, this.computeHizBGL],
     });
     const computeLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
@@ -728,44 +734,38 @@ export class VirtualMeshSceneRenderer {
       bindGroupLayouts: [this.emptyBGL, this.lightBGL],
     });
 
-    const mkShadowPipe = (label: string, entryPoint: string) =>
-      device.createRenderPipeline({
-        label,
-        layout: depthAssetLayout,
-        vertex: { module: sceneMod, entryPoint },
-        primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
-        depthStencil: {
-          format: 'depth32float',
-          depthWriteEnabled: true,
-          depthCompare: 'less',
-          depthBias: 2,
-          depthBiasSlopeScale: 2.2,
-        },
-      });
-    this.shadowDepthPipeline = mkShadowPipe('vgm-scene-shadow-depth-b0', 'vs_scene_depth');
-    this.shadowDepthPipelineB1 = mkShadowPipe('vgm-scene-shadow-depth-b1', 'vs_scene_depth_b1');
-    this.shadowDepthPipelineB2 = mkShadowPipe('vgm-scene-shadow-depth-b2', 'vs_scene_depth_b2');
+    // Single unified shadow & VisBuffer pipelines: bucket offset encoded via core WebGPU 1.0 firstVertex (0/512/1024)!
+    // Eliminates 44 pipeline switches per frame in visPass while keeping front-to-back asset Early-Z order!
+    this.shadowDepthPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-shadow-depth',
+      layout: depthAssetLayout,
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_depth' },
+      primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+        depthBias: 2,
+        depthBiasSlopeScale: 2.2,
+      },
+    });
 
-    const mkVisPipe = (label: string, entryPoint: string) =>
-      device.createRenderPipeline({
-        label,
-        layout: depthAssetLayout,
-        vertex: { module: sceneMod, entryPoint },
-        fragment: {
-          module: sceneMod,
-          entryPoint: 'fs_scene_vis',
-          targets: [{ format: 'r32uint' }],
-        },
-        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-        depthStencil: {
-          format: 'depth32float',
-          depthWriteEnabled: true,
-          depthCompare: 'less',
-        },
-      });
-    this.visMeshPipeline = mkVisPipe('vgm-scene-visbuffer-mesh-b0', 'vs_scene_vis');
-    this.visMeshPipelineB1 = mkVisPipe('vgm-scene-visbuffer-mesh-b1', 'vs_scene_vis_b1');
-    this.visMeshPipelineB2 = mkVisPipe('vgm-scene-visbuffer-mesh-b2', 'vs_scene_vis_b2');
+    this.visMeshPipeline = device.createRenderPipeline({
+      label: 'vgm-scene-visbuffer-mesh',
+      layout: depthAssetLayout,
+      vertex: { module: sceneMod, entryPoint: 'vs_scene_vis' },
+      fragment: {
+        module: sceneMod,
+        entryPoint: 'fs_scene_vis',
+        targets: [{ format: 'r32uint' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+      },
+    });
 
     this.prezFloorPipeline = device.createRenderPipeline({
       label: 'vgm-scene-prez-floor',
@@ -814,7 +814,7 @@ export class VirtualMeshSceneRenderer {
       depthStencil: {
         format: 'depth32float',
         depthWriteEnabled: false,
-        depthCompare: 'less-equal',
+        depthCompare: 'equal',
       },
     });
 
@@ -831,7 +831,7 @@ export class VirtualMeshSceneRenderer {
       depthStencil: {
         format: 'depth32float',
         depthWriteEnabled: false,
-        depthCompare: 'less-equal',
+        depthCompare: 'equal',
       },
     });
 
@@ -865,7 +865,7 @@ export class VirtualMeshSceneRenderer {
       depthStencil: {
         format: 'depth32float',
         depthWriteEnabled: false,
-        depthCompare: 'less-equal',
+        depthCompare: 'equal',
       },
     });
 
@@ -1005,37 +1005,84 @@ export class VirtualMeshSceneRenderer {
         this.device.queue.writeBuffer(instancesBuf, 0, instF32);
 
         const instanceWorldSpheres = new Float32Array(list.length * 4);
+        const instanceMaxScales = new Float32Array(list.length);
         for (let i = 0; i < list.length; i++) {
           const off = i * 40;
           instanceWorldSpheres[i * 4 + 0] = instF32[off + 36];
           instanceWorldSpheres[i * 4 + 1] = instF32[off + 37];
           instanceWorldSpheres[i * 4 + 2] = instF32[off + 38];
           instanceWorldSpheres[i * 4 + 3] = instF32[off + 39];
+          instanceMaxScales[i] = instF32[off + 32];
         }
 
-        // Exact triangle-bucket counts guarantee zero overflow across 3 indirect draw buckets (<=64, 65..96, 97..128)
-        let cnt64 = 0;
+        // Exact triangle-bucket counts + conservative parent-sphere radius + exact LOD prefix-cutoff table!
+        // Because .vgm clusters are ordered coarse-to-fine (root first, LOD-0 last), distant instances and
+        // shadow passes skip 60-95% of unreachable fine-LOD workgroups with 100% mathematical exactness!
+        let cnt32 = 0;
         let cnt96 = 0;
         let cnt128 = 0;
+        let localParentRad = lRad;
+        const totalCl = meta.header.totalClusters;
+        const totalClusterWgX = Math.max(1, Math.ceil(totalCl / 64));
+        const blockMaxParentErr = new Float32Array(totalClusterWgX);
         const cmDv = new DataView(
           meta.clusterMetaBytes.buffer,
           meta.clusterMetaBytes.byteOffset,
           meta.clusterMetaBytes.byteLength
         );
-        for (let ci = 0; ci < meta.header.totalClusters; ci++) {
-          const tc = (cmDv.getUint32(ci * 80 + 72, true) >>> 16) & 0x7fff;
-          if (tc <= 64) cnt64++;
+        for (let ci = 0; ci < totalCl; ci++) {
+          const base = ci * 80;
+          const tc = (cmDv.getUint32(base + 72, true) >>> 16) & 0x7fff;
+          if (tc <= 32) cnt32++;
           else if (tc <= 96) cnt96++;
           else cnt128++;
+
+          const psx = cmDv.getFloat32(base + 32, true);
+          const psy = cmDv.getFloat32(base + 36, true);
+          const psz = cmDv.getFloat32(base + 40, true);
+          const psr = cmDv.getFloat32(base + 44, true);
+          const pErr = cmDv.getFloat32(base + 52, true);
+          const dR = Math.hypot(psx - lcx, psy - lcy, psz - lcz) + psr;
+          if (dR > localParentRad) localParentRad = dR;
+          const b = ci >>> 6;
+          if (pErr > blockMaxParentErr[b]) blockMaxParentErr[b] = pErr;
         }
-        const neededBucketMax = Math.max(cnt64 * 4, cnt96 * 4, cnt128 * 2, meta.header.totalClusters) * list.length;
-        const maxVisible = Math.min(180000, Math.max(1024, (neededBucketMax + 3) & ~3));
+        const instanceParentRadii = new Float32Array(list.length);
+        for (let i = 0; i < list.length; i++) {
+          instanceParentRadii[i] = localParentRad * instanceMaxScales[i] * 1.01;
+        }
+        // Build compact monotonic suffix breakpoints (wgX -> max parentError for all clusters at cid >= wgX*64)
+        const cutWgList: number[] = [];
+        const cutErrList: number[] = [];
+        let runMaxErr = 0;
+        for (let b = totalClusterWgX - 1; b >= 1; b--) {
+          const be = blockMaxParentErr[b];
+          if (be > runMaxErr) runMaxErr = be;
+          if (runMaxErr > 1e20) break;
+          const prevBe = blockMaxParentErr[b - 1];
+          if (prevBe > runMaxErr * 1.12 || prevBe > 1e20 || cutWgList.length === 0) {
+            cutWgList.push(b);
+            cutErrList.push(runMaxErr);
+          }
+        }
+        cutWgList.reverse();
+        cutErrList.reverse();
+        const lodCutoffsWgX = new Uint32Array(cutWgList);
+        const lodCutoffsMaxErr = new Float32Array(cutErrList);
+
+        const neededBucketMax =
+          Math.max(cnt32 * 8, cnt96 * 4, Math.ceil((cnt128 * 8) / 5), totalCl) * list.length;
+        const maxVisible = Math.min(180000, Math.max(1024, (neededBucketMax + 7) & ~7));
         const mainUniformOffset = groupIndex * INST_UNIFORM_STRIDE;
         const shadowUniformOffset = (numGroups + groupIndex) * INST_UNIFORM_STRIDE;
         const mainUniformF32 = new Float32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
         const mainUniformU32 = new Uint32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
+        const mainVisInstU8 = new Uint8Array(allInstUniformArr, mainUniformOffset + 448, 128);
+        const mainVisWgU16 = new Uint16Array(allInstUniformArr, mainUniformOffset + 576, 128);
         const shadowUniformF32 = new Float32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
         const shadowUniformU32 = new Uint32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
+        const shadowVisInstU8 = new Uint8Array(allInstUniformArr, shadowUniformOffset + 448, 128);
+        const shadowVisWgU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 576, 128);
 
         const mainVisibleBuf = this.device.createBuffer({
           label: `vgm-scene-vis-main-${spec.id}`,
@@ -1059,12 +1106,12 @@ export class VirtualMeshSceneRenderer {
         });
         const mainInstMvpBuf = this.device.createBuffer({
           label: `vgm-scene-mvp-main-${spec.id}`,
-          size: Math.max(64, list.length * 64),
+          size: (list.length + 1) * 64,
           usage: GPUBufferUsage.STORAGE,
         });
         const shadowInstMvpBuf = this.device.createBuffer({
           label: `vgm-scene-mvp-shad-${spec.id}`,
-          size: Math.max(64, list.length * 64),
+          size: (list.length + 1) * 64,
           usage: GPUBufferUsage.STORAGE,
         });
 
@@ -1097,16 +1144,25 @@ export class VirtualMeshSceneRenderer {
           mainUniformOffset,
           mainUniformF32,
           mainUniformU32,
+          mainVisInstU8,
+          mainVisWgU16,
           mainVisibleBuf,
           mainCtrlBuf,
           mainInstMvpBuf,
           shadowUniformOffset,
           shadowUniformF32,
           shadowUniformU32,
+          shadowVisInstU8,
+          shadowVisWgU16,
           shadowVisibleBuf,
           shadowCtrlBuf,
           shadowInstMvpBuf,
           instanceWorldSpheres,
+          instanceParentRadii,
+          instanceMaxScales,
+          lodCutoffsWgX,
+          lodCutoffsMaxErr,
+          totalClusterWgX,
           groupReqBuf,
           pageUseBuf,
           diffTex,
@@ -1195,6 +1251,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 5, resource: { buffer: g.mainCtrlBuf } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
         { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 8, resource: { buffer: g.mainInstMvpBuf } },
       ],
     });
     g.shadowComputeBG = this.device.createBindGroup({
@@ -1209,6 +1266,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 5, resource: { buffer: g.shadowCtrlBuf } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
         { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 8, resource: { buffer: g.shadowInstMvpBuf } },
       ],
     });
 
@@ -1766,9 +1824,11 @@ export class VirtualMeshSceneRenderer {
     nearPlane: number,
     targets: ScreenTargets,
     useHiZ: boolean
-  ): void {
+  ): { visCount: number; maxWgX: number } {
     const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
     const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
+    const visU8 = isShadow ? g.shadowVisInstU8 : g.mainVisInstU8;
+    const visWgU16 = isShadow ? g.shadowVisWgU16 : g.mainVisWgU16;
 
     f.set(viewProj, 0);
     f.set(frustumPlanes, 16);
@@ -1813,14 +1873,48 @@ export class VirtualMeshSceneRenderer {
     u32[106] = Math.max(0, targets.hizMipCount - 1);
     u32[107] = !isShadow && useHiZ ? 1 : 0;
 
-    // 128-bit CPU frustum bitmask for constant-cache cycle-1 instance early-out in cull_scene & reset_scene_indirect!
+    // Compact CPU visible-instance list + exact conservative per-instance LOD prefix cutoff (wgX)!
+    // Skips off-screen instances AND mathematically unreachable fine-LOD workgroups (zero false culls!).
     const doFrust = (flags & 1) !== 0;
-    let m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+    const useCompact = g.instanceCount <= 128 ? 1 : 0;
+    const fullWgX = g.totalClusterWgX;
+    const cutWg = g.lodCutoffsWgX;
+    const cutErr = g.lodCutoffsMaxErr;
+    const nCuts = cutWg.length;
     const sp = g.instanceWorldSpheres;
-    const nInst = Math.min(g.instanceCount, 128);
-    if (!doFrust) {
-      m0 = 0xffffffff; m1 = 0xffffffff; m2 = 0xffffffff; m3 = 0xffffffff;
+    const pRads = g.instanceParentRadii;
+    const mScales = g.instanceMaxScales;
+    const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
+    const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
+
+    const computeInstWgX = (i: number): number => {
+      const o = i * 4;
+      const dist = Math.hypot(sp[o] - ceX, sp[o + 1] - ceY, sp[o + 2] - ceZ) - pRads[i];
+      const minDist = dist > 0.08 ? dist : 0.08;
+      const errFactor = (mScales[i] * invThresh) / minDist;
+      for (let k = 0; k < nCuts; k++) {
+        if (cutErr[k] * errFactor <= 0.995) {
+          return cutWg[k];
+        }
+      }
+      return fullWgX;
+    };
+
+    let visCount = 0;
+    let maxWgX = 0;
+    if (useCompact === 0) {
+      visCount = g.instanceCount;
+      maxWgX = fullWgX;
+    } else if (!doFrust) {
+      visCount = g.instanceCount;
+      for (let i = 0; i < visCount; i++) {
+        visU8[i] = i;
+        const w = computeInstWgX(i);
+        visWgU16[i] = w;
+        if (w > maxWgX) maxWgX = w;
+      }
     } else {
+      const nInst = g.instanceCount;
       for (let i = 0; i < nInst; i++) {
         const o = i * 4;
         const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
@@ -1832,19 +1926,19 @@ export class VirtualMeshSceneRenderer {
           frustumPlanes[16] * cx + frustumPlanes[17] * cy + frustumPlanes[18] * cz + frustumPlanes[19] >= rPad &&
           frustumPlanes[20] * cx + frustumPlanes[21] * cy + frustumPlanes[22] * cz + frustumPlanes[23] >= rPad
         ) {
-          const bit = 1 << (i & 31);
-          const w = i >>> 5;
-          if (w === 0) m0 |= bit;
-          else if (w === 1) m1 |= bit;
-          else if (w === 2) m2 |= bit;
-          else m3 |= bit;
+          visU8[visCount] = i;
+          const w = computeInstWgX(i);
+          visWgU16[visCount] = w;
+          if (w > maxWgX) maxWgX = w;
+          visCount++;
         }
       }
     }
-    u32[108] = m0 >>> 0;
-    u32[109] = m1 >>> 0;
-    u32[110] = m2 >>> 0;
-    u32[111] = m3 >>> 0;
+    u32[108] = visCount;
+    u32[109] = useCompact;
+    u32[110] = fullWgX;
+    u32[111] = 0;
+    return { visCount, maxWgX };
   }
 
   renderFrame(
@@ -2109,9 +2203,13 @@ export class VirtualMeshSceneRenderer {
 
     // Fill all per-asset uniforms into ONE contiguous buffer -> 1 single writeBuffer IPC call instead of 30!
     const numGroups = this.groups.length;
+    const mainVisCounts = new Uint32Array(numGroups);
+    const mainMaxWgX = new Uint32Array(numGroups);
+    const shadVisCounts = new Uint32Array(numGroups);
+    const shadMaxWgX = new Uint32Array(numGroups);
     for (let gi = 0; gi < numGroups; gi++) {
       const g = this.groups[gi];
-      this.fillInstUniforms(
+      const mr = this.fillInstUniforms(
         g,
         false,
         camera.viewProjMatrix,
@@ -2127,8 +2225,10 @@ export class VirtualMeshSceneRenderer {
         targets,
         useHiZ
       );
+      mainVisCounts[gi] = mr.visCount;
+      mainMaxWgX[gi] = mr.maxWgX;
       if (shouldUpdateShadow) {
-        this.fillInstUniforms(
+        const sr = this.fillInstUniforms(
           g,
           true,
           activeShadowVP,
@@ -2144,13 +2244,15 @@ export class VirtualMeshSceneRenderer {
           targets,
           false
         );
+        shadVisCounts[gi] = sr.visCount;
+        shadMaxWgX[gi] = sr.maxWgX;
       }
     }
     const instUploadBytes = numGroups * (shouldUpdateShadow ? 2 : 1) * INST_UNIFORM_STRIDE;
     uploadedBytes += instUploadBytes;
     this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
 
-    // CPU front-to-back Early-Z sort + reuse exact 128-bit frustum bitmask from fillInstUniforms (< 0.003ms):
+    // CPU front-to-back Early-Z sort over ONLY the visible instances per asset (< 0.002ms):
     // skips cull_scene dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
     const eyeX = camera.eyePos[0];
     const eyeY = camera.eyePos[1];
@@ -2160,10 +2262,8 @@ export class VirtualMeshSceneRenderer {
     for (let gi = 0; gi < sortedVisGroups.length; gi++) {
       const entry = sortedVisGroups[gi];
       const g = entry.g;
-      const u32 = g.mainUniformU32;
-      const anyIn =
-        g.instanceCount > 128 ||
-        (u32[108] | u32[109] | u32[110] | u32[111]) !== 0;
+      const vc = mainVisCounts[g.groupIndex];
+      const anyIn = vc > 0;
       entry.inFrustum = anyIn;
       groupInFrustum[g.groupIndex] = anyIn ? 1 : 0;
       if (!anyIn) {
@@ -2171,15 +2271,26 @@ export class VirtualMeshSceneRenderer {
         continue;
       }
       const sp = g.instanceWorldSpheres;
+      const useCompact = g.instanceCount <= 128;
       let minD = 1e9;
-      for (let i = 0; i < sp.length; i += 4) {
-        const d = Math.hypot(sp[i] - eyeX, sp[i + 1] - eyeY, sp[i + 2] - eyeZ) - sp[i + 3];
-        if (d < minD) minD = d;
+      if (useCompact) {
+        const vu8 = g.mainVisInstU8;
+        for (let k = 0; k < vc; k++) {
+          const o = vu8[k] * 4;
+          const d = Math.hypot(sp[o] - eyeX, sp[o + 1] - eyeY, sp[o + 2] - eyeZ) - sp[o + 3];
+          if (d < minD) minD = d;
+        }
+      } else {
+        for (let i = 0; i < sp.length; i += 4) {
+          const d = Math.hypot(sp[i] - eyeX, sp[i + 1] - eyeY, sp[i + 2] - eyeZ) - sp[i + 3];
+          if (d < minD) minD = d;
+        }
       }
       entry.minD = minD;
     }
     sortedVisGroups.sort((a, b) => a.minD - b.minD);
 
+    cullPass.setBindGroup(1, targets.computeHizBG1);
     cullPass.setPipeline(this.resetPipeline);
     for (const g of this.groups) {
       cullPass.setBindGroup(0, g.mainResetBG);
@@ -2191,18 +2302,19 @@ export class VirtualMeshSceneRenderer {
     }
 
     cullPass.setPipeline(this.cullPipeline);
-    cullPass.setBindGroup(1, targets.computeHizBG1);
     for (const g of this.groups) {
-      const wgX = Math.ceil(g.meta.header.totalClusters / 64);
-      if (groupInFrustum[g.groupIndex]) {
+      const mvc = mainVisCounts[g.groupIndex];
+      const mwg = mainMaxWgX[g.groupIndex];
+      if (mvc > 0 && mwg > 0) {
         cullPass.setBindGroup(0, g.mainComputeBG);
-        cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
+        cullPass.dispatchWorkgroups(mwg, mvc, 1);
       }
       if (shouldUpdateShadow) {
-        const su = g.shadowUniformU32;
-        if (g.instanceCount > 128 || (su[108] | su[109] | su[110] | su[111]) !== 0) {
+        const svc = shadVisCounts[g.groupIndex];
+        const swg = shadMaxWgX[g.groupIndex];
+        if (svc > 0 && swg > 0) {
           cullPass.setBindGroup(0, g.shadowComputeBG);
-          cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
+          cullPass.dispatchWorkgroups(swg, svc, 1);
         }
       }
     }
@@ -2238,19 +2350,12 @@ export class VirtualMeshSceneRenderer {
           : {}),
       });
       if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
-      shadowPass.setPipeline(this.shadowDepthPipelineB2);
-      for (const g of this.groups) {
-        shadowPass.setBindGroup(0, g.shadowDepthBG);
-        shadowPass.drawIndirect(g.shadowCtrlBuf, 32);
-      }
-      shadowPass.setPipeline(this.shadowDepthPipelineB1);
-      for (const g of this.groups) {
-        shadowPass.setBindGroup(0, g.shadowDepthBG);
-        shadowPass.drawIndirect(g.shadowCtrlBuf, 16);
-      }
       shadowPass.setPipeline(this.shadowDepthPipeline);
       for (const g of this.groups) {
+        if (shadVisCounts[g.groupIndex] === 0) continue;
         shadowPass.setBindGroup(0, g.shadowDepthBG);
+        shadowPass.drawIndirect(g.shadowCtrlBuf, 32);
+        shadowPass.drawIndirect(g.shadowCtrlBuf, 16);
         shadowPass.drawIndirect(g.shadowCtrlBuf, 0);
       }
       shadowPass.end();
@@ -2288,18 +2393,16 @@ export class VirtualMeshSceneRenderer {
         : {}),
     });
     if (recordTs && querySet) tsMask |= 16; // bit 4: visbuffer raster [8..9]
-    // Draw nearest in-frustum assets completely first (B2 -> B1 -> B0 per asset) so foreground depth rejects background Early-Z
-    // and keeps each asset's rPagePool/rVisible working set hot in L1/L2 cache!
+    // Single unified pipeline (0 pipeline switches across all 3 buckets x all assets!) while preserving
+    // asset-grouped front-to-back Early-Z order & hot rPagePool/rVisible L1/L2 locality!
+    visPass.setPipeline(this.visMeshPipeline);
     for (let i = 0; i < sortedVisGroups.length; i++) {
       const entry = sortedVisGroups[i];
       if (!entry.inFrustum) continue;
       const g = entry.g;
       visPass.setBindGroup(0, g.mainDepthBG);
-      visPass.setPipeline(this.visMeshPipelineB2);
       visPass.drawIndirect(g.mainCtrlBuf, 32);
-      visPass.setPipeline(this.visMeshPipelineB1);
       visPass.drawIndirect(g.mainCtrlBuf, 16);
-      visPass.setPipeline(this.visMeshPipeline);
       visPass.drawIndirect(g.mainCtrlBuf, 0);
     }
     visPass.setPipeline(this.prezFloorPipeline);
@@ -2395,6 +2498,8 @@ export class VirtualMeshSceneRenderer {
         : {}),
     });
 
+    // Deferred VisBuffer 8x8 tile resolve FIRST (keeps HDR DCC fast-clear optimal),
+    // then Floor with Hardware Early-Z (depthCompare='equal', 0 discard, 0 visTex fetch!), then Sky (Early-Z z=1.0).
     mainPass.setBindGroup(1, targets.lightBG);
     mainPass.setPipeline(this.visResolvePipeline);
     for (const g of this.groups) {

@@ -1996,5 +1996,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle40c-inst-hiz-cull",
+    "timestamp": "2026-12-03T16:02:26.133Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 14.9,
+      "avgResidentMB": 15.24,
+      "avgWireStreamedMB": 9.73,
+      "avgGpuTotalMs": 0.59,
+      "avgRefGpuTotalMs": 2.062,
+      "gpuSpeedupVsRef": 3.5,
+      "avgCpuP50Ms": 0.117,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 193,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.47,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 116,
+      "midFlightFallbackClusters": 1262,
+      "midFlightInteriorCrackPx": 11,
+      "midFlightPsnr": 20.33,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

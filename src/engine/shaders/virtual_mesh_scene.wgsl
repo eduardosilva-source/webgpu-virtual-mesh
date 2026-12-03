@@ -26,7 +26,9 @@ struct SceneInstUniforms {
   prevView: mat4x4<f32>,                 // previous-frame view matrix for GPU Hi-Z occlusion culling
   prevProj: mat4x4<f32>,                 // previous-frame proj matrix for GPU Hi-Z occlusion culling
   hizInfo: vec4<u32>,                    // x = hizW0, y = hizH0, z = maxMip, w = useHiZ (1 or 0)
-  instVisMask: vec4<u32>,                // 128-bit CPU frustum bitmask -> 1-cycle constant-cache early-out
+  visInstMeta: vec4<u32>,                // x = visInstCount, y = useCompactList (1 or 0), z = fullWgX, w = pad
+  visInstPack: array<vec4<u32>, 8>,      // 128 compact visible instance IDs packed 4x u8 per u32
+  visInstMaxWgX: array<vec4<u32>, 16>,   // 128 exact conservative per-instance LOD cutoff wgX packed 2x u16 per u32
 };
 
 struct SceneLightUniforms {
@@ -113,7 +115,10 @@ struct SceneSurface {
 @group(0) @binding(5) var<storage, read_write> ctrl: SceneControlBlock;
 @group(0) @binding(6) var<storage, read_write> groupRequests: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> pageLastUsed: array<u32>;
+@group(0) @binding(8) var<storage, read> cInstMvpRead: array<mat4x4<f32>>;
 @group(0) @binding(10) var<storage, read_write> cInstMvpNorm: array<mat4x4<f32>>;
+
+var<workgroup> smInstHizMask: array<atomic<u32>, 4>;
 
 @group(1) @binding(0) var cHizTex: texture_2d<f32>;
 
@@ -123,9 +128,9 @@ fn isGroupReady(gid: u32) -> bool {
   return ((w >> (gid & 31u)) & 1u) != 0u;
 }
 
-fn transformSphereMat(sp: vec4<f32>, inst: MeshInstance) -> vec4<f32> {
-  let wp = (inst.model * vec4<f32>(sp.xyz, 1.0)).xyz;
-  return vec4<f32>(wp, sp.w * inst.instInfo.x);
+fn transformSphereMat(sp: vec4<f32>, model: mat4x4<f32>, maxScale: f32) -> vec4<f32> {
+  let wp = (model * vec4<f32>(sp.xyz, 1.0)).xyz;
+  return vec4<f32>(wp, sp.w * maxScale);
 }
 
 fn projectError(worldErr: f32, sphere: vec4<f32>, camPos: vec3<f32>, projScale: f32) -> f32 {
@@ -155,15 +160,17 @@ fn unpackSnorm8(b: u32) -> f32 {
   return f32(s) / 127.0;
 }
 
-fn isBackfaceCulledLocal(localSphere: vec4<f32>, conePacked: u32, inst: MeshInstance, camPos: vec3<f32>) -> bool {
+fn isBackfaceCulledLocal(localSphere: vec4<f32>, conePacked: u32, instIdx: u32, instPos: vec3<f32>, camPos: vec3<f32>) -> bool {
   let cutoff = unpackSnorm8((conePacked >> 24u) & 0xFFu);
   if (cutoff >= 0.99) { return false; }
+  // Deferred 64B normalMat load: ONLY touched by <4% of threads that pass parentErr + frustum culling!
+  let normalMat = instances[instIdx].normalMat;
   // Exact local-space backface test: (Mp - ME).((M^-1)^T n) == (p - M^-1 E).n, 100% exact under non-uniform scale!
-  let camDelta = camPos - inst.model[3].xyz;
+  let camDelta = camPos - instPos;
   let localCam = vec3<f32>(
-    dot(inst.normalMat[0].xyz, camDelta),
-    dot(inst.normalMat[1].xyz, camDelta),
-    dot(inst.normalMat[2].xyz, camDelta)
+    dot(normalMat[0].xyz, camDelta),
+    dot(normalMat[1].xyz, camDelta),
+    dot(normalMat[2].xyz, camDelta)
   );
   let rawAxis = vec3<f32>(
     unpackSnorm8(conePacked & 0xFFu),
@@ -253,7 +260,8 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
 
   let rectW = (uvMaxX - uvMinX) * f32(hizW0);
   let rectH = (uvMaxY - uvMinY) * f32(hizH0);
-  let mip = u32(clamp(floor(log2(max(max(rectW, rectH), 1.0))), 0.0, f32(maxMip)));
+  // ceil(log2(R/3)) guarantees (x1-x0) <= 3 and (y1-y0) <= 3: 1 full mip sharper than 2x2/3x3 on 50% of sizes!
+  let mip = u32(clamp(ceil(log2(max(max(rectW, rectH) * (1.0 / 3.0), 1.0))), 0.0, f32(maxMip)));
 
   let mipW = max(1u, hizW0 >> mip);
   let mipH = max(1u, hizH0 >> mip);
@@ -262,46 +270,64 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
   let y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
   let y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
 
+  // Fast 4-corner monotone early-out (visible clusters exit immediately in 4 loads!)
   let d00 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
   let d10 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
   let d01 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
   let d11 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
-  var maxOcclZ = max(max(d00, d10), max(d01, d11));
-  let relBias0 = (1.0 - maxOcclZ) * 0.008 + 0.00001;
-  if (ndcZMin <= (maxOcclZ + relBias0)) {
+  let maxCornerZ = max(max(d00, d10), max(d01, d11));
+  if (ndcZMin <= (maxCornerZ + (1.0 - maxCornerZ) * 0.008 + 0.00001)) {
     return false;
   }
   if ((x1 - x0) > 1u || (y1 - y0) > 1u) {
-    let xm = (x0 + x1) >> 1u;
-    let ym = (y0 + y1) >> 1u;
-    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y0)), i32(mip)).r);
-    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y1)), i32(mip)).r);
-    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(x0), i32(ym)), i32(mip)).r);
-    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(x1), i32(ym)), i32(mip)).r);
-    maxOcclZ = max(maxOcclZ, textureLoad(cHizTex, vec2<i32>(i32(xm), i32(ym)), i32(mip)).r);
-    let relBias = (1.0 - maxOcclZ) * 0.008 + 0.00001;
-    return ndcZMin > (maxOcclZ + relBias);
+    // Full conservative [x0..x1] x [y0..y1] interior check (<= 4x4, early-outs on first failing texel!)
+    for (var y = y0; y <= y1; y = y + 1u) {
+      for (var x = x0; x <= x1; x = x + 1u) {
+        if ((x == x0 || x == x1) && (y == y0 || y == y1)) { continue; }
+        let d = textureLoad(cHizTex, vec2<i32>(i32(x), i32(y)), i32(mip)).r;
+        if (ndcZMin <= (d + (1.0 - d) * 0.008 + 0.00001)) {
+          return false;
+        }
+      }
+    }
   }
   return true;
+}
+
+fn getVisibleInstIdx(slot: u32) -> u32 {
+  if (u.visInstMeta.y == 0u) { return slot; }
+  let vecIdx = slot >> 4u;
+  let compIdx = (slot >> 2u) & 3u;
+  let byteShift = (slot & 3u) * 8u;
+  return (u.visInstPack[vecIdx][compIdx] >> byteShift) & 0xFFu;
+}
+
+fn getVisibleInstMaxWgX(slot: u32) -> u32 {
+  if (u.visInstMeta.y == 0u) { return u.visInstMeta.z; }
+  let vecIdx = slot >> 3u;
+  let compIdx = (slot >> 1u) & 3u;
+  let halfShift = (slot & 1u) * 16u;
+  return (u.visInstMaxWgX[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
 }
 
 @compute @workgroup_size(64)
 fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
   if (lid.x == 0u) {
-    // firstInstance MUST be 0 for universal WebGPU 1.0 Core compatibility
-    ctrl.b0VertexCount = 192u;
+    // firstInstance MUST be 0 for universal WebGPU 1.0 Core compatibility;
+    // encode bucket index in core firstVertex (0 / 512 / 1024) -> 1 unified pipeline, 0 switches!
+    ctrl.b0VertexCount = 96u;
     atomicStore(&ctrl.b0InstanceCount, 0u);
     ctrl.b0FirstVertex = 0u;
     ctrl.b0FirstInstance = 0u;
 
     ctrl.b1VertexCount = 288u;
     atomicStore(&ctrl.b1InstanceCount, 0u);
-    ctrl.b1FirstVertex = 0u;
+    ctrl.b1FirstVertex = 512u;
     ctrl.b1FirstInstance = 0u;
 
     ctrl.b2VertexCount = 384u;
     atomicStore(&ctrl.b2InstanceCount, 0u);
-    ctrl.b2FirstVertex = 0u;
+    ctrl.b2FirstVertex = 1024u;
     ctrl.b2FirstInstance = 0u;
 
     atomicStore(&ctrl.visibleClusters, 0u);
@@ -314,12 +340,24 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
     atomicStore(&ctrl.pad1, 0u);
   }
 
-  let instCount = u.params1.x;
+  if (lid.x < 4u) {
+    atomicStore(&smInstHizMask[lid.x], 0u);
+  }
+  workgroupBarrier();
+
+  let visCount = u.visInstMeta.x;
   let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (u.params1.w & 2u) != 0u);
   let aMin = u.aabbMinAndPageStride.xyz;
   let aExtQ = u.aabbExtentAndTotalClusters.xyz * invPosMax;
-  for (var idx = lid.x; idx < instCount; idx = idx + 64u) {
-    if (idx < 128u && ((u.instVisMask[idx >> 5u] >> (idx & 31u)) & 1u) == 0u) { continue; }
+  let doInstHiZ = (u.matExtra.y <= 0.5) && ((u.params0.z & 16u) != 0u) && (u.hizInfo.w != 0u);
+  for (var s = lid.x; s < visCount; s = s + 64u) {
+    let idx = getVisibleInstIdx(s);
+    if (doInstHiZ && isOccludedByHiZ(instances[idx].worldSphere)) {
+      continue;
+    }
+    if (s < 128u) {
+      atomicOr(&smInstHizMask[s >> 5u], 1u << (s & 31u));
+    }
     let m = instances[idx].model;
     let mQuant = mat4x4<f32>(
       m[0] * aExtQ.x,
@@ -329,32 +367,52 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
     );
     cInstMvpNorm[idx] = u.viewProj * mQuant;
   }
+
+  workgroupBarrier();
+  if (lid.x == 0u) {
+    let maskSlot = u.params1.x;
+    cInstMvpNorm[maskSlot][0] = vec4<f32>(
+      bitcast<f32>(atomicLoad(&smInstHizMask[0])),
+      bitcast<f32>(atomicLoad(&smInstHizMask[1])),
+      bitcast<f32>(atomicLoad(&smInstHizMask[2])),
+      bitcast<f32>(atomicLoad(&smInstHizMask[3]))
+    );
+  }
 }
 
 @compute @workgroup_size(64)
-fn cull_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cull_scene(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>
+) {
   let totalClusters = u.params1.z;
-  let instCount = u.params1.x;
+  let visCount = u.visInstMeta.x;
   let cid = gid.x;
-  let instIdx = gid.y;
-  if (cid >= totalClusters || instIdx >= instCount) { return; }
+  let visSlot = gid.y;
+  if (cid >= totalClusters || visSlot >= visCount) { return; }
 
-  // Cycle-1 constant-cache early-out BEFORE touching 160B instances[instIdx]
-  if (instIdx < 128u && ((u.instVisMask[instIdx >> 5u] >> (instIdx & 31u)) & 1u) == 0u) { return; }
+  // Cycle-1 wave-uniform instance Hi-Z + LOD-prefix early-outs BEFORE touching instances[] or clusters[]!
+  if (visSlot < 128u) {
+    let hizWord = bitcast<u32>(cInstMvpRead[u.params1.x][0][visSlot >> 5u]);
+    if (((hizWord >> (visSlot & 31u)) & 1u) == 0u) { return; }
+  }
+  if (wid.x >= getVisibleInstMaxWgX(visSlot)) { return; }
 
-  let inst = instances[instIdx];
+  let instIdx = getVisibleInstIdx(visSlot);
   let flags = u.params0.z;
   let isShadow = u.matExtra.y > 0.5;
-  if (instIdx >= 128u && (flags & 1u) != 0u && !sphereInFrustum(inst.worldSphere)) { return; }
+  if (u.visInstMeta.y == 0u && (flags & 1u) != 0u && !sphereInFrustum(instances[instIdx].worldSphere)) { return; }
 
-  let sc = inst.instInfo.x;
+  // Load ONLY model + maxScale upfront (defer 64B normalMat until after 92%-kill LOD & frustum culls!)
+  let model = instances[instIdx].model;
+  let sc = instances[instIdx].instInfo.x;
   let cullCamPos = u.cullCamPosAndThresh.xyz;
   let errorThreshold = u.cullCamPosAndThresh.w;
   let projScale = u.camPosAndProjScale.w;
 
   // Test parent screen-space error FIRST (~92% exit BEFORE touching pageTable or full 80B ClusterMeta!)
   let parentErrRaw = clusters[cid].parentError;
-  let wParentSphere = transformSphereMat(clusters[cid].parentSphere, inst);
+  let wParentSphere = transformSphereMat(clusters[cid].parentSphere, model, sc);
   let parentErr = select(parentErrRaw * sc, parentErrRaw, parentErrRaw > 1e20);
   let parentErrPx = projectError(parentErr, wParentSphere, cullCamPos, projScale);
   if (parentErrPx <= errorThreshold) { return; }
@@ -368,7 +426,7 @@ fn cull_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lodLevel = cl.lodAndGroup & 0xFFu;
   if (!isReady && (isShadow || (waitingHizWarmup && lodLevel < 2u))) { return; }
 
-  let wOwnSphere = transformSphereMat(cl.ownSphere, inst);
+  let wOwnSphere = transformSphereMat(cl.ownSphere, model, sc);
   let ownErr = select(cl.ownError * sc, -1.0, cl.ownError < 0.0);
   let ownErrPx = projectError(ownErr, wOwnSphere, cullCamPos, projScale);
   let wantsFiner = (cl.childGroupId != INVALID_GROUP) && (ownErrPx > errorThreshold);
@@ -384,12 +442,12 @@ fn cull_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let recordStats = isReady && !isShadow && ((flags & 128u) != 0u);
-  let wCullSphere = transformSphereMat(cl.cullSphere, inst);
+  let wCullSphere = transformSphereMat(cl.cullSphere, model, sc);
   if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
     if (recordStats) { atomicAdd(&ctrl.frustumCulled, 1u); }
     return;
   }
-  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledLocal(cl.cullSphere, cl.normalConePacked, inst, cullCamPos)) {
+  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledLocal(cl.cullSphere, cl.normalConePacked, instIdx, model[3].xyz, cullCamPos)) {
     if (recordStats) { atomicAdd(&ctrl.backfaceCulled, 1u); }
     return;
   }
@@ -423,14 +481,14 @@ fn cull_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
   let maxVis = u.params0.w;
-  let b0Cap = maxVis >> 2u;
+  let b0Cap = maxVis >> 3u;
   let b1Base = b0Cap;
   let b1Cap = maxVis >> 2u;
   let b2Base = b0Cap + b1Cap;
   let b2Cap = maxVis - b2Base;
 
   var visIdx = maxVis;
-  if (triCnt <= 64u) {
+  if (triCnt <= 32u) {
     let li = atomicAdd(&ctrl.b0InstanceCount, 1u);
     if (li < b0Cap) { visIdx = li; }
   } else if (triCnt <= 96u) {
@@ -527,8 +585,6 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f
   let bz = (h1 >> 26u) & 31u;
   let idxBits = h2 & 15u;
   let triDeltaBits = (h2 >> 4u) & 15u;
-  let norBits = (h2 >> 8u) & 15u;
-  let cavBits = (h2 >> 12u) & 15u;
   let triBitOff = h2 >> 16u;
 
   let triBits = idxBits + 2u * triDeltaBits;
@@ -540,9 +596,9 @@ fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f
   let localVert = v0 + select(0u, (tRaw >> dShift) & dMask, corner != 0u);
 
   // bx <= 15, by <= 15 -> bx + by <= 30 <= 32 ALWAYS: single 64-bit load unpacks gx & gy unconditionally,
-  // +1 tail word unpacks gz ONLY when posBits > 32!
+  // +1 tail word unpacks gz ONLY when posBits > 32! (norBits==8, cavBits==select(6,0,hasUvs) in .vgm v3)
   let posBits = bx + by + bz;
-  let vertBits = posBits + 2u * norBits + cavBits + uvBits;
+  let vertBits = posBits + select(22u, 16u, hasUvs) + uvBits;
   let vBitPos = localVert * vertBits;
   let pWIdx = dataBaseWord + (vBitPos >> 5u);
   let pBitOff = vBitPos & 31u;
@@ -570,73 +626,45 @@ fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
   return pullClusterPosOnlyTri(triIdx, corner, instanceIndex);
 }
 
-// 1. Virtualized Shadow Depth Vertex Shaders (3 triangle-count buckets, firstInstance=0)
+fn resolveBucketBase(bucket: u32) -> u32 {
+  let b1Base = ru.params0.w >> 3u;
+  let b2Base = b1Base + (ru.params0.w >> 2u);
+  return select(select(0u, b1Base, bucket == 1u), b2Base, bucket == 2u);
+}
+
+// 1. Unified Virtualized Shadow Depth Vertex Shader (bucket encoded in firstVertex 0/512/1024 -> 0 switches!)
 @vertex
 fn vs_scene_depth(
   @builtin(vertex_index) vertexIndex: u32,
   @builtin(instance_index) instanceIndex: u32
 ) -> @builtin(position) vec4<f32> {
-  return pullClusterPosOnly(vertexIndex, instanceIndex);
+  let bucket = vertexIndex >> 9u;
+  let localV = vertexIndex & 511u;
+  let visIdx = resolveBucketBase(bucket) + instanceIndex;
+  return pullClusterPosOnly(localV, visIdx);
 }
 
-@vertex
-fn vs_scene_depth_b1(
-  @builtin(vertex_index) vertexIndex: u32,
-  @builtin(instance_index) instanceIndex: u32
-) -> @builtin(position) vec4<f32> {
-  let b1Base = ru.params0.w >> 2u;
-  return pullClusterPosOnly(vertexIndex, b1Base + instanceIndex);
-}
-
-@vertex
-fn vs_scene_depth_b2(
-  @builtin(vertex_index) vertexIndex: u32,
-  @builtin(instance_index) instanceIndex: u32
-) -> @builtin(position) vec4<f32> {
-  let b2Base = (ru.params0.w >> 2u) * 2u;
-  return pullClusterPosOnly(vertexIndex, b2Base + instanceIndex);
-}
-
-// 2. Single-Pass Hardware Visibility Buffer Vertex + Fragment Shaders
+// 2. Unified Single-Pass Hardware Visibility Buffer Vertex + Fragment Shaders (0 pipeline switches!)
 struct VisRasterOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) @interpolate(flat) visId: u32,
 };
-
-fn emitVisVertex(vertexIndex: u32, visIdx: u32) -> VisRasterOut {
-  var out: VisRasterOut;
-  let triIdx = (vertexIndex * 0xAAABu) >> 17u;
-  let corner = vertexIndex - triIdx * 3u;
-  out.clipPos = pullClusterPosOnlyTri(triIdx, corner, visIdx);
-  let groupIdPlus1 = (bitcast<u32>(ru.matExtra.w) + 1u) & 31u;
-  out.visId = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (triIdx & 0x7Fu);
-  return out;
-}
 
 @vertex
 fn vs_scene_vis(
   @builtin(vertex_index) vertexIndex: u32,
   @builtin(instance_index) instanceIndex: u32
 ) -> VisRasterOut {
-  return emitVisVertex(vertexIndex, instanceIndex);
-}
-
-@vertex
-fn vs_scene_vis_b1(
-  @builtin(vertex_index) vertexIndex: u32,
-  @builtin(instance_index) instanceIndex: u32
-) -> VisRasterOut {
-  let b1Base = ru.params0.w >> 2u;
-  return emitVisVertex(vertexIndex, b1Base + instanceIndex);
-}
-
-@vertex
-fn vs_scene_vis_b2(
-  @builtin(vertex_index) vertexIndex: u32,
-  @builtin(instance_index) instanceIndex: u32
-) -> VisRasterOut {
-  let b2Base = (ru.params0.w >> 2u) * 2u;
-  return emitVisVertex(vertexIndex, b2Base + instanceIndex);
+  var out: VisRasterOut;
+  let bucket = vertexIndex >> 9u;
+  let localV = vertexIndex & 511u;
+  let visIdx = resolveBucketBase(bucket) + instanceIndex;
+  let triIdx = (localV * 0xAAABu) >> 17u;
+  let corner = localV - triIdx * 3u;
+  out.clipPos = pullClusterPosOnlyTri(triIdx, corner, visIdx);
+  let groupIdPlus1 = (bitcast<u32>(ru.matExtra.w) + 1u) & 31u;
+  out.visId = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (triIdx & 0x7Fu);
+  return out;
 }
 
 @fragment
@@ -1182,7 +1210,7 @@ fn vs_scene_floor(@builtin(vertex_index) vid: u32) -> FloorOut {
 
 @fragment
 fn fs_scene_floor(in: FloorOut) -> @location(0) vec4<f32> {
-  let visRaw = textureLoad(visTex, vec2<i32>(in.clipPos.xy), 0).r;
+  // Runs AFTER visResolvePipeline with depthCompare='equal': hardware Early-Z rejects 100% of occluded floor pixels!
   let proceduralFloor = clight.sceneParams.x > 0.5;
   let uv = in.worldPos.xz * 0.14;
   var diffSrgb = vec3<f32>(0.5);
@@ -1191,14 +1219,11 @@ fn fs_scene_floor(in: FloorOut) -> @location(0) vec4<f32> {
     diffSrgb = textureSample(floorDiffTex, tileSampler, uv).rgb;
     norRaw = textureSample(floorNorTex, tileSampler, uv).xyz * 2.0 - 1.0;
   }
-  let screenUv = clamp(in.clipPos.xy / max(clight.viewportAndVis.xy, vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
-  let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
-  if (visRaw != 0u) {
-    discard;
-  }
   if (clight.viewportAndVis.z > 0.5) {
     return vec4<f32>(vec3<f32>(0.08, 0.09, 0.12), 1.0);
   }
+  let screenUv = clamp(in.clipPos.xy / max(clight.viewportAndVis.xy, vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
+  let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
   let sunDir = normalize(clight.sunDirAndShadow.xyz);
   let col = shadeSceneFloor(in.worldPos, in.clipPos.xy, diffSrgb, norRaw, gtao, sunDir, clight.camPosAndTime.w);
   return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);

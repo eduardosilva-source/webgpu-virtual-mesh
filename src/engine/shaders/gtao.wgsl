@@ -14,18 +14,13 @@ struct GtaoParams {
 @group(0) @binding(3) var aoInTex: texture_2d<f32>;
 
 fn reconstructViewPos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-  // Fast exact 4-scalar perspective unprojection (replaces 16-FMA mat4*vec4 across 29 taps/px!)
+  // Fast exact perspective unprojection (invProj[2][2]==0, invProj[3][2]==-1 -> viewZ == -invW!)
   let invW = 1.0 / max(params.invProj[2][3] * depth + params.invProj[3][3], 1e-6);
   return vec3<f32>(
     (uv.x * 2.0 - 1.0) * params.invProj[0][0] * invW,
     (1.0 - uv.y * 2.0) * params.invProj[1][1] * invW,
-    (params.invProj[2][2] * depth + params.invProj[3][2]) * invW
+    -invW
   );
-}
-
-fn reconstructLinearZ(depth: f32) -> f32 {
-  let invW = 1.0 / max(params.invProj[2][3] * depth + params.invProj[3][3], 1e-6);
-  return -(params.invProj[2][2] * depth + params.invProj[3][2]) * invW;
 }
 
 fn loadDepthClamped(coord: vec2<i32>, fullSize: vec2<i32>) -> f32 {
@@ -93,44 +88,62 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let jitter = ign(vec2<f32>(gid.xy));
   let baseAngle = jitter * 3.14159265;
-  let numDirs = 6;
-  let numSteps = 4;
-
   let aspect = params.sizeInfo.x / max(params.sizeInfo.y, 1.0);
-  // 60-degree FMA rotation recurrence: 1x (cos, sin) per pixel instead of 6x!
+  let ndcScale = vec2<f32>(2.0 * params.invProj[0][0], -2.0 * params.invProj[1][1]);
+  let ndcBias = vec2<f32>(-params.invProj[0][0], params.invProj[1][1]);
+  let p23 = params.invProj[2][3];
+  let p33 = params.invProj[3][3];
+  let fullSizeF = vec2<f32>(fullSize);
+  let fullMax = fullSize - vec2<i32>(1);
+
+  // 3 opposite-pair slices (= 6 exact 60-degree directions): shares dir & stepRad across +dir/-dir!
   var rotX = cos(baseAngle);
   var rotY = sin(baseAngle);
   var occSum = 0.0;
-  for (var di = 0; di < numDirs; di = di + 1) {
+  for (var siSlice = 0; siSlice < 3; siSlice = siSlice + 1) {
     let dir = vec2<f32>(rotX, rotY * aspect);
-    var maxSin = 0.0;
-    for (var si = 1; si <= numSteps; si = si + 1) {
-      let stepFrac = (f32(si) - 0.35 + jitter * 0.45) / f32(numSteps);
-      let sUv = uv + dir * (maxUvRad * stepFrac * stepFrac);
-      if (sUv.x < 0.001 || sUv.x > 0.999 || sUv.y < 0.001 || sUv.y > 0.999) {
-        continue;
+    var maxSinP = 0.0;
+    var maxSinN = 0.0;
+    for (var si = 1; si <= 4; si = si + 1) {
+      let stepFrac = (f32(si) - 0.35 + jitter * 0.45) * 0.25;
+      let deltaUv = dir * (maxUvRad * stepFrac * stepFrac);
+
+      let sUvP = uv + deltaUv;
+      if (sUvP.x >= 0.001 && sUvP.x <= 0.999 && sUvP.y >= 0.001 && sUvP.y <= 0.999) {
+        let sd = textureLoad(depthTex, clamp(vec2<i32>(sUvP * fullSizeF), vec2<i32>(0), fullMax), 0);
+        if (sd < 0.99999) {
+          let invW = 1.0 / max(p23 * sd + p33, 1e-6);
+          let diff = vec3<f32>((sUvP * ndcScale + ndcBias) * invW, -invW) - P;
+          let d2 = dot(diff, diff);
+          if (d2 > 0.0004 && d2 < maxR2) {
+            let sinH = dot(diff, N) * inverseSqrt(d2);
+            maxSinP = max(maxSinP, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+          }
+        }
       }
-      let sfc = vec2<i32>(sUv * vec2<f32>(fullSize));
-      let sd = loadDepthClamped(sfc, fullSize);
-      if (sd >= 0.99999) { continue; }
-      let Ps = reconstructViewPos(sUv, sd);
-      let diff = Ps - P;
-      let d2 = dot(diff, diff);
-      if (d2 > 0.0004 && d2 < maxR2) {
-        let sinH = dot(diff, N) * inverseSqrt(d2);
-        let falloff = clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0);
-        let contrib = max(sinH - 0.14, 0.0) * falloff;
-        maxSin = max(maxSin, contrib);
+
+      let sUvN = uv - deltaUv;
+      if (sUvN.x >= 0.001 && sUvN.x <= 0.999 && sUvN.y >= 0.001 && sUvN.y <= 0.999) {
+        let sd = textureLoad(depthTex, clamp(vec2<i32>(sUvN * fullSizeF), vec2<i32>(0), fullMax), 0);
+        if (sd < 0.99999) {
+          let invW = 1.0 / max(p23 * sd + p33, 1e-6);
+          let diff = vec3<f32>((sUvN * ndcScale + ndcBias) * invW, -invW) - P;
+          let d2 = dot(diff, diff);
+          if (d2 > 0.0004 && d2 < maxR2) {
+            let sinH = dot(diff, N) * inverseSqrt(d2);
+            maxSinN = max(maxSinN, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+          }
+        }
       }
     }
-    occSum += maxSin;
+    occSum += maxSinP + maxSinN;
     let nextX = rotX * 0.5 - rotY * 0.866025404;
     let nextY = rotX * 0.866025404 + rotY * 0.5;
     rotX = nextX;
     rotY = nextY;
   }
 
-  let rawAo = clamp(1.0 - (occSum / f32(numDirs)) * params.aoConfig.y, 0.08, 1.0);
+  let rawAo = clamp(1.0 - (occSum * (1.0 / 6.0)) * params.aoConfig.y, 0.08, 1.0);
   let ao = rawAo * mix(sqrt(rawAo), rawAo, 0.30);
   let lz = packDepth16(viewDist);
   textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(ao, lz.x, lz.y, 1.0));
