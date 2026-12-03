@@ -222,33 +222,37 @@ fn isOccludedByHiZ(sphere: vec4<f32>, viewMat: mat4x4<f32>, projMat: mat4x4<f32>
 
   let rectW = (uvMaxX - uvMinX) * f32(hizW0);
   let rectH = (uvMaxY - uvMinY) * f32(hizH0);
-  // floor(log2) drops 1 full mip level (4x tighter conservative area!) while the (x1-x0)>1 guard guarantees 100% coverage!
-  var mip = u32(clamp(floor(log2(max(max(rectW, rectH), 1.0))), 0.0, f32(maxMip)));
+  // floor(log2) guarantees (x1-x0) <= 2 and (y1-y0) <= 2: exact 2x2 or bounded 3x3 test avoids 4x mip+1 sky bleed!
+  let mip = u32(clamp(floor(log2(max(max(rectW, rectH), 1.0))), 0.0, f32(maxMip)));
 
-  var mipW = max(1u, hizW0 >> mip);
-  var mipH = max(1u, hizH0 >> mip);
-  var x0 = min(u32(floor(uvMinX * f32(mipW))), mipW - 1u);
-  var x1 = min(u32(floor(uvMaxX * f32(mipW))), mipW - 1u);
-  var y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
-  var y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
+  let mipW = max(1u, hizW0 >> mip);
+  let mipH = max(1u, hizH0 >> mip);
+  let x0 = min(u32(floor(uvMinX * f32(mipW))), mipW - 1u);
+  let x1 = min(u32(floor(uvMaxX * f32(mipW))), mipW - 1u);
+  let y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
+  let y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
 
-  if (((x1 - x0) > 1u || (y1 - y0) > 1u) && mip < maxMip) {
-    mip = mip + 1u;
-    mipW = max(1u, hizW0 >> mip);
-    mipH = max(1u, hizH0 >> mip);
-    x0 = min(u32(floor(uvMinX * f32(mipW))), mipW - 1u);
-    x1 = min(u32(floor(uvMaxX * f32(mipW))), mipW - 1u);
-    y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
-    y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
-  }
-
+  // 4-corner monotone early-out + flat unrolled 5-tap straddle check (zero dynamic loops!)
   let d00 = textureLoad(hizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
   let d10 = textureLoad(hizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
   let d01 = textureLoad(hizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
   let d11 = textureLoad(hizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
-  let maxOcclDepth = max(max(d00, d10), max(d01, d11));
-
-  return ndcZMin > (maxOcclDepth + 0.00003);
+  var maxOcclDepth = max(max(d00, d10), max(d01, d11));
+  if (ndcZMin <= (maxOcclDepth + 0.00003)) {
+    return false;
+  }
+  if ((x1 - x0) > 1u || (y1 - y0) > 1u) {
+    let xm = (x0 + x1) >> 1u;
+    let ym = (y0 + y1) >> 1u;
+    let m0 = textureLoad(hizTex, vec2<i32>(i32(xm), i32(y0)), i32(mip)).r;
+    let m1 = textureLoad(hizTex, vec2<i32>(i32(xm), i32(y1)), i32(mip)).r;
+    let m2 = textureLoad(hizTex, vec2<i32>(i32(x0), i32(ym)), i32(mip)).r;
+    let m3 = textureLoad(hizTex, vec2<i32>(i32(x1), i32(ym)), i32(mip)).r;
+    let m4 = textureLoad(hizTex, vec2<i32>(i32(xm), i32(ym)), i32(mip)).r;
+    maxOcclDepth = max(maxOcclDepth, max(max(max(m0, m1), max(m2, m3)), m4));
+    return ndcZMin > (maxOcclDepth + 0.00003);
+  }
+  return true;
 }
 
 // Pure screen-space pixel error priority (no LOD inversion so foreground LOD 0 always beats distant LOD 1!)

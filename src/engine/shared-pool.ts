@@ -103,9 +103,10 @@ export class SharedGpuPageArena {
     this.freeBlocks = this.totalBlocks;
     this.blockOwner = new Int32Array(this.totalBlocks).fill(-1);
 
+    // +16B tail guard guarantees unconditional (wIdx, wIdx+1) 64-bit coalesced vector loads stay 100% in-bounds!
     this.sharedPoolBuffer = device.createBuffer({
       label: 'vgm-shared-page-arena',
-      size: this.budgetBytes,
+      size: this.budgetBytes + 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.stagingGpuBuf = device.createBuffer({

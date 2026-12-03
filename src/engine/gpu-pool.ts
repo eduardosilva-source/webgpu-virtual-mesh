@@ -152,9 +152,10 @@ export class GpuPagePool implements IPagePool {
       this.freeSlots.push(s);
     }
 
+    // +16B tail guard guarantees unconditional (wIdx, wIdx+1) 64-bit coalesced vector loads stay 100% in-bounds!
     this.pagePoolBuffer = device.createBuffer({
       label: 'vgm-page-pool',
-      size: this.budgetBytes,
+      size: this.budgetBytes + 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 

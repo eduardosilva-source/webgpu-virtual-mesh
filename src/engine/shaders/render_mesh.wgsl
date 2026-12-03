@@ -87,15 +87,17 @@ fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   return normalize(n);
 }
 
-fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
+fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
   let wIdx = baseWord + (bitPos >> 5u);
   let bitOff = bitPos & 31u;
+  let w0 = pagePool[wIdx];
+  let w1 = pagePool[wIdx + 1u];
+  return (w0 >> bitOff) | select(0u, w1 << ((32u - bitOff) & 31u), bitOff != 0u);
+}
+
+fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
   let mask = (1u << bitCnt) - 1u;
-  let spans = (bitOff + bitCnt) > 32u;
-  let w0 = pagePool[wIdx] >> bitOff;
-  let w1 = pagePool[select(wIdx, wIdx + 1u, spans)];
-  let hi = select(0u, w1 << ((32u - bitOff) & 31u), spans);
-  return (w0 | hi) & mask;
+  return readPoolU32(baseWord, bitPos) & mask;
 }
 
 @vertex
@@ -113,7 +115,7 @@ fn vs_main(
   let cl = clusters[vis.clusterId];
   let triCount = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
 
-  let triIdx = vertexIndex / 3u;
+  let triIdx = (vertexIndex * 0xAAABu) >> 17u;
   let corner = vertexIndex - triIdx * 3u;
 
   if (triIdx >= triCount) {
@@ -145,7 +147,7 @@ fn vs_main(
   // O(1) single-read bit-packed min-rotated CCW delta triangle index decode (0 branches!)
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
-  let tRaw = readPoolBits(dataBaseWord, tBitPos, triBits);
+  let tRaw = readPoolU32(dataBaseWord, tBitPos);
   let v0 = tRaw & ((1u << idxBits) - 1u);
   let dShift = select(idxBits, idxBits + triDeltaBits, corner == 2u);
   let dMask = (1u << triDeltaBits) - 1u;
@@ -160,8 +162,8 @@ fn vs_main(
   var gx: u32;
   var gy: u32;
   var gz: u32;
-  if (posBits <= 31u) {
-    let pRaw = readPoolBits(dataBaseWord, vBitPos, posBits);
+  if (posBits <= 32u) {
+    let pRaw = readPoolU32(dataBaseWord, vBitPos);
     gx = minX + (pRaw & ((1u << bx) - 1u));
     gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
     gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
@@ -172,7 +174,7 @@ fn vs_main(
   }
   vBitPos += posBits;
 
-  let ncRaw = readPoolBits(dataBaseWord, vBitPos, ncBits);
+  let ncRaw = readPoolU32(dataBaseWord, vBitPos);
   let nMask = (1u << norBits) - 1u;
   let nxQ = ncRaw & nMask;
   let nyQ = (ncRaw >> norBits) & nMask;

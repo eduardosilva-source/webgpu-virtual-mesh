@@ -235,35 +235,40 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
 
   let rectW = (uvMaxX - uvMinX) * f32(hizW0);
   let rectH = (uvMaxY - uvMinY) * f32(hizH0);
-  // floor(log2) drops 1 full mip level (4x tighter conservative area!) while the (x1-x0)>1 guard guarantees 100% coverage!
-  var mip = u32(clamp(floor(log2(max(max(rectW, rectH), 1.0))), 0.0, f32(maxMip)));
+  // floor(log2) guarantees (x1-x0) <= 2 and (y1-y0) <= 2: exact 2x2 or bounded 3x3 test avoids 4x mip+1 sky bleed!
+  let mip = u32(clamp(floor(log2(max(max(rectW, rectH), 1.0))), 0.0, f32(maxMip)));
 
-  var mipW = max(1u, hizW0 >> mip);
-  var mipH = max(1u, hizH0 >> mip);
-  var x0 = min(u32(floor(uvMinX * f32(mipW))), mipW - 1u);
-  var x1 = min(u32(floor(uvMaxX * f32(mipW))), mipW - 1u);
-  var y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
-  var y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
+  let mipW = max(1u, hizW0 >> mip);
+  let mipH = max(1u, hizH0 >> mip);
+  let x0 = min(u32(floor(uvMinX * f32(mipW))), mipW - 1u);
+  let x1 = min(u32(floor(uvMaxX * f32(mipW))), mipW - 1u);
+  let y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
+  let y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
 
-  if (((x1 - x0) > 1u || (y1 - y0) > 1u) && mip < maxMip) {
-    mip = mip + 1u;
-    mipW = max(1u, hizW0 >> mip);
-    mipH = max(1u, hizH0 >> mip);
-    x0 = min(u32(floor(uvMinX * f32(mipW))), mipW - 1u);
-    x1 = min(u32(floor(uvMaxX * f32(mipW))), mipW - 1u);
-    y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
-    y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
-  }
-
+  // 4-corner fast check first: f(z) = z + (1-z)*0.008 + 1e-5 is strictly increasing, so any visible
+  // corner exits immediately after 4 taps; only corner-occluded 3x3 straddlers fetch the 5 remaining taps (0 loops)!
   let d00 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
   let d10 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
   let d01 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
   let d11 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
-  let maxOcclZ = max(max(d00, d10), max(d01, d11));
-  // Perspective-invariant relative depth bias (~0.8% of view distance from 1m to 500m,
-  // eliminating the 30-67m hyperbolic dead zone of a flat +0.00025 NDC bias at 150-200m!)
-  let relBias = (1.0 - maxOcclZ) * 0.008 + 0.00001;
-  return ndcZMin > (maxOcclZ + relBias);
+  var maxOcclZ = max(max(d00, d10), max(d01, d11));
+  let relBias0 = (1.0 - maxOcclZ) * 0.008 + 0.00001;
+  if (ndcZMin <= (maxOcclZ + relBias0)) {
+    return false;
+  }
+  if ((x1 - x0) > 1u || (y1 - y0) > 1u) {
+    let xm = (x0 + x1) >> 1u;
+    let ym = (y0 + y1) >> 1u;
+    let m0 = textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y0)), i32(mip)).r;
+    let m1 = textureLoad(cHizTex, vec2<i32>(i32(xm), i32(y1)), i32(mip)).r;
+    let m2 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(ym)), i32(mip)).r;
+    let m3 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(ym)), i32(mip)).r;
+    let m4 = textureLoad(cHizTex, vec2<i32>(i32(xm), i32(ym)), i32(mip)).r;
+    maxOcclZ = max(maxOcclZ, max(max(max(m0, m1), max(m2, m3)), m4));
+    let relBias = (1.0 - maxOcclZ) * 0.008 + 0.00001;
+    return ndcZMin > (maxOcclZ + relBias);
+  }
+  return true;
 }
 
 @compute @workgroup_size(64)
@@ -482,15 +487,18 @@ fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   return normalize(n);
 }
 
-fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
+// Unconditional adjacent 64-bit pair load (safe via +16B pool tail guard -> single buffer_load_dwordx2 on RDNA3!)
+fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
   let wIdx = baseWord + (bitPos >> 5u);
   let bitOff = bitPos & 31u;
+  let w0 = rPagePool[wIdx];
+  let w1 = rPagePool[wIdx + 1u];
+  return (w0 >> bitOff) | select(0u, w1 << ((32u - bitOff) & 31u), bitOff != 0u);
+}
+
+fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
   let mask = (1u << bitCnt) - 1u;
-  let spans = (bitOff + bitCnt) > 32u;
-  let w0 = rPagePool[wIdx] >> bitOff;
-  let w1 = rPagePool[select(wIdx, wIdx + 1u, spans)];
-  let hi = select(0u, w1 << ((32u - bitOff) & 31u), spans);
-  return (w0 | hi) & mask;
+  return readPoolU32(baseWord, bitPos) & mask;
 }
 
 fn pullClusterVertex(vertexIndex: u32, instanceIndex: u32) -> DecodedVert {
@@ -604,17 +612,15 @@ fn pullClusterVertex(vertexIndex: u32, instanceIndex: u32) -> DecodedVert {
 
 // Position-only fast vertex pull for Shadow Depth & Hardware VisBuffer Raster:
 //   - Zero rClusters 80B buffer reads (triCount, instIdx, clusterBaseWord pre-packed in VisibleInstCluster!)
-//   - Single-fetch (v0, delta) index unpack + single-fetch (gx, gy, gz) position unpack
+//   - Zero integer division (magic-mul triIdx computed once), coalesced 64-bit readPoolU32 (up to 32b posBits!)
 //   - Pre-multiplied per-instance rInstMvpNorm (with invPosMax baked in!) -> ONE mat4*vec4 on raw integer coords!
-fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
+fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32) -> vec4<f32> {
   if (instanceIndex >= ru.params0.w) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
 
   let vis = rVisible[instanceIndex];
   let triCount = vis.instAndTri >> 16u;
-  let triIdx = vertexIndex / 3u;
   if (triIdx >= triCount) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
   let instIdx = vis.instAndTri & 0xFFFFu;
-  let corner = vertexIndex - triIdx * 3u;
   let hasUvs = (ru.params1.w & 1u) != 0u;
 
   let clusterBaseWord = vis.clusterBaseWord;
@@ -643,7 +649,7 @@ fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
 
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
-  let tRaw = readPoolBits(dataBaseWord, tBitPos, triBits);
+  let tRaw = readPoolU32(dataBaseWord, tBitPos);
   let v0 = tRaw & ((1u << idxBits) - 1u);
   let dShift = select(idxBits, idxBits + triDeltaBits, corner == 2u);
   let dMask = (1u << triDeltaBits) - 1u;
@@ -655,8 +661,8 @@ fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
   var gx: u32;
   var gy: u32;
   var gz: u32;
-  if (posBits <= 31u) {
-    let pRaw = readPoolBits(dataBaseWord, vBitPos, posBits);
+  if (posBits <= 32u) {
+    let pRaw = readPoolU32(dataBaseWord, vBitPos);
     gx = minX + (pRaw & ((1u << bx) - 1u));
     gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
     gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
@@ -667,6 +673,13 @@ fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
   }
 
   return rInstMvpNorm[instIdx] * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
+}
+
+fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
+  // Exact magic-mul division by 3 for all vertexIndex <= 384 (2 cycles vs 10-cycle udiv!)
+  let triIdx = (vertexIndex * 0xAAABu) >> 17u;
+  let corner = vertexIndex - triIdx * 3u;
+  return pullClusterPosOnlyTri(triIdx, corner, instanceIndex);
 }
 
 // 1. Depth-Only Virtualized Shadow Map Vertex Shaders (3 triangle-count buckets, firstInstance=0!)
@@ -706,8 +719,9 @@ struct VisRasterOut {
 
 fn emitVisVertex(vertexIndex: u32, visIdx: u32) -> VisRasterOut {
   var out: VisRasterOut;
-  out.clipPos = pullClusterPosOnly(vertexIndex, visIdx);
-  let triIdx = vertexIndex / 3u;
+  let triIdx = (vertexIndex * 0xAAABu) >> 17u;
+  let corner = vertexIndex - triIdx * 3u;
+  out.clipPos = pullClusterPosOnlyTri(triIdx, corner, visIdx);
   let groupIdPlus1 = (bitcast<u32>(ru.matExtra.w) + 1u) & 31u;
   out.visId = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (triIdx & 0x7Fu);
   return out;
@@ -1065,17 +1079,18 @@ fn shadeCanyonSurfaceCore(
   }
 
   var lo = vec3<f32>(0.0);
-  if (NdotL > 0.0) {
+  if (NdotL > 0.0 && sunVis > 0.001) {
     let denomD = (NdotH * NdotH * (a2 - 1.0) + 1.0);
     let D = a2 / (3.14159265 * denomD * denomD + 1e-5);
-    let Gv = NdotV / (NdotV * (1.0 - k) + k);
-    let Gl = NdotL / (NdotL * (1.0 - k) + k);
+    // Exact Cook-Torrance cancellation: Gv*Gl / (4*NdotV*NdotL) = 0.25 / ((NdotV*(1-k)+k) * (NdotL*(1-k)+k))
+    let invK = 1.0 - k;
+    let visSmith = 0.25 / max((NdotV * invK + k) * (NdotL * invK + k), 1e-5);
     let f1 = 1.0 - VdotH;
     let f2 = f1 * f1;
     let F = F0 + (1.0 - F0) * (f2 * f2 * f1);
-    let spec = (D * Gv * Gl * F) / max(4.0 * NdotV * NdotL, 0.001);
+    let spec = (D * visSmith) * F;
     let kD = vec3<f32>(1.0) - F;
-    lo = (kD * albedo / 3.14159265 + spec) * sunCol * NdotL * sunVis;
+    lo = (kD * albedo * 0.318309886 + spec) * sunCol * (NdotL * sunVis);
   }
 
   var indirect = vec3<f32>(0.0);
@@ -1215,8 +1230,8 @@ fn decodeSingleClusterVert(
   var gx: u32;
   var gy: u32;
   var gz: u32;
-  if (posBits <= 31u) {
-    let pRaw = readPoolBits(dataBaseWord, vBitPos, posBits);
+  if (posBits <= 32u) {
+    let pRaw = readPoolU32(dataBaseWord, vBitPos);
     gx = minX + (pRaw & ((1u << bx) - 1u));
     gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
     gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
@@ -1228,7 +1243,7 @@ fn decodeSingleClusterVert(
   vBitPos += posBits;
 
   let ncBits = 2u * norBits + cavBits;
-  let ncRaw = readPoolBits(dataBaseWord, vBitPos, ncBits);
+  let ncRaw = readPoolU32(dataBaseWord, vBitPos);
   vBitPos += ncBits;
   let nMask = (1u << norBits) - 1u;
   let nxQ = ncRaw & nMask;
@@ -1247,8 +1262,8 @@ fn decodeSingleClusterVert(
     let uvBits = bu + bv;
     var uQ: i32;
     var vQ: i32;
-    if (uvBits <= 31u) {
-      let uvRaw = readPoolBits(dataBaseWord, vBitPos, uvBits);
+    if (uvBits <= 32u) {
+      let uvRaw = readPoolU32(dataBaseWord, vBitPos);
       uQ = i32(minU + (uvRaw & ((1u << bu) - 1u))) - 32768;
       vQ = i32(minV + ((uvRaw >> bu) & ((1u << bv) - 1u))) - 32768;
     } else {
@@ -1352,7 +1367,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
 
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
-  let tRaw = readPoolBits(dataBaseWord, tBitPos, triBits);
+  let tRaw = readPoolU32(dataBaseWord, tBitPos);
   let i0 = tRaw & ((1u << idxBits) - 1u);
   let dMask = (1u << triDeltaBits) - 1u;
   let i1 = i0 + ((tRaw >> idxBits) & dMask);
@@ -1485,7 +1500,8 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let triPerturb = vec3<f32>(tyN.x * wSum.y + tzN.x * wSum.z, txN.y * wSum.x + tzN.y * wSum.z, txN.x * wSum.x + tyN.y * wSum.y);
 
     let stoneGrain = srgbToLinear(triDiffSrgb);
-    let cavPow = pow(clamp(cavity, 0.0, 1.0), 1.35);
+    let c01 = clamp(cavity, 0.0, 1.0);
+    let cavPow = c01 * mix(sqrt(c01), c01, 0.30);
     if (themeId == 1) {
       let darkCrevice = vec3<f32>(0.05, 0.09, 0.13);
       let carvedMarble = stoneGrain * ru.matTintAndScale.xyz * 1.48;
