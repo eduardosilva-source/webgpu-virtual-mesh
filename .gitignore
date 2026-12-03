@@ -1,0 +1,6 @@
+node_modules/
+dist/
+tools/vgm-builder/vgm-builder
+assets/*.vgm
+bench/results/*.png
+*.log

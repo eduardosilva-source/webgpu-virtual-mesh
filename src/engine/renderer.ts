@@ -1,0 +1,1493 @@
+import cullSelectWgsl from './shaders/cull_select.wgsl?raw';
+import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
+import renderMeshWgsl from './shaders/render_mesh.wgsl?raw';
+
+import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
+import { GpuPagePool } from './gpu-pool.ts';
+import { OrbitCamera, type CameraPose } from './math.ts';
+import {
+  StreamingManager,
+  type NetworkSimulationConfig,
+  type StreamingStats,
+  type TransportMode,
+} from './streaming-manager.ts';
+import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
+
+export type VisMode =
+  | 0 // Lit Studio PBR
+  | 1 // Micro-LOD Clusters
+  | 2 // LOD Depth Heatmap
+  | 3 // Analytical Wireframe & Density
+  | 4 // Streaming & Residency Pulse
+  | 5; // World Normals
+
+export interface EngineSettings {
+  errorThresholdPx: number;
+  memoryBudgetMB: number;
+  visMode: VisMode;
+  enableFrustumCulling: boolean;
+  enableBackfaceCulling: boolean;
+  enableOcclusionCulling: boolean;
+  enablePrefetchFrustum: boolean;
+  freezeLodCamera: boolean;
+  transportMode: TransportMode;
+  netSim: NetworkSimulationConfig;
+}
+
+export interface GpuTimingStats {
+  supported: boolean;
+  cullMs: number;
+  hizMs: number;
+  renderMs: number;
+  totalGpuMs: number;
+}
+
+export interface TelemetrySnapshot {
+  assetId: string;
+  sourceTriangles: number;
+  totalDagClusters: number;
+  totalPages: number;
+  maxLodLevel: number;
+  frameIndex: number;
+  fps: number;
+  frameTimeMs: number;
+  cpuEncodeMs: number;
+  cpuToGpuBytesThisFrame: number;
+  steadyStateBytesPerFrame: number;
+  drawCalls: number;
+  computeDispatches: number;
+  gpuStats: GpuFrameStats;
+  gpuTiming: GpuTimingStats;
+  pool: ReturnType<GpuPagePool['getStats']>;
+  streaming: StreamingStats;
+  validationErrorCount: number;
+  adapterVendor: string;
+  adapterArch: string;
+}
+
+const UNIFORM_BUFFER_SIZE = 592; // 148 floats (exact 16-byte multiple)
+
+interface HizPyramidResources {
+  width: number; // full-res depth width
+  height: number; // full-res depth height
+  hizW0: number;
+  hizH0: number;
+  mipCount: number;
+  depthTex: GPUTexture;
+  depthView: GPUTextureView;
+  hizTex: GPUTexture;
+  hizFullView: GPUTextureView;
+  mipParamBuffers: GPUBuffer[];
+  mip0BindGroup: GPUBindGroup;
+  reduceBindGroups: GPUBindGroup[];
+  mipSizes: Array<{ w: number; h: number }>;
+}
+
+export class VirtualMeshRenderer {
+  readonly canvas: HTMLCanvasElement;
+  readonly camera = new OrbitCamera();
+
+  device!: GPUDevice;
+  context!: GPUCanvasContext;
+  canvasFormat!: GPUTextureFormat;
+  hasTimestampQuery = false;
+  adapterVendor = 'unknown';
+  adapterArch = 'unknown';
+
+  settings: EngineSettings = {
+    errorThresholdPx: 1.0,
+    memoryBudgetMB: 24,
+    visMode: 0,
+    enableFrustumCulling: true,
+    enableBackfaceCulling: true,
+    enableOcclusionCulling: true,
+    enablePrefetchFrustum: true,
+    freezeLodCamera: false,
+    transportMode: 'coalesced',
+    netSim: { delayMs: 0, kbps: 0 },
+  };
+
+  meta: VgmMetadata | null = null;
+  pool: GpuPagePool | null = null;
+  streaming: StreamingManager | null = null;
+  feedback: GpuFeedbackRing | null = null;
+
+  // Core persistent GPU resources
+  private uniformBuffer!: GPUBuffer;
+  private uniformArrayBuf = new ArrayBuffer(UNIFORM_BUFFER_SIZE);
+  private uniformF32 = new Float32Array(this.uniformArrayBuf);
+  private uniformU32 = new Uint32Array(this.uniformArrayBuf);
+
+  private clusterMetaBuffer: GPUBuffer | null = null;
+  private visibleClustersBuffer: GPUBuffer | null = null;
+  private occludedCandidatesBuffer: GPUBuffer | null = null;
+
+  // Single 96-byte packed ControlBlock buffer:
+  //   0..15:  Phase 1 DrawIndirectArgs
+  //  16..31:  Phase 2 DrawIndirectArgs
+  //  32..47:  Phase 2 DispatchIndirectArgs + occludedCount
+  //  48..79:  FrameStats (32 bytes)
+  private controlBuffer!: GPUBuffer;
+  private phase2DispatchBuffer!: GPUBuffer; // 16-byte INDIRECT|COPY_DST mirror (avoids same-scope Indirect+Storage hazard)
+  private pageRequestBuffer: GPUBuffer | null = null;
+  private pageLastUsedBuffer: GPUBuffer | null = null;
+
+  // Compute & Render Pipelines
+  private resetPipeline!: GPUComputePipeline;
+  private cullPhase1Pipeline!: GPUComputePipeline;
+  private preparePhase2Pipeline!: GPUComputePipeline;
+  private cullPhase2Pipeline!: GPUComputePipeline;
+  private hizMip0Pipeline!: GPUComputePipeline;
+  private hizReducePipeline!: GPUComputePipeline;
+
+  private renderPipelineCanvas!: GPURenderPipeline;
+  private skyPipelineCanvas!: GPURenderPipeline;
+  private renderPipelineRgba8!: GPURenderPipeline;
+  private skyPipelineRgba8!: GPURenderPipeline;
+
+  private computeBGL0!: GPUBindGroupLayout;
+  private computeBGL1!: GPUBindGroupLayout;
+  private hizMip0BGL!: GPUBindGroupLayout;
+  private hizReduceBGL!: GPUBindGroupLayout;
+  private renderBGL!: GPUBindGroupLayout;
+
+  private computeBG0: GPUBindGroup | null = null;
+  private computeBG1: GPUBindGroup | null = null;
+  private renderBG: GPUBindGroup | null = null;
+
+  // Depth + Hi-Z pyramid (recreated only on viewport resize)
+  private hizRes: HizPyramidResources | null = null;
+  private prevHizValid = false;
+  private prevCullView = new Float32Array(16);
+  private prevCullProj = new Float32Array(16);
+
+  // Optional GPU timestamp query ring (8 timestamps: 0-1 p1 cull, 2-3 p1 draw, 4-5 hiz+p2 cull, 6-7 p2 draw+hiz)
+  private querySet: GPUQuerySet | null = null;
+  private queryResolveBuf: GPUBuffer | null = null;
+  private queryReadSlots: Array<{ buf: GPUBuffer; busy: boolean }> = [];
+  private nextQuerySlot = 0;
+  private gpuTiming: GpuTimingStats = { supported: false, cullMs: 0, hizMs: 0, renderMs: 0, totalGpuMs: 0 };
+
+  // Frozen LOD camera state (for Inspect Frustum / Freeze LOD mode)
+  private frozenCullViewProj = new Float32Array(16);
+  private frozenCullView = new Float32Array(16);
+  private frozenCullProj = new Float32Array(16);
+  private frozenFrustumPlanes = new Float32Array(24);
+  private frozenCullEye: [number, number, number] = [0, 0, 8];
+  private frozenProjScale = 800;
+
+  // Timing & telemetry counters
+  private frameIndex = 0;
+  private startTimeSec = performance.now() * 0.001;
+  private lastFrameTimestamp = performance.now();
+  private smoothFps = 60;
+  private smoothFrameMs = 16.6;
+  private smoothCpuMs = 0.2;
+  private lastCpuToGpuBytes = UNIFORM_BUFFER_SIZE;
+  private steadyStateBytesWindow: number[] = [];
+  private cameraMovingFrames = 10;
+  readonly validationErrors: string[] = [];
+
+  // Dedicated full-fidelity reference pool (allocated ONLY when explicitly requested!)
+  private referencePool: GpuPagePool | null = null;
+  private referenceComputeBG0: GPUBindGroup | null = null;
+  private referenceRenderBG: GPUBindGroup | null = null;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+  }
+
+  async init(): Promise<void> {
+    if (!navigator.gpu) {
+      throw new Error('WebGPU is not available in this browser.');
+    }
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) {
+      throw new Error('Failed to acquire a WebGPU adapter.');
+    }
+
+    if (adapter.info) {
+      this.adapterVendor = adapter.info.vendor || 'unknown';
+      this.adapterArch = adapter.info.architecture || 'unknown';
+    }
+
+    const requiredFeatures: GPUFeatureName[] = [];
+    if (adapter.features.has('timestamp-query')) {
+      requiredFeatures.push('timestamp-query');
+      this.hasTimestampQuery = true;
+    }
+
+    const requiredLimits: Record<string, number> = {
+      maxStorageBufferBindingSize: Math.min(
+        adapter.limits.maxStorageBufferBindingSize,
+        512 * 1024 * 1024
+      ),
+      maxBufferSize: Math.min(adapter.limits.maxBufferSize, 512 * 1024 * 1024),
+    };
+
+    this.device = await adapter.requestDevice({
+      requiredFeatures,
+      requiredLimits,
+    });
+
+    this.device.addEventListener('uncapturederror', (ev) => {
+      const msg = (ev as GPUUncapturedErrorEvent).error?.message ?? 'Unknown WebGPU error';
+      this.validationErrors.push(msg);
+      console.error('[WebGPU Validation Error]', msg);
+    });
+
+    const ctx = this.canvas.getContext('webgpu');
+    if (!ctx) {
+      throw new Error('Failed to acquire WebGPU canvas context.');
+    }
+    this.context = ctx;
+    this.canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+    this.context.configure({
+      device: this.device,
+      format: this.canvasFormat,
+      alphaMode: 'opaque',
+    });
+
+    this.createSharedBuffersAndPipelines();
+  }
+
+  private createSharedBuffersAndPipelines(): void {
+    this.uniformBuffer = this.device.createBuffer({
+      label: 'vgm-uniforms',
+      size: UNIFORM_BUFFER_SIZE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.controlBuffer = this.device.createBuffer({
+      label: 'vgm-control-block',
+      size: 96,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.INDIRECT |
+        GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST,
+    });
+    this.phase2DispatchBuffer = this.device.createBuffer({
+      label: 'vgm-p2-dispatch-indirect',
+      size: 16,
+      usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    });
+
+    const cullModule = this.device.createShaderModule({
+      label: 'vgm-cull-select-shader',
+      code: cullSelectWgsl,
+    });
+    const hizModule = this.device.createShaderModule({
+      label: 'vgm-hiz-build-shader',
+      code: hizBuildWgsl,
+    });
+    const renderModule = this.device.createShaderModule({
+      label: 'vgm-render-mesh-shader',
+      code: renderMeshWgsl,
+    });
+
+    // Compute BGL 0 (7 storage buffers total -> 100% portable within universal limit of 8!) & BGL 1 (Hi-Z tex)
+    this.computeBGL0 = this.device.createBindGroupLayout({
+      label: 'vgm-compute-bgl0',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+    this.computeBGL1 = this.device.createBindGroupLayout({
+      label: 'vgm-compute-bgl1',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+
+    const computeLayout = this.device.createPipelineLayout({
+      bindGroupLayouts: [this.computeBGL0, this.computeBGL1],
+    });
+
+    this.resetPipeline = this.device.createComputePipeline({
+      label: 'vgm-reset-indirect',
+      layout: computeLayout,
+      compute: { module: cullModule, entryPoint: 'reset_indirect' },
+    });
+    this.cullPhase1Pipeline = this.device.createComputePipeline({
+      label: 'vgm-cull-phase1',
+      layout: computeLayout,
+      compute: { module: cullModule, entryPoint: 'cull_phase1' },
+    });
+    this.preparePhase2Pipeline = this.device.createComputePipeline({
+      label: 'vgm-prepare-phase2',
+      layout: computeLayout,
+      compute: { module: cullModule, entryPoint: 'prepare_phase2_dispatch' },
+    });
+    this.cullPhase2Pipeline = this.device.createComputePipeline({
+      label: 'vgm-cull-phase2',
+      layout: computeLayout,
+      compute: { module: cullModule, entryPoint: 'cull_phase2' },
+    });
+
+    // Hi-Z Build Pipelines
+    this.hizMip0BGL = this.device.createBindGroupLayout({
+      label: 'vgm-hiz-mip0-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'depth', viewDimension: '2d' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.hizReduceBGL = this.device.createBindGroupLayout({
+      label: 'vgm-hiz-reduce-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+      ],
+    });
+
+    this.hizMip0Pipeline = this.device.createComputePipeline({
+      label: 'vgm-hiz-mip0',
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
+      compute: { module: hizModule, entryPoint: 'build_mip0' },
+    });
+    this.hizReducePipeline = this.device.createComputePipeline({
+      label: 'vgm-hiz-reduce',
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
+      compute: { module: hizModule, entryPoint: 'reduce_mip' },
+    });
+
+    // Render Pipelines
+    this.renderBGL = this.device.createBindGroupLayout({
+      label: 'vgm-render-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' },
+        },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+    const renderLayout = this.device.createPipelineLayout({
+      bindGroupLayouts: [this.renderBGL],
+    });
+
+    const makeRenderPipelines = (colorFormat: GPUTextureFormat) => {
+      const meshPipe = this.device.createRenderPipeline({
+        label: `vgm-mesh-${colorFormat}`,
+        layout: renderLayout,
+        vertex: { module: renderModule, entryPoint: 'vs_main' },
+        fragment: {
+          module: renderModule,
+          entryPoint: 'fs_main',
+          targets: [{ format: colorFormat }],
+        },
+        primitive: {
+          topology: 'triangle-list',
+          cullMode: 'back',
+          frontFace: 'ccw',
+        },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'less',
+        },
+      });
+
+      const skyPipe = this.device.createRenderPipeline({
+        label: `vgm-sky-${colorFormat}`,
+        layout: renderLayout,
+        vertex: { module: renderModule, entryPoint: 'vs_sky' },
+        fragment: {
+          module: renderModule,
+          entryPoint: 'fs_sky',
+          targets: [{ format: colorFormat }],
+        },
+        primitive: {
+          topology: 'triangle-list',
+          cullMode: 'none',
+        },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'less-equal',
+        },
+      });
+      return { meshPipe, skyPipe };
+    };
+
+    const canvasPipes = makeRenderPipelines(this.canvasFormat);
+    this.renderPipelineCanvas = canvasPipes.meshPipe;
+    this.skyPipelineCanvas = canvasPipes.skyPipe;
+
+    if (this.canvasFormat === 'rgba8unorm') {
+      this.renderPipelineRgba8 = this.renderPipelineCanvas;
+      this.skyPipelineRgba8 = this.skyPipelineCanvas;
+    } else {
+      const offPipes = makeRenderPipelines('rgba8unorm');
+      this.renderPipelineRgba8 = offPipes.meshPipe;
+      this.skyPipelineRgba8 = offPipes.skyPipe;
+    }
+
+    if (this.hasTimestampQuery) {
+      this.querySet = this.device.createQuerySet({
+        label: 'vgm-timestamps',
+        type: 'timestamp',
+        count: 8,
+      });
+      this.queryResolveBuf = this.device.createBuffer({
+        label: 'vgm-timestamp-resolve',
+        size: 64,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      this.queryReadSlots = [0, 1].map((i) => ({
+        buf: this.device.createBuffer({
+          label: `vgm-timestamp-read-${i}`,
+          size: 64,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        }),
+        busy: false,
+      }));
+      this.gpuTiming.supported = true;
+    }
+  }
+
+  private ensureDepthAndHiZ(width: number, height: number): HizPyramidResources {
+    if (this.hizRes && this.hizRes.width === width && this.hizRes.height === height) {
+      return this.hizRes;
+    }
+    this.destroyHizResources();
+
+    const prevPow2 = (v: number) => {
+      let p = 1;
+      while ((p << 1) <= v) p <<= 1;
+      return p;
+    };
+    // Exact power-of-two Hi-Z dimensions guarantee zero odd-mip UV drift across all mip levels!
+    const hizW0 = Math.max(1, prevPow2(Math.max(1, Math.min(width, 1024))));
+    const hizH0 = Math.max(1, prevPow2(Math.max(1, Math.min(height, 1024))));
+    const mipCount = Math.floor(Math.log2(Math.max(hizW0, hizH0))) + 1;
+
+    const depthTex = this.device.createTexture({
+      label: 'vgm-depth',
+      size: { width, height },
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const depthView = depthTex.createView();
+
+    const hizTex = this.device.createTexture({
+      label: 'vgm-hiz-pyramid',
+      size: { width: hizW0, height: hizH0 },
+      mipLevelCount: mipCount,
+      format: 'r32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    const hizFullView = hizTex.createView({ baseMipLevel: 0, mipLevelCount: mipCount });
+
+    const mipViews: GPUTextureView[] = [];
+    const mipSizes: Array<{ w: number; h: number }> = [];
+    for (let m = 0; m < mipCount; m++) {
+      mipViews.push(hizTex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
+      mipSizes.push({
+        w: Math.max(1, hizW0 >>> m),
+        h: Math.max(1, hizH0 >>> m),
+      });
+    }
+
+    const mipParamBuffers: GPUBuffer[] = [];
+    const makeParamBuf = (srcW: number, srcH: number, dstW: number, dstH: number) => {
+      const b = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(b, 0, new Uint32Array([srcW, srcH, dstW, dstH]));
+      mipParamBuffers.push(b);
+      return b;
+    };
+
+    const p0 = makeParamBuf(width, height, hizW0, hizH0);
+    const mip0BindGroup = this.device.createBindGroup({
+      label: 'vgm-hiz-mip0-bg',
+      layout: this.hizMip0BGL,
+      entries: [
+        { binding: 0, resource: { buffer: p0 } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: mipViews[0] },
+      ],
+    });
+
+    const reduceBindGroups: GPUBindGroup[] = [];
+    for (let m = 1; m < mipCount; m++) {
+      const pm = makeParamBuf(
+        mipSizes[m - 1].w,
+        mipSizes[m - 1].h,
+        mipSizes[m].w,
+        mipSizes[m].h
+      );
+      reduceBindGroups.push(
+        this.device.createBindGroup({
+          label: `vgm-hiz-reduce-${m}`,
+          layout: this.hizReduceBGL,
+          entries: [
+            { binding: 0, resource: { buffer: pm } },
+            { binding: 2, resource: mipViews[m] },
+            { binding: 3, resource: mipViews[m - 1] },
+          ],
+        })
+      );
+    }
+
+    this.hizRes = {
+      width,
+      height,
+      hizW0,
+      hizH0,
+      mipCount,
+      depthTex,
+      depthView,
+      hizTex,
+      hizFullView,
+      mipParamBuffers,
+      mip0BindGroup,
+      reduceBindGroups,
+      mipSizes,
+    };
+    this.prevHizValid = false;
+    this.rebindComputeGroup1();
+    return this.hizRes;
+  }
+
+  private destroyHizResources(): void {
+    if (!this.hizRes) return;
+    this.hizRes.depthTex.destroy();
+    this.hizRes.hizTex.destroy();
+    for (const b of this.hizRes.mipParamBuffers) b.destroy();
+    this.hizRes = null;
+    this.prevHizValid = false;
+  }
+
+  private encodeBuildHiZ(pass: GPUComputePassEncoder, hiz: HizPyramidResources): void {
+    pass.setPipeline(this.hizMip0Pipeline);
+    pass.setBindGroup(0, hiz.mip0BindGroup);
+    pass.dispatchWorkgroups(Math.ceil(hiz.hizW0 / 8), Math.ceil(hiz.hizH0 / 8));
+
+    pass.setPipeline(this.hizReducePipeline);
+    for (let m = 1; m < hiz.mipCount; m++) {
+      pass.setBindGroup(0, hiz.reduceBindGroups[m - 1]);
+      pass.dispatchWorkgroups(
+        Math.ceil(hiz.mipSizes[m].w / 8),
+        Math.ceil(hiz.mipSizes[m].h / 8)
+      );
+    }
+  }
+
+  async loadAsset(assetId: string, initialCamera?: CameraPose): Promise<VgmMetadata> {
+    this.unloadAsset();
+
+    const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta`);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch asset metadata for ${assetId}: HTTP ${resp.status}`);
+    }
+    const buf = await resp.arrayBuffer();
+    const meta = parseVgmMetaPrefix(assetId, buf);
+    this.meta = meta;
+
+    this.clusterMetaBuffer = this.device.createBuffer({
+      label: 'vgm-cluster-meta',
+      size: meta.clusterMetaBytes.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(
+      this.clusterMetaBuffer,
+      0,
+      meta.clusterMetaBytes.buffer,
+      meta.clusterMetaBytes.byteOffset,
+      meta.clusterMetaBytes.byteLength
+    );
+
+    const maxVis = Math.max(1024, meta.header.totalClusters);
+    this.visibleClustersBuffer = this.device.createBuffer({
+      label: 'vgm-visible-clusters',
+      size: maxVis * 8,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.occludedCandidatesBuffer = this.device.createBuffer({
+      label: 'vgm-occluded-candidates',
+      size: maxVis * 16,
+      usage: GPUBufferUsage.STORAGE,
+    });
+
+    const pageBufBytes = Math.max(4, meta.header.totalPages * 4);
+    this.pageRequestBuffer = this.device.createBuffer({
+      label: 'vgm-page-requests',
+      size: pageBufBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.pageLastUsedBuffer = this.device.createBuffer({
+      label: 'vgm-page-last-used',
+      size: pageBufBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+
+    this.rebuildPool(this.settings.memoryBudgetMB);
+    this.feedback = new GpuFeedbackRing(this.device, meta.header.totalPages);
+
+    if (initialCamera) {
+      this.camera.setPoseImmediate(initialCamera);
+    }
+    this.frameIndex = 0;
+    this.prevHizValid = false;
+    this.steadyStateBytesWindow = [];
+    this.cameraMovingFrames = 20;
+    return meta;
+  }
+
+  rebuildPool(memoryBudgetMB: number): void {
+    this.settings.memoryBudgetMB = memoryBudgetMB;
+    if (!this.meta) return;
+
+    this.streaming?.destroy();
+    this.pool?.destroy();
+
+    const budgetBytes = Math.max(2, memoryBudgetMB) * 1024 * 1024;
+    this.pool = new GpuPagePool(this.device, this.meta, budgetBytes);
+    this.streaming = new StreamingManager(this.meta, this.pool);
+    this.streaming.transportMode = this.settings.transportMode;
+    this.streaming.netSim = { ...this.settings.netSim };
+
+    this.prevHizValid = false;
+    this.rebindMainPool();
+  }
+
+  private rebindComputeGroup1(): void {
+    if (!this.hizRes) {
+      this.computeBG1 = null;
+      return;
+    }
+    this.computeBG1 = this.device.createBindGroup({
+      label: 'vgm-compute-bg1',
+      layout: this.computeBGL1,
+      entries: [{ binding: 0, resource: this.hizRes.hizFullView }],
+    });
+  }
+
+  private rebindMainPool(): void {
+    if (
+      !this.pool ||
+      !this.clusterMetaBuffer ||
+      !this.visibleClustersBuffer ||
+      !this.occludedCandidatesBuffer ||
+      !this.pageRequestBuffer ||
+      !this.pageLastUsedBuffer
+    ) {
+      return;
+    }
+
+    this.computeBG0 = this.device.createBindGroup({
+      label: 'vgm-compute-bg0',
+      layout: this.computeBGL0,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: { buffer: this.clusterMetaBuffer } },
+        { binding: 2, resource: { buffer: this.pool.pageTableBuffer } },
+        { binding: 3, resource: { buffer: this.visibleClustersBuffer } },
+        { binding: 4, resource: { buffer: this.controlBuffer } },
+        { binding: 5, resource: { buffer: this.pageRequestBuffer } },
+        { binding: 6, resource: { buffer: this.pageLastUsedBuffer } },
+        { binding: 7, resource: { buffer: this.occludedCandidatesBuffer } },
+      ],
+    });
+
+    this.renderBG = this.device.createBindGroup({
+      label: 'vgm-render-bg',
+      layout: this.renderBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: { buffer: this.clusterMetaBuffer } },
+        { binding: 2, resource: { buffer: this.visibleClustersBuffer } },
+        { binding: 3, resource: { buffer: this.pool.pagePoolBuffer } },
+        { binding: 4, resource: { buffer: this.pool.pageLoadFramesBuffer } },
+      ],
+    });
+
+    this.rebindComputeGroup1();
+  }
+
+  setFreezeLodCamera(freeze: boolean): void {
+    if (freeze && !this.settings.freezeLodCamera) {
+      const w = Math.max(1, this.canvas.width);
+      const h = Math.max(1, this.canvas.height);
+      this.camera.update(0, w / h, true);
+      this.frozenCullViewProj.set(this.camera.viewProjMatrix);
+      this.frozenCullView.set(this.camera.viewMatrix);
+      this.frozenCullProj.set(this.camera.projMatrix);
+      this.frozenFrustumPlanes.set(this.camera.frustumPlanes);
+      this.frozenCullEye = [this.camera.eyePos[0], this.camera.eyePos[1], this.camera.eyePos[2]];
+      this.frozenProjScale = this.camera.getProjScale(h);
+    }
+    this.settings.freezeLodCamera = freeze;
+  }
+
+  invalidateHiZ(): void {
+    this.prevHizValid = false;
+  }
+
+  private writeUniforms(
+    width: number,
+    height: number,
+    referenceMode: boolean,
+    pool: GpuPagePool,
+    hiz: HizPyramidResources,
+    usePrevHiZ: boolean
+  ): void {
+    const meta = this.meta!;
+    const f32 = this.uniformF32;
+    const u32 = this.uniformU32;
+
+    const useFrozen = this.settings.freezeLodCamera && !referenceMode;
+    const activeCullView = useFrozen ? this.frozenCullView : this.camera.viewMatrix;
+    const activeCullProj = useFrozen ? this.frozenCullProj : this.camera.projMatrix;
+    const activeCullVP = useFrozen ? this.frozenCullViewProj : this.camera.viewProjMatrix;
+    const activePlanes = useFrozen ? this.frozenFrustumPlanes : this.camera.frustumPlanes;
+
+    f32.set(this.camera.viewProjMatrix, 0);          // 0..15: viewProj
+    f32.set(activeCullVP, 16);                       // 16..31: cullViewProj
+    f32.set(activeCullView, 32);                     // 32..47: cullView
+    f32.set(activeCullProj, 48);                     // 48..63: cullProj
+    f32.set(usePrevHiZ ? this.prevCullView : activeCullView, 64); // 64..79: prevCullView
+    f32.set(usePrevHiZ ? this.prevCullProj : activeCullProj, 80); // 80..95: prevCullProj
+    f32.set(activePlanes, 96);                       // 96..119: frustumPlanes[6]
+
+    // 120..123: camPosAndProjScale
+    const projScale = useFrozen ? this.frozenProjScale : this.camera.getProjScale(height);
+    f32[120] = this.camera.eyePos[0];
+    f32[121] = this.camera.eyePos[1];
+    f32[122] = this.camera.eyePos[2];
+    f32[123] = projScale;
+
+    // 124..127: cullCamPosAndThresh
+    const cullEye = useFrozen ? this.frozenCullEye : this.camera.eyePos;
+    f32[124] = cullEye[0];
+    f32[125] = cullEye[1];
+    f32[126] = cullEye[2];
+    f32[127] = this.settings.errorThresholdPx;
+
+    // 128..131: aabbMinAndPageStride
+    f32[128] = meta.header.aabbMin[0];
+    f32[129] = meta.header.aabbMin[1];
+    f32[130] = meta.header.aabbMin[2];
+    u32[131] = pool.pageStrideWords;
+
+    // 132..135: aabbExtentAndTotalClusters
+    f32[132] = meta.header.aabbExtent[0];
+    f32[133] = meta.header.aabbExtent[1];
+    f32[134] = meta.header.aabbExtent[2];
+    u32[135] = meta.header.totalClusters;
+
+    // 136..139: params0
+    let flags = 0;
+    if (this.settings.enableFrustumCulling) flags |= 1;
+    if (this.settings.enableBackfaceCulling) flags |= 2;
+    if (referenceMode) flags |= 4;
+    if (this.settings.enablePrefetchFrustum) flags |= 8;
+    if (this.settings.enableOcclusionCulling && !referenceMode && !useFrozen) flags |= 16;
+
+    u32[136] = this.frameIndex;
+    u32[137] = this.settings.visMode;
+    u32[138] = flags;
+    u32[139] = meta.header.totalClusters;
+
+    // 140..143: params1
+    f32[140] = performance.now() * 0.001 - this.startTimeSec;
+    f32[141] = this.camera.near;
+    f32[142] = width;
+    f32[143] = height;
+
+    // 144..147: hizInfo
+    u32[144] = hiz.hizW0;
+    u32[145] = hiz.hizH0;
+    u32[146] = Math.max(0, hiz.mipCount - 1);
+    u32[147] = usePrevHiZ && (flags & 16) !== 0 ? 1 : 0;
+
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformArrayBuf);
+  }
+
+  renderFrame(snapCamera = false): void {
+    if (!this.meta || !this.pool || !this.streaming || !this.feedback) return;
+    if (!this.computeBG0 || !this.renderBG) return;
+
+    const now = performance.now();
+    const dtSec = Math.max(0.0001, (now - this.lastFrameTimestamp) * 0.001);
+    this.lastFrameTimestamp = now;
+    const cpuStart = performance.now();
+
+    const width = Math.max(1, this.canvas.width);
+    const height = Math.max(1, this.canvas.height);
+    const hiz = this.ensureDepthAndHiZ(width, height);
+    if (!this.computeBG1) return;
+
+    const moved = this.camera.update(dtSec, width / height, snapCamera);
+    if (moved) this.cameraMovingFrames = 20;
+    else if (this.cameraMovingFrames > 0) this.cameraMovingFrames--;
+
+    this.streaming.transportMode = this.settings.transportMode;
+    this.streaming.netSim = this.settings.netSim;
+
+    this.frameIndex++;
+
+    const uploadStats = this.streaming.flushReadyInstalls(this.frameIndex);
+    this.lastCpuToGpuBytes = UNIFORM_BUFFER_SIZE + uploadStats.bytesUploaded;
+    this.steadyStateBytesWindow.push(this.lastCpuToGpuBytes);
+    if (this.steadyStateBytesWindow.length > 60) this.steadyStateBytesWindow.shift();
+
+    const doTwoPhaseHiZ =
+      this.settings.enableOcclusionCulling && !this.settings.freezeLodCamera;
+    const usePrevHiZ = doTwoPhaseHiZ && this.prevHizValid;
+
+    this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ);
+
+    const colorView = this.context.getCurrentTexture().createView();
+    const encoder = this.device.createCommandEncoder({ label: 'vgm-frame' });
+
+    const useTimestamps = this.hasTimestampQuery && this.querySet !== null;
+    const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
+    const recordTs = querySlotIdx >= 0;
+    const totalWg = Math.ceil(this.meta.header.totalClusters / 64);
+
+    // 1. Phase 1 Compute: Reset + Cull/Select + Prepare Phase 2 Indirect Dispatch
+    const p1Compute = encoder.beginComputePass({
+      label: 'vgm-p1-cull',
+      ...(recordTs
+        ? {
+            timestampWrites: {
+              querySet: this.querySet!,
+              beginningOfPassWriteIndex: 0,
+              endOfPassWriteIndex: 1,
+            },
+          }
+        : {}),
+    });
+    p1Compute.setBindGroup(0, this.computeBG0);
+    p1Compute.setBindGroup(1, this.computeBG1);
+    p1Compute.setPipeline(this.resetPipeline);
+    p1Compute.dispatchWorkgroups(1);
+    p1Compute.setPipeline(this.cullPhase1Pipeline);
+    p1Compute.dispatchWorkgroups(totalWg);
+    p1Compute.setPipeline(this.preparePhase2Pipeline);
+    p1Compute.dispatchWorkgroups(1);
+    p1Compute.end();
+
+    // 2. Phase 1 Render: Draw visible clusters (1 indirect draw)
+    const p1Render = encoder.beginRenderPass({
+      label: 'vgm-p1-render',
+      colorAttachments: [
+        {
+          view: colorView,
+          clearValue: { r: 0.02, g: 0.025, b: 0.038, a: 0.0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: hiz.depthView,
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+      ...(recordTs
+        ? {
+            timestampWrites: {
+              querySet: this.querySet!,
+              beginningOfPassWriteIndex: 2,
+              endOfPassWriteIndex: 3,
+            },
+          }
+        : {}),
+    });
+    p1Render.setBindGroup(0, this.renderBG);
+    p1Render.setPipeline(this.renderPipelineCanvas);
+    p1Render.drawIndirect(this.controlBuffer, 0);
+    if (!doTwoPhaseHiZ) {
+      p1Render.setPipeline(this.skyPipelineCanvas);
+      p1Render.draw(3);
+    }
+    p1Render.end();
+
+    if (doTwoPhaseHiZ) {
+      if (usePrevHiZ) {
+        encoder.copyBufferToBuffer(this.controlBuffer, 32, this.phase2DispatchBuffer, 0, 12);
+      }
+
+      // 3. Build current-frame Hi-Z pyramid from Phase 1 depth + run Phase 2 indirect re-test
+      const p2Compute = encoder.beginComputePass({
+        label: 'vgm-hiz-and-p2-cull',
+        ...(recordTs
+          ? {
+              timestampWrites: {
+                querySet: this.querySet!,
+                beginningOfPassWriteIndex: 4,
+                endOfPassWriteIndex: 5,
+              },
+            }
+          : {}),
+      });
+      this.encodeBuildHiZ(p2Compute, hiz);
+      if (usePrevHiZ) {
+        p2Compute.setBindGroup(0, this.computeBG0);
+        p2Compute.setBindGroup(1, this.computeBG1);
+        p2Compute.setPipeline(this.cullPhase2Pipeline);
+        p2Compute.dispatchWorkgroupsIndirect(this.phase2DispatchBuffer, 0);
+      }
+      p2Compute.end();
+
+      // 4. Phase 2 Render (rescues any disoccluded clusters with ZERO holes) + Sky backdrop
+      const p2Render = encoder.beginRenderPass({
+        label: 'vgm-p2-render',
+        colorAttachments: [
+          {
+            view: colorView,
+            loadOp: 'load',
+            storeOp: 'store',
+          },
+        ],
+        depthStencilAttachment: {
+          view: hiz.depthView,
+          depthLoadOp: 'load',
+          depthStoreOp: 'store',
+        },
+        ...(recordTs
+          ? {
+              timestampWrites: {
+                querySet: this.querySet!,
+                beginningOfPassWriteIndex: 6,
+                endOfPassWriteIndex: 7,
+              },
+            }
+          : {}),
+      });
+      p2Render.setBindGroup(0, this.renderBG);
+      if (usePrevHiZ) {
+        p2Render.setPipeline(this.renderPipelineCanvas);
+        p2Render.drawIndirect(this.controlBuffer, 16);
+      }
+      p2Render.setPipeline(this.skyPipelineCanvas);
+      p2Render.draw(3);
+      p2Render.end();
+
+      // 5. Refresh Hi-Z with complete depth (including any rescued Phase-2 disocclusions)
+      if (usePrevHiZ) {
+        const hizRefresh = encoder.beginComputePass({ label: 'vgm-hiz-refresh' });
+        this.encodeBuildHiZ(hizRefresh, hiz);
+        hizRefresh.end();
+      }
+
+      this.prevCullView.set(this.camera.viewMatrix);
+      this.prevCullProj.set(this.camera.projMatrix);
+      this.prevHizValid = true;
+    } else {
+      this.prevHizValid = false;
+    }
+
+    // 6. Throttled non-blocking GPU->CPU residency feedback copy
+    const activeStreaming =
+      this.cameraMovingFrames > 0 || !this.streaming.isConverged() || uploadStats.pagesInstalled > 0;
+    const feedbackInterval = activeStreaming ? 2 : 12;
+    const fbSlot = this.feedback.encodeIfReady(
+      encoder,
+      this.controlBuffer,
+      48,
+      this.pageRequestBuffer!,
+      this.pageLastUsedBuffer!,
+      this.frameIndex,
+      feedbackInterval
+    );
+
+    if (recordTs) {
+      const qCount = doTwoPhaseHiZ ? 8 : 4;
+      encoder.resolveQuerySet(this.querySet!, 0, qCount, this.queryResolveBuf!, 0);
+      encoder.copyBufferToBuffer(
+        this.queryResolveBuf!,
+        0,
+        this.queryReadSlots[querySlotIdx].buf,
+        0,
+        qCount * 8
+      );
+    }
+
+    this.device.queue.submit([encoder.finish()]);
+
+    if (fbSlot >= 0) {
+      const submittedFrame = this.frameIndex;
+      this.feedback.beginAsyncReadback(fbSlot, (snap) => {
+        this.streaming?.onGpuFeedback(snap.pageRequests, snap.pageLastUsed, submittedFrame);
+      });
+    }
+    if (recordTs) {
+      this.readTimestampSlotAsync(querySlotIdx, doTwoPhaseHiZ);
+    }
+
+    const cpuEnd = performance.now();
+    const cpuMs = cpuEnd - cpuStart;
+    this.smoothCpuMs = this.smoothCpuMs * 0.9 + cpuMs * 0.1;
+    this.smoothFrameMs = this.smoothFrameMs * 0.9 + dtSec * 1000 * 0.1;
+    this.smoothFps = 1000 / Math.max(this.smoothFrameMs, 0.01);
+  }
+
+  private acquireTimestampSlot(): number {
+    for (let k = 0; k < this.queryReadSlots.length; k++) {
+      const idx = (this.nextQuerySlot + k) % this.queryReadSlots.length;
+      if (!this.queryReadSlots[idx].busy) {
+        this.nextQuerySlot = (idx + 1) % this.queryReadSlots.length;
+        return idx;
+      }
+    }
+    return -1;
+  }
+
+  private readTimestampSlotAsync(slotIdx: number, twoPhase: boolean): void {
+    const slot = this.queryReadSlots[slotIdx];
+    slot.busy = true;
+    slot.buf
+      .mapAsync(GPUMapMode.READ)
+      .then(() => {
+        const ts = new BigUint64Array(slot.buf.getMappedRange());
+        const cullMs = ts[1] > ts[0] ? Number(ts[1] - ts[0]) * 1e-6 : 0;
+        const p1RenderMs = ts[3] > ts[2] ? Number(ts[3] - ts[2]) * 1e-6 : 0;
+        const hizMs = twoPhase && ts[5] > ts[4] ? Number(ts[5] - ts[4]) * 1e-6 : 0;
+        const p2RenderMs = twoPhase && ts[7] > ts[6] ? Number(ts[7] - ts[6]) * 1e-6 : 0;
+        slot.buf.unmap();
+        slot.busy = false;
+
+        const renderMs = p1RenderMs + p2RenderMs;
+        if (cullMs < 500 && renderMs < 500 && hizMs < 500) {
+          this.gpuTiming.cullMs =
+            this.gpuTiming.cullMs === 0 ? cullMs : this.gpuTiming.cullMs * 0.8 + cullMs * 0.2;
+          this.gpuTiming.hizMs =
+            this.gpuTiming.hizMs === 0 ? hizMs : this.gpuTiming.hizMs * 0.8 + hizMs * 0.2;
+          this.gpuTiming.renderMs =
+            this.gpuTiming.renderMs === 0 ? renderMs : this.gpuTiming.renderMs * 0.8 + renderMs * 0.2;
+          this.gpuTiming.totalGpuMs =
+            this.gpuTiming.cullMs + this.gpuTiming.hizMs + this.gpuTiming.renderMs;
+        }
+      })
+      .catch(() => {
+        slot.busy = false;
+      });
+  }
+
+  async prepareGroundTruthReference(): Promise<void> {
+    if (!this.meta) throw new Error('No asset loaded');
+    if (this.referencePool) return;
+
+    const lod0Pages = this.meta.lod0PageIds;
+    const neededBytes = lod0Pages.length * this.meta.header.maxPageBytes + 64 * 1024;
+    const refPool = new GpuPagePool(this.device, this.meta, neededBytes);
+
+    for (let i = 0; i < lod0Pages.length; i += 128) {
+      const slice = lod0Pages.slice(i, i + 128);
+      const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${slice.join(',')}&compress=0`;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`Reference fetch failed: HTTP ${resp.status}`);
+      const buf = await resp.arrayBuffer();
+      const dv = new DataView(buf);
+      const count = dv.getUint32(0, true);
+      let off = 4;
+      const items: Array<{ pageId: number; payload: Uint8Array }> = [];
+      for (let k = 0; k < count; k++) {
+        const pid = dv.getUint32(off, true);
+        const size = dv.getUint32(off + 4, true);
+        off += 8;
+        items.push({ pageId: pid, payload: new Uint8Array(buf, off, size) });
+        off += size;
+      }
+      refPool.installPagesBatch(items, 0, true);
+    }
+
+    this.referencePool = refPool;
+    this.referenceComputeBG0 = this.device.createBindGroup({
+      label: 'vgm-ref-compute-bg0',
+      layout: this.computeBGL0,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: { buffer: this.clusterMetaBuffer! } },
+        { binding: 2, resource: { buffer: refPool.pageTableBuffer } },
+        { binding: 3, resource: { buffer: this.visibleClustersBuffer! } },
+        { binding: 4, resource: { buffer: this.controlBuffer } },
+        { binding: 5, resource: { buffer: this.pageRequestBuffer! } },
+        { binding: 6, resource: { buffer: this.pageLastUsedBuffer! } },
+        { binding: 7, resource: { buffer: this.occludedCandidatesBuffer! } },
+      ],
+    });
+    this.referenceRenderBG = this.device.createBindGroup({
+      label: 'vgm-ref-render-bg',
+      layout: this.renderBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: { buffer: this.clusterMetaBuffer! } },
+        { binding: 2, resource: { buffer: this.visibleClustersBuffer! } },
+        { binding: 3, resource: { buffer: refPool.pagePoolBuffer } },
+        { binding: 4, resource: { buffer: refPool.pageLoadFramesBuffer } },
+      ],
+    });
+  }
+
+  releaseGroundTruthReference(): void {
+    this.referencePool?.destroy();
+    this.referencePool = null;
+    this.referenceComputeBG0 = null;
+    this.referenceRenderBG = null;
+  }
+
+  async captureOffscreenFrame(
+    width: number,
+    height: number,
+    referenceMode = false
+  ): Promise<{
+    rgba: Uint8Array;
+    gpuStats: GpuFrameStats;
+    cullMs: number;
+    hizMs: number;
+    renderMs: number;
+  }> {
+    if (!this.meta || !this.pool) throw new Error('No asset loaded');
+    if (referenceMode && !this.referencePool) {
+      await this.prepareGroundTruthReference();
+    }
+
+    const hiz = this.ensureDepthAndHiZ(width, height);
+    if (!this.computeBG1) throw new Error('Compute BG1 unavailable');
+
+    const activePool = referenceMode ? this.referencePool! : this.pool;
+    const computeBG0 = referenceMode ? this.referenceComputeBG0! : this.computeBG0!;
+    const renderBG = referenceMode ? this.referenceRenderBG! : this.renderBG!;
+    const doTwoPhaseHiZ =
+      !referenceMode && this.settings.enableOcclusionCulling && !this.settings.freezeLodCamera;
+    const usePrevHiZ = doTwoPhaseHiZ && this.prevHizValid;
+
+    this.camera.update(0, width / height, true);
+    this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ);
+
+    const colorTex = this.device.createTexture({
+      label: 'vgm-capture-color',
+      size: { width, height },
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+
+    const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
+    const readPixelsBuf = this.device.createBuffer({
+      label: 'vgm-capture-readback',
+      size: bytesPerRow * height,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const readStatsBuf = this.device.createBuffer({
+      label: 'vgm-capture-stats',
+      size: 32,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+
+    let capQuerySet: GPUQuerySet | null = null;
+    let capQueryResolve: GPUBuffer | null = null;
+    let capQueryRead: GPUBuffer | null = null;
+    const qCount = doTwoPhaseHiZ ? 8 : 4;
+    if (this.hasTimestampQuery) {
+      capQuerySet = this.device.createQuerySet({ type: 'timestamp', count: qCount });
+      capQueryResolve = this.device.createBuffer({
+        size: qCount * 8,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      capQueryRead = this.device.createBuffer({
+        size: qCount * 8,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      });
+    }
+
+    const encoder = this.device.createCommandEncoder({ label: 'vgm-capture' });
+    const totalWg = Math.ceil(this.meta.header.totalClusters / 64);
+
+    // Phase 1 Compute
+    const p1Compute = encoder.beginComputePass({
+      ...(capQuerySet
+        ? {
+            timestampWrites: {
+              querySet: capQuerySet,
+              beginningOfPassWriteIndex: 0,
+              endOfPassWriteIndex: 1,
+            },
+          }
+        : {}),
+    });
+    p1Compute.setBindGroup(0, computeBG0);
+    p1Compute.setBindGroup(1, this.computeBG1);
+    p1Compute.setPipeline(this.resetPipeline);
+    p1Compute.dispatchWorkgroups(1);
+    p1Compute.setPipeline(this.cullPhase1Pipeline);
+    p1Compute.dispatchWorkgroups(totalWg);
+    p1Compute.setPipeline(this.preparePhase2Pipeline);
+    p1Compute.dispatchWorkgroups(1);
+    p1Compute.end();
+
+    // Phase 1 Render
+    const p1Render = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: colorTex.createView(),
+          clearValue: { r: 0.02, g: 0.025, b: 0.038, a: 0.0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: hiz.depthView,
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+      ...(capQuerySet
+        ? {
+            timestampWrites: {
+              querySet: capQuerySet,
+              beginningOfPassWriteIndex: 2,
+              endOfPassWriteIndex: 3,
+            },
+          }
+        : {}),
+    });
+    p1Render.setBindGroup(0, renderBG);
+    p1Render.setPipeline(this.renderPipelineRgba8);
+    p1Render.drawIndirect(this.controlBuffer, 0);
+    if (!doTwoPhaseHiZ) {
+      p1Render.setPipeline(this.skyPipelineRgba8);
+      p1Render.draw(3);
+    }
+    p1Render.end();
+
+    if (doTwoPhaseHiZ) {
+      if (usePrevHiZ) {
+        encoder.copyBufferToBuffer(this.controlBuffer, 32, this.phase2DispatchBuffer, 0, 12);
+      }
+      const p2Compute = encoder.beginComputePass({
+        ...(capQuerySet
+          ? {
+              timestampWrites: {
+                querySet: capQuerySet,
+                beginningOfPassWriteIndex: 4,
+                endOfPassWriteIndex: 5,
+              },
+            }
+          : {}),
+      });
+      this.encodeBuildHiZ(p2Compute, hiz);
+      if (usePrevHiZ) {
+        p2Compute.setBindGroup(0, computeBG0);
+        p2Compute.setBindGroup(1, this.computeBG1);
+        p2Compute.setPipeline(this.cullPhase2Pipeline);
+        p2Compute.dispatchWorkgroupsIndirect(this.phase2DispatchBuffer, 0);
+      }
+      p2Compute.end();
+
+      const p2Render = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: colorTex.createView(),
+            loadOp: 'load',
+            storeOp: 'store',
+          },
+        ],
+        depthStencilAttachment: {
+          view: hiz.depthView,
+          depthLoadOp: 'load',
+          depthStoreOp: 'store',
+        },
+        ...(capQuerySet
+          ? {
+              timestampWrites: {
+                querySet: capQuerySet,
+                beginningOfPassWriteIndex: 6,
+                endOfPassWriteIndex: 7,
+              },
+            }
+          : {}),
+      });
+      p2Render.setBindGroup(0, renderBG);
+      if (usePrevHiZ) {
+        p2Render.setPipeline(this.renderPipelineRgba8);
+        p2Render.drawIndirect(this.controlBuffer, 16);
+      }
+      p2Render.setPipeline(this.skyPipelineRgba8);
+      p2Render.draw(3);
+      p2Render.end();
+
+      this.prevCullView.set(this.camera.viewMatrix);
+      this.prevCullProj.set(this.camera.projMatrix);
+      this.prevHizValid = true;
+    }
+
+    encoder.copyTextureToBuffer(
+      { texture: colorTex },
+      { buffer: readPixelsBuf, bytesPerRow },
+      { width, height }
+    );
+    encoder.copyBufferToBuffer(this.controlBuffer, 48, readStatsBuf, 0, 32);
+    if (capQuerySet && capQueryResolve && capQueryRead) {
+      encoder.resolveQuerySet(capQuerySet, 0, qCount, capQueryResolve, 0);
+      encoder.copyBufferToBuffer(capQueryResolve, 0, capQueryRead, 0, qCount * 8);
+    }
+
+    this.device.queue.submit([encoder.finish()]);
+
+    await Promise.all([
+      readPixelsBuf.mapAsync(GPUMapMode.READ),
+      readStatsBuf.mapAsync(GPUMapMode.READ),
+      ...(capQueryRead ? [capQueryRead.mapAsync(GPUMapMode.READ)] : []),
+    ]);
+
+    const padded = new Uint8Array(readPixelsBuf.getMappedRange());
+    const rgba = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      rgba.set(padded.subarray(y * bytesPerRow, y * bytesPerRow + width * 4), y * width * 4);
+    }
+    readPixelsBuf.unmap();
+
+    const s = new Uint32Array(readStatsBuf.getMappedRange());
+    const gpuStats: GpuFrameStats = {
+      visibleClusters: s[0],
+      visibleTriangles: s[1],
+      frustumCulled: s[2],
+      backfaceCulled: s[3],
+      fallbackClusters: s[4],
+      requestedPages: s[5],
+      occludedCulled: s[6],
+    };
+    readStatsBuf.unmap();
+
+    let cullMs = 0;
+    let hizMs = 0;
+    let renderMs = 0;
+    if (capQueryRead) {
+      const ts = new BigUint64Array(capQueryRead.getMappedRange());
+      cullMs = ts[1] > ts[0] ? Number(ts[1] - ts[0]) * 1e-6 : 0;
+      const p1R = ts[3] > ts[2] ? Number(ts[3] - ts[2]) * 1e-6 : 0;
+      hizMs = doTwoPhaseHiZ && ts[5] > ts[4] ? Number(ts[5] - ts[4]) * 1e-6 : 0;
+      const p2R = doTwoPhaseHiZ && ts[7] > ts[6] ? Number(ts[7] - ts[6]) * 1e-6 : 0;
+      renderMs = p1R + p2R;
+      capQueryRead.unmap();
+    }
+
+    colorTex.destroy();
+    readPixelsBuf.destroy();
+    readStatsBuf.destroy();
+    capQuerySet?.destroy();
+    capQueryResolve?.destroy();
+    capQueryRead?.destroy();
+
+    return { rgba, gpuStats, cullMs, hizMs, renderMs };
+  }
+
+  getTelemetry(): TelemetrySnapshot | null {
+    if (!this.meta || !this.pool || !this.streaming) return null;
+    const latestFb = this.feedback?.getLatest();
+    const avgBytes =
+      this.steadyStateBytesWindow.length > 0
+        ? this.steadyStateBytesWindow.reduce((a, b) => a + b, 0) /
+          this.steadyStateBytesWindow.length
+        : this.lastCpuToGpuBytes;
+
+    return {
+      assetId: this.meta.assetId,
+      sourceTriangles: this.meta.header.sourceTriangleCount,
+      totalDagClusters: this.meta.header.totalClusters,
+      totalPages: this.meta.header.totalPages,
+      maxLodLevel: this.meta.header.maxLodLevel,
+      frameIndex: this.frameIndex,
+      fps: this.smoothFps,
+      frameTimeMs: this.smoothFrameMs,
+      cpuEncodeMs: this.smoothCpuMs,
+      cpuToGpuBytesThisFrame: this.lastCpuToGpuBytes,
+      steadyStateBytesPerFrame: avgBytes,
+      drawCalls: this.settings.enableOcclusionCulling ? 2 : 1,
+      computeDispatches: this.settings.enableOcclusionCulling ? 4 : 2,
+      gpuStats: latestFb?.stats ?? {
+        visibleClusters: 0,
+        visibleTriangles: 0,
+        frustumCulled: 0,
+        backfaceCulled: 0,
+        fallbackClusters: 0,
+        requestedPages: 0,
+        occludedCulled: 0,
+      },
+      gpuTiming: { ...this.gpuTiming },
+      pool: this.pool.getStats(),
+      streaming: this.streaming.getStats(),
+      validationErrorCount: this.validationErrors.length,
+      adapterVendor: this.adapterVendor,
+      adapterArch: this.adapterArch,
+    };
+  }
+
+  private unloadAsset(): void {
+    this.releaseGroundTruthReference();
+    this.streaming?.destroy();
+    this.pool?.destroy();
+    this.feedback?.destroy();
+    this.clusterMetaBuffer?.destroy();
+    this.visibleClustersBuffer?.destroy();
+    this.occludedCandidatesBuffer?.destroy();
+    this.pageRequestBuffer?.destroy();
+    this.pageLastUsedBuffer?.destroy();
+
+    this.streaming = null;
+    this.pool = null;
+    this.feedback = null;
+    this.clusterMetaBuffer = null;
+    this.visibleClustersBuffer = null;
+    this.occludedCandidatesBuffer = null;
+    this.pageRequestBuffer = null;
+    this.pageLastUsedBuffer = null;
+    this.computeBG0 = null;
+    this.computeBG1 = null;
+    this.renderBG = null;
+    this.prevHizValid = false;
+    this.meta = null;
+  }
+
+  destroy(): void {
+    this.unloadAsset();
+    this.destroyHizResources();
+    this.uniformBuffer?.destroy();
+    this.controlBuffer?.destroy();
+    this.phase2DispatchBuffer?.destroy();
+    this.querySet?.destroy();
+    this.queryResolveBuf?.destroy();
+    for (const s of this.queryReadSlots) s.buf.destroy();
+  }
+}

@@ -1,0 +1,114 @@
+# `webgpu-virtual-mesh`
+
+**Virtualized micro-LOD geometry for the web, powered by WebGPU.**
+
+`webgpu-virtual-mesh` is an end-to-end virtualized geometry compiler, streaming server, GPU-driven WebGPU renderer, automated perceptual benchmark harness, and interactive 3D showcase. Instead of uploading entire multi-million-triangle meshes to GPU memory or swapping coarse whole-mesh LODs, it streams and renders **only the localized ~128-triangle geometry clusters needed to resolve the current viewport pixels** — keeping active GPU memory bounded, steady-state CPU↔GPU bus traffic near zero, and frame times well under 1 ms on modern GPUs.
+
+---
+
+## Highlights
+
+- **Watertight Cluster DAG Compiler (`tools/vgm-builder`, C++20 + OpenMP):** Compiles multi-million-triangle source meshes (built-in procedural hero sculpts or external `.obj` files) into a byte-range-addressable binary `.vgm` format in ~3 seconds using alternating-boundary cluster grouping, attribute-aware boundary-locked QEM simplification, global 21-bit fixed-point quantization (bit-exact across LOD boundaries), 12-bit octahedral normals, and spatial Morton page packing.
+- **Web-Native Streaming Server (`server/index.mjs`):** Serves compact `.vgm` metadata + pinned root page(s), supports standard RFC 7233 HTTP `Range` requests on static `.vgm` files, and provides a coalesced multi-page batch streaming endpoint with contiguous disk-read merging, gzip compression, and optional latency/bandwidth simulation.
+- **100% GPU-Driven WebGPU Pipeline (`src/engine/`):**
+  - **Two-Phase Conservative Hi-Z Occlusion Culling** in WGSL compute shaders (`hiz_build.wgsl`, `cull_select.wgsl`) with `dispatchWorkgroupsIndirect` to cull hidden rear geometry without disocclusion holes or pop-in.
+  - **Frustum + Normal-Cone Backface Culling** and monotonic screen-space projected error (SSE) DAG cut selection on the GPU.
+  - **Seamless Resident-Ancestor Fallback:** Missing pages never produce holes or cracks; parent clusters render seamlessly while atomically emitting deduplicated page residency requests.
+  - **Fixed-Budget Persistent GPU Pool (`gpu-pool.ts`):** Strict configurable VRAM ceiling with parent-before-child dependency safety and thrash-proof priority-aware LRU eviction.
+  - **Programmable Vertex Pulling (`render_mesh.wgsl`):** Renders the entire scene in 1–2 `drawIndirect` calls directly from the GPU storage page pool, with near-zero steady-state CPU↔GPU transfer (~592 B/frame uniforms) and zero WebGPU validation errors.
+- **Automated Hardware-WebGPU Benchmark & Autoresearch Harness (`bench/`):** Compares virtualized renders pixel-for-pixel against full-fidelity LOD-0 ground truth across 6 canonical viewpoints + an 8 MB 4G teleport stress test, measuring PSNR, masked PSNR, SSIM, interior crack pixels, WebGPU `timestamp-query` GPU pass timings, CPU time, steady-state bus bytes, active triangle %, VRAM, and wire bandwidth.
+- **Interactive Showcase Demo (`src/demo/`):** Explore multi-million-triangle sculpted assets with live telemetry, Micro-LOD Cluster colorization, LOD Depth Heatmap, Analytical Wireframe, Streaming Residency Pulse, Freeze LOD / Inspect Frustum mode, network throttling, and live split-screen Full-Fidelity Ground Truth comparison.
+
+---
+
+## Architecture & Documentation
+
+- **[NORTH_STAR.md](NORTH_STAR.md):** Exact problem statement, North Star vision, quantitative targets, and architectural principles.
+- **[ARCHITECTURE.md](ARCHITECTURE.md):** Full technical specification — watertight Cluster DAG proof, `.vgm` v1 binary file format, global 21-bit quantization, GPU pool & parent-before-child residency invariant, WGSL shaders, and long-tail subsystems.
+- **[EXPERIMENTS.md](EXPERIMENTS.md):** Empirical autoresearch hill-climbing journal tracking every optimization cycle, hypothesis, measured metric delta, and keep/revert decision.
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Node.js** 20+ (tested on Node 24)
+- **g++** with C++20 & OpenMP (to compile `tools/vgm-builder`)
+- A **WebGPU-enabled browser** (Chrome/Edge/Chromium with WebGPU enabled)
+
+### 1. Install Dependencies & Compile Hero Assets (~5 seconds)
+```bash
+npm install
+npm run build:assets
+```
+This compiles `tools/vgm-builder/vgm-builder` and generates two watertight multi-million-triangle `.vgm` assets in `assets/`:
+- `basalt_citadel.vgm` — **3,145,728 triangles**, 14+ LOD levels, 32 KB streaming pages
+- `obsidian_reliquary.vgm` — **2,359,296 triangles**, 14+ LOD levels, 32 KB streaming pages
+
+You can also compile any external Wavefront `.obj` mesh:
+```bash
+./tools/vgm-builder/vgm-builder --input path/to/mesh.obj --out assets/my_mesh.vgm
+```
+
+### 2. Build & Launch the Showcase Demo
+```bash
+npm run build:web
+npm run serve
+```
+Then open **`http://127.0.0.1:4173`** in a WebGPU-capable browser.
+
+For live frontend development with HMR:
+```bash
+# Terminal 1: streaming asset server
+npm run serve
+# Terminal 2: Vite dev server (proxies /api and /assets)
+npm run dev
+```
+
+### 3. Run the Automated Hardware-WebGPU Benchmark Suite
+```bash
+npm run bench
+```
+Results are saved to `bench/results/latest.json`, appended to `bench/results/history.json`, and 3-panel visual diff triptychs (`Virtualized | Full-Fidelity Reference | 10x Error Heatmap`) are generated in `bench/results/diff_*.png`.
+
+---
+
+## Repository Layout
+
+```
+webgpu-virtual-mesh/
+├── NORTH_STAR.md                 # Problem statement, North Star & quantitative targets
+├── ARCHITECTURE.md               # End-to-end design, DAG proof & .vgm v1 spec
+├── EXPERIMENTS.md                # Autoresearch hill-climbing journal
+├── tools/vgm-builder/            # Native C++20 + OpenMP offline Cluster DAG compiler
+│   ├── vgm_format.hpp            # Binary structs, 21-bit quantization, oct normals
+│   ├── mesh_gen.hpp              # Procedural 3M-tri sculpts + OBJ loader
+│   ├── meshlet_partition.hpp     # Compact Morton-seeded meshlet partitioner
+│   ├── cluster_dag.hpp           # Boundary-locked QEM DAG builder & page packer
+│   └── main.cpp                  # CLI entrypoint
+├── server/index.mjs              # Node HTTP byte-range & coalesced page server
+├── src/engine/                   # GPU-driven WebGPU virtualized geometry runtime
+│   ├── vgm-format.ts             # .vgm metadata & page directory parser
+│   ├── gpu-pool.ts               # Bounded GPU resident pool & dependency-safe LRU
+│   ├── streaming-manager.ts      # Prioritized coalesced/range async fetcher
+│   ├── feedback.ts               # Throttled double-buffered async GPU readback
+│   ├── renderer.ts               # Two-phase Hi-Z WebGPU compute + indirect renderer
+│   ├── math.ts                   # WebGPU projection, frustum extraction & orbit camera
+│   └── shaders/
+│       ├── cull_select.wgsl      # Two-phase DAG cut, frustum, cone & Hi-Z compute
+│       ├── hiz_build.wgsl        # Exact PoT conservative max-depth Hi-Z builder
+│       └── render_mesh.wgsl      # Vertex-pulling studio PBR & diagnostic modes
+├── src/demo/                     # Interactive WebGPU showcase app & split compare UI
+└── bench/                        # Playwright hardware-WebGPU perceptual & GPU harness
+```
+
+---
+
+## Keyboard Shortcuts (Demo)
+
+| Key | Action |
+| :--- | :--- |
+| `1` – `6` | Switch visualization modes (Studio PBR, Micro-LOD Clusters, LOD Depth, Wireframe, Stream Pulse, Normals) |
+| `F` | Toggle **Freeze LOD / Inspect Frustum** (orbit around the frozen micro-LOD cut) |
+| `Space` | Toggle cinematic auto-orbit flythrough |
+| `R` | Reset camera to hero viewpoint |

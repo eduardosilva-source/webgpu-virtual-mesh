@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>webgpu-virtual-mesh — Virtualized Micro-LOD Geometry for WebGPU</title>
+    <link rel="stylesheet" href="/src/demo/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="gpu-canvas"></canvas>
+
+      <!-- Interactive Split-Screen Reference Overlay (hidden until active) -->
+      <div id="compare-overlay" class="hidden">
+        <canvas id="compare-ref-canvas"></canvas>
+        <div id="compare-divider">
+          <div class="divider-handle">
+            <span>VIRTUALIZED</span>
+            <span class="divider-grip">||</span>
+            <span>FULL-FIDELITY REF</span>
+          </div>
+        </div>
+        <div id="compare-metrics-pill"></div>
+      </div>
+
+      <!-- Top-Left Title & Live Telemetry HUD -->
+      <header id="hud-top-left">
+        <div class="brand-row">
+          <div class="brand-dot"></div>
+          <h1>webgpu-virtual-mesh</h1>
+          <span id="gpu-badge" class="badge">WebGPU</span>
+        </div>
+        <p id="asset-subtitle" class="subtitle">Loading virtualized geometry...</p>
+
+        <div class="telemetry-grid">
+          <div class="metric-card">
+            <div class="metric-label">Rendered Triangles</div>
+            <div class="metric-value" id="m-tris">--</div>
+            <div class="metric-sub" id="m-tris-sub">--</div>
+            <div class="bar-track"><div class="bar-fill cyan" id="bar-tris"></div></div>
+          </div>
+
+          <div class="metric-card">
+            <div class="metric-label">GPU Resident Pool</div>
+            <div class="metric-value" id="m-vram">--</div>
+            <div class="metric-sub" id="m-vram-sub">--</div>
+            <div class="bar-track"><div class="bar-fill amber" id="bar-vram"></div></div>
+          </div>
+
+          <div class="metric-card">
+            <div class="metric-label">GPU / Frame Time</div>
+            <div class="metric-value" id="m-gpu">--</div>
+            <div class="metric-sub" id="m-gpu-sub">--</div>
+          </div>
+
+          <div class="metric-card">
+            <div class="metric-label">Streaming &amp; Bus</div>
+            <div class="metric-value" id="m-stream">--</div>
+            <div class="metric-sub" id="m-stream-sub">--</div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Bottom-Left Quick Mode Bar + Hints -->
+      <div id="hud-bottom-left">
+        <div class="vis-pills" id="vis-pills">
+          <button data-vis="0" class="active">1 · Studio PBR</button>
+          <button data-vis="1">2 · Micro-LOD Clusters</button>
+          <button data-vis="2">3 · LOD Depth</button>
+          <button data-vis="3">4 · Wireframe</button>
+          <button data-vis="4">5 · Stream Pulse</button>
+          <button data-vis="5">6 · Normals</button>
+        </div>
+        <div class="legend-row hidden" id="lod-legend">
+          <span class="leg"><i style="background:#3df0fa"></i>LOD 0 (Native)</span>
+          <span class="leg"><i style="background:#38e08f"></i>LOD 1</span>
+          <span class="leg"><i style="background:#ade63d"></i>LOD 2</span>
+          <span class="leg"><i style="background:#fac72e"></i>LOD 3</span>
+          <span class="leg"><i style="background:#fa732e"></i>LOD 4</span>
+          <span class="leg"><i style="background:#eb3361"></i>LOD 5+</span>
+        </div>
+        <div class="hint-line">
+          Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · <code>F</code> Freeze LOD · <code>Space</code> Auto-Orbit
+        </div>
+      </div>
+
+      <!-- Right Collapsible Controls Panel -->
+      <aside id="control-panel">
+        <div class="panel-header">
+          <span>Inspector</span>
+          <button id="btn-collapse" title="Toggle Inspector">−</button>
+        </div>
+        <div id="panel-body">
+          <section class="ctrl-section">
+            <label class="section-title">Hero Asset</label>
+            <select id="sel-asset"></select>
+          </section>
+
+          <section class="ctrl-section">
+            <label class="section-title">Camera Views</label>
+            <div class="preset-grid" id="camera-presets"></div>
+            <div class="row-gap">
+              <button id="btn-orbit" class="btn-secondary full">Auto-Orbit Flythrough</button>
+            </div>
+          </section>
+
+          <section class="ctrl-section">
+            <label class="section-title">
+              Screen-Space Error Threshold
+              <span class="val-readout" id="val-thresh">1.00 px</span>
+            </label>
+            <input type="range" id="rng-thresh" min="0.25" max="6.0" step="0.05" value="1.0" />
+
+            <label class="section-title" style="margin-top: 10px">
+              GPU Resident Pool Budget
+              <span class="val-readout" id="val-budget">24 MB</span>
+            </label>
+            <input type="range" id="rng-budget" min="4" max="64" step="2" value="24" />
+          </section>
+
+          <section class="ctrl-section">
+            <label class="section-title">GPU Pipeline &amp; Diagnostics</label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chk-freeze" />
+              <span>Freeze LOD / Inspect Frustum</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chk-frustum" checked />
+              <span>Frustum Culling (Compute)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chk-backface" checked />
+              <span>Normal-Cone Backface Culling</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chk-hiz" checked />
+              <span>Two-Phase Hi-Z Occlusion Culling</span>
+            </label>
+            <div class="row-gap" style="margin-top: 8px">
+              <button id="btn-compare" class="btn-accent full">Compare vs Full-Fidelity Ref</button>
+            </div>
+          </section>
+
+          <section class="ctrl-section">
+            <label class="section-title">Streaming Simulation</label>
+            <div class="two-col">
+              <select id="sel-transport">
+                <option value="coalesced">Coalesced Pages</option>
+                <option value="range">HTTP Byte-Range</option>
+              </select>
+              <select id="sel-throttle">
+                <option value="none">Unthrottled</option>
+                <option value="4g">Fast 4G (35ms / 25Mbps)</option>
+                <option value="3g">Slow 3G (120ms / 3Mbps)</option>
+              </select>
+            </div>
+            <div class="row-gap" style="margin-top: 8px">
+              <button id="btn-flush" class="btn-secondary full">Flush Pool &amp; Re-Stream Live</button>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <div id="error-banner" class="hidden"></div>
+    </div>
+
+    <script type="module" src="/src/demo/main.ts"></script>
+  </body>
+</html>

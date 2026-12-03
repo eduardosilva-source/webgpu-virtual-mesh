@@ -1,0 +1,24 @@
+{
+  "name": "webgpu-virtual-mesh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end virtualized micro-LOD geometry system for WebGPU",
+  "scripts": {
+    "build:compiler": "g++ -O3 -std=c++20 -fopenmp -Wall -Wextra tools/vgm-builder/main.cpp -o tools/vgm-builder/vgm-builder",
+    "build:assets": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset citadel --out assets/basalt_citadel.vgm && ./tools/vgm-builder/vgm-builder --preset reliquary --out assets/obsidian_reliquary.vgm",
+    "build:web": "vite build",
+    "dev": "vite",
+    "serve": "node server/index.mjs",
+    "typecheck": "tsc --noEmit",
+    "bench": "node bench/run-bench.mjs",
+    "check:trademarks": "! grep -rniIE '[n]anite|[u]nreal [e]ngine|\\b[u]e5\\b' --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=assets ."
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.60",
+    "playwright-core": "^1.52.0",
+    "pngjs": "^7.0.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
