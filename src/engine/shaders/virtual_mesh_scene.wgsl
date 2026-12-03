@@ -154,8 +154,8 @@ struct SceneSurface {
 // =========================================================================
 @group(0) @binding(0) var<uniform> u: SceneInstUniforms;
 // Hot/Cold split ClusterMeta in ONE storage buffer (zero extra bindings):
-//   Hot  [0 .. totalClusters * 5):  20B/cluster (parentSphere.xyzw + parentError -> 4x fewer cache lines!)
-//   Cold [totalClusters * 5 ..):    60B/cluster (cullSphere, ownSphere, ownError, cone, page, child, dataOff, counts, lod)
+//   Hot  [0 .. totalClusters * 6):  24B/cluster (parentSphere.xyzw + parentError + lodAndGroup)
+//   Cold [totalClusters * 6 ..):    56B/cluster (cullSphere, ownSphere, ownError, cone, page, child, dataOff, counts)
 @group(0) @binding(1) var<storage, read> clustersRaw: array<u32>;
 @group(0) @binding(2) var<storage, read> pageTable: array<u32>;
 @group(0) @binding(3) var<storage, read> instances: array<MeshInstance>;
@@ -170,10 +170,18 @@ var<workgroup> smInstHizMask: array<atomic<u32>, 4>;
 
 @group(1) @binding(0) var cHizTex: texture_2d<f32>;
 
-fn isGroupReady(gid: u32) -> bool {
+fn getGroupState(gid: u32) -> u32 {
   let base = u.params1.y;
-  let w = pageTable[base + (gid >> 5u)];
-  return ((w >> (gid & 31u)) & 1u) != 0u;
+  let w = pageTable[base + (gid >> 4u)];
+  return (w >> ((gid & 15u) * 2u)) & 3u;
+}
+
+fn isGroupReady(gid: u32) -> bool {
+  return (getGroupState(gid) & 1u) != 0u;
+}
+
+fn isForceRefine(gid: u32) -> bool {
+  return (getGroupState(gid) & 2u) != 0u;
 }
 
 fn transformSphereMat(sp: vec4<f32>, model: mat4x4<f32>, maxScale: f32) -> vec4<f32> {
@@ -475,13 +483,17 @@ fn cull_scene(
   let errorThreshold = u.cullCamPosAndThresh.w;
   let projScale = u.camPosAndProjScale.w;
 
-  // Hot 20B ClusterMeta read (4x fewer L2/DRAM cache lines for ~92%-culled threads!) + wave-uniform localCam!
-  let hotBase = cid * 5u;
+  // Hot 24B ClusterMeta read (parentSphere + parentError + lodAndGroup) + wave-uniform localCam!
+  let hotBase = cid * 6u;
   let psX = bitcast<f32>(clustersRaw[hotBase + 0u]);
   let psY = bitcast<f32>(clustersRaw[hotBase + 1u]);
   let psZ = bitcast<f32>(clustersRaw[hotBase + 2u]);
   let psW = bitcast<f32>(clustersRaw[hotBase + 3u]);
   let parentErrRaw = bitcast<f32>(clustersRaw[hotBase + 4u]);
+  let lodAndGroup = clustersRaw[hotBase + 5u];
+  let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
+  let ownLod = lodAndGroup & 0xFFu;
+  let hasBypass = (flags & 256u) != 0u;
   let parentSphere = vec4<f32>(psX, psY, psZ, psW);
   var parentErrPx: f32;
   if (parentErrRaw > 1e20) {
@@ -499,9 +511,11 @@ fn cull_scene(
     let wParentSphere = transformSphereMat(parentSphere, model, sc);
     parentErrPx = projectError(parentErrRaw * sc, wParentSphere, cullCamPos, projScale);
   }
-  if (parentErrPx <= errorThreshold) { return; }
+  if (parentErrPx <= errorThreshold) {
+    if (!hasBypass || !isForceRefine(ownGroupId)) { return; }
+  }
 
-  let coldBase = totalClusters * 5u + cid * 15u;
+  let coldBase = totalClusters * 6u + cid * 14u;
   var cl: ClusterMeta;
   cl.cullSphere = vec4<f32>(
     bitcast<f32>(clustersRaw[coldBase + 0u]),
@@ -523,18 +537,24 @@ fn cull_scene(
   cl.childGroupId = clustersRaw[coldBase + 11u];
   cl.clusterDataOff = clustersRaw[coldBase + 12u];
   cl.vertCountTriCnt = clustersRaw[coldBase + 13u];
-  cl.lodAndGroup = clustersRaw[coldBase + 14u];
+  cl.lodAndGroup = lodAndGroup;
   let pageId = cl.pageAndChildPage & 0xFFFFu;
   let slot = pageTable[pageId];
-  let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
-  let isReady = (slot != PAGE_NOT_RESIDENT) && isGroupReady(ownGroupId);
+  let ownGrpReady = isGroupReady(ownGroupId);
+  if (slot == PAGE_NOT_RESIDENT && ownGrpReady) {
+    // Ghost-bypassed ancestor group: all children are ready & forceRefine=1 -> delegates with 0 bytes in VRAM!
+    return;
+  }
+  let isReady = (slot != PAGE_NOT_RESIDENT) && ownGrpReady;
   let waitingHizWarmup = (flags & 32u) != 0u;
+  // Wait 1 frame for prev-frame Hi-Z pyramid so Frame 2 sees the complete Hi-Z-culled target cut
+  // (avoids f=1 requesting 300+ intermediate ancestor pages that ghost-bypass skips 10ms later on f=2!)
   if (!isReady && (isShadow || waitingHizWarmup)) { return; }
 
   let wOwnSphere = transformSphereMat(cl.ownSphere, model, sc);
   let ownErr = select(cl.ownError * sc, -1.0, cl.ownError < 0.0);
   let ownErrPx = projectError(ownErr, wOwnSphere, cullCamPos, projScale);
-  let wantsFiner = (cl.childGroupId != INVALID_GROUP) && (ownErrPx > errorThreshold);
+  let wantsFiner = (cl.childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(cl.childGroupId)));
 
   var isFallback = false;
   if (isReady) {
@@ -562,7 +582,8 @@ fn cull_scene(
   }
 
   if (!isReady) {
-    let prio = u32(clamp(parentErrPx * 1024.0, 1.0, 268435455.0));
+    // Bit 31 (0x80000000) marks direct target-cut draw demand so ghost-bypass never skips a drawn group!
+    let prio = u32(clamp(parentErrPx * 1024.0, 1.0, 268435455.0)) | 0x80000000u;
     let prev = atomicMax(&groupRequests[ownGroupId], prio);
     if (prev == 0u) {
       atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u);

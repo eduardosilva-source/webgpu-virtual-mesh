@@ -1,3 +1,4 @@
+import { DagResidencyState } from './dag-residency.ts';
 import type { IPagePool, PoolUploadStats } from './gpu-pool.ts';
 import { PAGE_NOT_RESIDENT, type VgmMetadata } from './vgm-format.ts';
 
@@ -54,12 +55,15 @@ export class SharedGpuPageArena {
   private slices: SharedGpuPagePoolSlice[] = [];
   private mutationVersion = 1;
 
-  // Coalesced single-IPC staging buffer for multi-page installs (4 MB -> 1 writeBuffer/frame!)
+  // Coalesced single-IPC staging buffer for multi-page installs (4 MB -> 1 writeBuffer/frame, zero-GC copy arrays!)
   private readonly stagingCapacityBytes = 4 * 1024 * 1024;
   private stagingGpuBuf: GPUBuffer;
   private stagingCpuU8: Uint8Array;
   private stagingOffset = 0;
-  private pendingCopies: Array<{ srcOff: number; dstOff: number; size: number }> = [];
+  private pendingCopySrc = new Int32Array(256);
+  private pendingCopyDst = new Int32Array(256);
+  private pendingCopySize = new Int32Array(256);
+  private pendingCopyCount = 0;
   private inInstallBatch = false;
 
   // Zero-GC O(1)-amortized lazy-sorted BatchVictimContext (dense size arrays + native Float64Array C++ sort!)
@@ -138,7 +142,7 @@ export class SharedGpuPageArena {
     this.batchBuilt = false;
     this.evictionsSinceBatchBuild = 0;
     this.stagingOffset = 0;
-    this.pendingCopies.length = 0;
+    this.pendingCopyCount = 0;
   }
 
   stagePageUpload(dstByteOff: number, payload: Uint8Array, alignedBytes: number): void {
@@ -148,16 +152,26 @@ export class SharedGpuPageArena {
       for (let pad = payload.byteLength; pad < alignedBytes; pad++) {
         this.stagingCpuU8[srcOff + pad] = 0;
       }
-      const n = this.pendingCopies.length;
+      const n = this.pendingCopyCount;
       if (n > 0) {
-        const prev = this.pendingCopies[n - 1];
-        if (prev.srcOff + prev.size === srcOff && prev.dstOff + prev.size === dstByteOff) {
-          prev.size += alignedBytes;
+        const last = n - 1;
+        const prevSize = this.pendingCopySize[last];
+        if (this.pendingCopySrc[last] + prevSize === srcOff && this.pendingCopyDst[last] + prevSize === dstByteOff) {
+          this.pendingCopySize[last] = prevSize + alignedBytes;
           this.stagingOffset += alignedBytes;
           return;
         }
       }
-      this.pendingCopies.push({ srcOff, dstOff: dstByteOff, size: alignedBytes });
+      if (n >= this.pendingCopySrc.length) {
+        const newCap = this.pendingCopySrc.length * 2;
+        const nSrc = new Int32Array(newCap); nSrc.set(this.pendingCopySrc); this.pendingCopySrc = nSrc;
+        const nDst = new Int32Array(newCap); nDst.set(this.pendingCopyDst); this.pendingCopyDst = nDst;
+        const nSz = new Int32Array(newCap); nSz.set(this.pendingCopySize); this.pendingCopySize = nSz;
+      }
+      this.pendingCopySrc[n] = srcOff;
+      this.pendingCopyDst[n] = dstByteOff;
+      this.pendingCopySize[n] = alignedBytes;
+      this.pendingCopyCount = n + 1;
       this.stagingOffset += alignedBytes;
       return;
     }
@@ -170,10 +184,11 @@ export class SharedGpuPageArena {
     );
   }
 
-  endInstallBatch(encoder: GPUCommandEncoder): number {
+  endInstallBatch(encoder: GPUCommandEncoder, uploadLoadFrames = true): number {
     this.inInstallBatch = false;
     this.batchBuilt = false;
-    if (this.pendingCopies.length > 0) {
+    const n = this.pendingCopyCount;
+    if (n > 0) {
       this.device.queue.writeBuffer(
         this.stagingGpuBuf,
         0,
@@ -181,14 +196,16 @@ export class SharedGpuPageArena {
         0,
         this.stagingOffset
       );
-      for (let i = 0; i < this.pendingCopies.length; i++) {
-        const c = this.pendingCopies[i];
-        encoder.copyBufferToBuffer(this.stagingGpuBuf, c.srcOff, this.sharedPoolBuffer, c.dstOff, c.size);
+      const srcs = this.pendingCopySrc;
+      const dsts = this.pendingCopyDst;
+      const sizes = this.pendingCopySize;
+      for (let i = 0; i < n; i++) {
+        encoder.copyBufferToBuffer(this.stagingGpuBuf, srcs[i], this.sharedPoolBuffer, dsts[i], sizes[i]);
       }
-      this.pendingCopies.length = 0;
+      this.pendingCopyCount = 0;
       this.stagingOffset = 0;
     }
-    return this.flushAllDirtyTables();
+    return this.flushAllDirtyTables(uploadLoadFrames);
   }
 
   createSlice(meta: VgmMetadata): SharedGpuPagePoolSlice {
@@ -409,12 +426,49 @@ export class SharedGpuPageArena {
     this.activeSorted = false;
     this.activePopulated = false;
 
+    // Fast skip hot-bypass marking when arena has ample free blocks (>= 4 MB free -> 0 CPU overhead during normal flight!)
+    let anyBypassActive = false;
+    if (this.freeBlocks < 1024) {
+      for (let si = 0; si < this.slices.length; si++) {
+        const sl = this.slices[si];
+        if (sl.dag.activeBypassCount > 0) {
+          anyBypassActive = true;
+          sl.dag.beginHotBypassMark();
+        }
+      }
+    }
+    if (anyBypassActive) {
+      for (let i = 0; i < entryLen; i++) {
+        const e = this.entries[i];
+        if (!e) continue;
+        const s = e.slice;
+        if (s.dag.activeBypassCount === 0) continue;
+        if (e.pinned || s.isProtected(e.pageId)) {
+          s.dag.markHotPageBypassAncestors(e.pageId);
+          continue;
+        }
+        const loadFrame = s.pageLoadFrame[e.pageId];
+        const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
+        const refFrame = s.lastFeedbackGpuFrame;
+        const lastUsed = s.pageLastUsedFrame[e.pageId];
+        const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+        const fromPrevCam =
+          this.lastCameraChangeFrame > 0 &&
+          loadFrame <= this.lastCameraChangeFrame &&
+          lastUsed <= this.lastCameraChangeFrame + 1;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) || age < (fromPrevCam ? 2 : 3)) {
+          s.dag.markHotPageBypassAncestors(e.pageId);
+        }
+      }
+    }
+
     for (let i = 0; i < entryLen; i++) {
       const e = this.entries[i];
       if (!e || e.pinned) continue;
       const s = e.slice;
       if (s.isProtected(e.pageId)) continue;
       if (!s.isPageEvictable(e.pageId)) continue;
+      if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
 
       const loadFrame = s.pageLoadFrame[e.pageId];
       const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
@@ -423,10 +477,15 @@ export class SharedGpuPageArena {
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
       const prio = s.pagePriority[e.pageId];
-      const stale = age >= 5;
+      const fromPrevCam =
+        this.lastCameraChangeFrame > 0 &&
+        loadFrame <= this.lastCameraChangeFrame &&
+        lastUsed <= this.lastCameraChangeFrame + 1;
+      const stale = fromPrevCam ? age >= 2 : age >= 3;
 
       if (stale) {
-        if (currentFrame > 16 && loadAge < 8) continue;
+        if (currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) continue;
+        if (!fromPrevCam && !s.dag.hasAnyReadyGroup(e.pageId)) continue;
         e.candStale = true;
         e.candAge = age;
         e.candPrio = prio;
@@ -445,7 +504,7 @@ export class SharedGpuPageArena {
           this.staleSizesSorted.push(nb);
         }
         bucket.push(e);
-      } else if (!this.batchInstallSettled && loadAge >= 12) {
+      } else if (!this.batchInstallSettled && loadAge >= 8) {
         e.candStale = false;
         e.candAge = age;
         e.candPrio = prio;
@@ -477,7 +536,13 @@ export class SharedGpuPageArena {
     const refFrame = s.lastFeedbackGpuFrame;
     const lastUsed = s.pageLastUsedFrame[e.pageId];
     const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-    if (age < 5 || (currentFrame > 16 && loadAge < 8)) return;
+    const fromPrevCam =
+      this.lastCameraChangeFrame > 0 &&
+      loadFrame <= this.lastCameraChangeFrame &&
+      lastUsed <= this.lastCameraChangeFrame + 1;
+    const minAge = fromPrevCam ? 2 : 3;
+    const minLoadAge = fromPrevCam ? 3 : 4;
+    if (age < minAge || (currentFrame > 16 && loadAge < minLoadAge)) return;
 
     e.candStale = true;
     e.candAge = age;
@@ -856,11 +921,48 @@ export class SharedGpuPageArena {
     peelQueue.length = 0;
     let hasStaleParent = false;
 
+    // Fast skip hot-bypass marking when arena has ample free blocks (>= 4 MB free -> 0 CPU overhead during normal flight!)
+    let anyBypassActive = false;
+    if (this.freeBlocks < 1024) {
+      for (let si = 0; si < this.slices.length; si++) {
+        const sl = this.slices[si];
+        if (sl.dag.activeBypassCount > 0) {
+          anyBypassActive = true;
+          sl.dag.beginHotBypassMark();
+        }
+      }
+    }
+    if (anyBypassActive) {
+      for (let i = 0; i < entryLen; i++) {
+        const e = this.entries[i];
+        if (!e) continue;
+        const s = e.slice;
+        if (s.dag.activeBypassCount === 0) continue;
+        if (e.pinned || s.isProtected(e.pageId)) {
+          s.dag.markHotPageBypassAncestors(e.pageId);
+          continue;
+        }
+        const loadFrame = s.pageLoadFrame[e.pageId];
+        const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
+        const refFrame = s.lastFeedbackGpuFrame;
+        const lastUsed = s.pageLastUsedFrame[e.pageId];
+        const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+        const fromPrevCam =
+          this.lastCameraChangeFrame > 0 &&
+          loadFrame <= this.lastCameraChangeFrame &&
+          lastUsed <= this.lastCameraChangeFrame + 1;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) || age < (fromPrevCam ? 3 : 4)) {
+          s.dag.markHotPageBypassAncestors(e.pageId);
+        }
+      }
+    }
+
     for (let i = 0; i < entryLen; i++) {
       const e = this.entries[i];
       if (!e || e.pinned) continue;
       const s = e.slice;
       if (s.isProtected(e.pageId)) continue;
+      if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
 
       const loadFrame = s.pageLoadFrame[e.pageId];
       const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
@@ -869,21 +971,25 @@ export class SharedGpuPageArena {
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
       const evictNow = s.pageReadyChildren[e.pageId] === 0;
-      if (age >= 6) {
-        if (currentFrame > 16 && loadAge < 10) continue;
-        const fromPrevCam =
-          this.lastCameraChangeFrame > 0 &&
-          loadFrame <= this.lastCameraChangeFrame &&
-          lastUsed <= this.lastCameraChangeFrame + 1;
+      const fromPrevCam =
+        this.lastCameraChangeFrame > 0 &&
+        loadFrame <= this.lastCameraChangeFrame &&
+        lastUsed <= this.lastCameraChangeFrame + 1;
+      // Admission stays strictly +1 frame stricter than eviction -> 0 drops guaranteed while
+      // unlocking previous-viewpoint pages in 3 frames (~30ms) instead of 6 frames (~60ms)!
+      if (fromPrevCam ? age >= 3 : age >= 4) {
+        if (currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) continue;
+        if (!fromPrevCam && !s.dag.hasAnyReadyGroup(e.pageId)) continue;
         if (evictNow) {
           this.staleMark[e.id] = 1;
           peelQueue.push(e);
         } else if (fromPrevCam && s.pageLod[e.pageId] <= 2) {
           // Peel localized stale parent subtrees (LOD 1..2) left over from a PREVIOUS camera viewpoint
+          // in 1 wave while preserving coarse LOD >= 3 revisit cache & guaranteeing 0 drops!
           this.staleMark[e.id] = 2;
           hasStaleParent = true;
         }
-      } else if (evictNow && !admitSettled && loadAge >= 14 && s.pageLod[e.pageId] === 0) {
+      } else if (evictNow && !admitSettled && loadAge >= 10 && s.pageLod[e.pageId] === 0) {
         // Zero-GC packed Float64 key: prio(28) * 256 + blocks(8) -> native V8 C++ sort!
         activePacked[activeCount++] = s.pagePriority[e.pageId] * 256 + (e.numBlocks & 255);
       }
@@ -1301,7 +1407,7 @@ export class SharedGpuPageArena {
       const refFrame = s.lastFeedbackGpuFrame;
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      if (age >= 5 || incomingPrio > s.pagePriority[e.pageId] * 3.0) {
+      if (age >= 3 || incomingPrio > s.pagePriority[e.pageId] * 3.0) {
         avail += e.numBlocks;
         if (avail >= needBlocks) return true;
       }
@@ -1309,10 +1415,10 @@ export class SharedGpuPageArena {
     return false;
   }
 
-  flushAllDirtyTables(): number {
+  flushAllDirtyTables(uploadLoadFrames = true): number {
     let bytes = 0;
     for (let i = 0; i < this.slices.length; i++) {
-      bytes += this.slices[i].flushDirtyTables();
+      bytes += this.slices[i].flushDirtyTables(uploadLoadFrames);
     }
     return bytes;
   }
@@ -1384,9 +1490,10 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   readonly peelPageGen: Uint32Array;
   readonly groupPageIds: Uint32Array;
 
+  readonly dag: DagResidencyState;
   readonly groupReady: Uint8Array;
   readonly groupReadyChildren: Uint32Array;
-  readonly tightPoolSettleFrames = 8;
+  readonly tightPoolSettleFrames = 4;
   readonly pageTableCombinedCpu: Uint32Array;
   readonly groupBitWords: Uint32Array;
 
@@ -1408,8 +1515,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   private dirtyTableMaxWord = -1;
   private dirtyLoadMin = 0x7fffffff;
   private dirtyLoadMax = -1;
-  private groupSeedScratch: number[] = [];
-  private groupQueueScratch: number[] = [];
+  private newlyInstalledPagesScratch: number[] = [];
 
   constructor(arena: SharedGpuPageArena, meta: VgmMetadata) {
     this.arena = arena;
@@ -1423,7 +1529,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     const totalPages = meta.header.totalPages;
     const totalGroups = meta.header.totalGroups;
     this.groupBitsWordOffset = totalPages;
-    this.groupBitWordsCount = Math.max(1, Math.ceil(totalGroups / 32));
+    this.groupBitWordsCount = Math.max(1, Math.ceil(totalGroups / 16));
 
     this.pageBlocks = new Uint16Array(totalPages);
     this.pageLod = new Uint8Array(totalPages);
@@ -1443,21 +1549,23 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.pagePriority = new Uint32Array(totalPages);
     this.pinned = new Uint8Array(totalPages);
     this.evictedAtCameraEpoch = new Uint32Array(totalPages);
-    this.pageReadyChildren = new Uint32Array(totalPages);
     this.peelPageRem = new Uint32Array(totalPages);
     this.peelPageGen = new Uint32Array(totalPages);
-    this.groupPageIds = new Uint32Array(totalGroups);
-    for (let g = 0; g < totalGroups; g++) {
-      this.groupPageIds[g] = meta.groups[g].pageId;
-    }
-
-    this.groupReady = new Uint8Array(totalGroups);
-    this.groupReadyChildren = new Uint32Array(totalGroups);
 
     const combinedTableWords = totalPages + this.groupBitWordsCount;
     this.pageTableCombinedCpu = new Uint32Array(combinedTableWords);
     this.pageTableCombinedCpu.fill(PAGE_NOT_RESIDENT, 0, totalPages);
     this.groupBitWords = this.pageTableCombinedCpu.subarray(this.groupBitsWordOffset);
+
+    this.dag = new DagResidencyState(meta, this.groupBitWords, (wordIdx) => {
+      const combinedIdx = this.groupBitsWordOffset + wordIdx;
+      if (combinedIdx < this.dirtyTableMinWord) this.dirtyTableMinWord = combinedIdx;
+      if (combinedIdx > this.dirtyTableMaxWord) this.dirtyTableMaxWord = combinedIdx;
+    });
+    this.groupReady = this.dag.groupReady;
+    this.groupReadyChildren = this.dag.groupReadyChildren;
+    this.pageReadyChildren = this.dag.pageReadyChildren;
+    this.groupPageIds = this.dag.groupPageIds;
 
     this.pageTableBuffer = this.device.createBuffer({
       label: `vgm-shared-pt-${meta.assetId}`,
@@ -1493,6 +1601,10 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     return groupId >= 0 && groupId < this.groupReady.length && this.groupReady[groupId] === 1;
   }
 
+  hasBypassGroups(): boolean {
+    return this.dag.activeBypassCount > 0;
+  }
+
   wasEvictedInCurrentEpoch(pageId: number): boolean {
     return this.evictedAtCameraEpoch[pageId] === this.arena.cameraEpoch;
   }
@@ -1517,87 +1629,21 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     if (pid > this.dirtyLoadMax) this.dirtyLoadMax = pid;
   }
 
-  private setGroupReadyBit(gid: number, ready: boolean): void {
-    const wordIdx = gid >>> 5;
-    const bit = 1 << (gid & 31);
-    const prev = this.groupBitWords[wordIdx];
-    const next = ready ? (prev | bit) >>> 0 : (prev & ~bit) >>> 0;
-    if (next !== prev) {
-      this.groupBitWords[wordIdx] = next;
-      const combinedIdx = this.groupBitsWordOffset + wordIdx;
-      if (combinedIdx < this.dirtyTableMinWord) this.dirtyTableMinWord = combinedIdx;
-      if (combinedIdx > this.dirtyTableMaxWord) this.dirtyTableMaxWord = combinedIdx;
-    }
-  }
-
-  private tryActivateGroupsFrom(seedGroups: number[]): void {
-    const queue = this.groupQueueScratch;
-    queue.length = seedGroups.length;
-    for (let i = 0; i < seedGroups.length; i++) queue[i] = seedGroups[i];
-    let head = 0;
-    while (head < queue.length) {
-      const gid = queue[head++];
-      if (this.groupReady[gid] === 1) continue;
-      const g = this.meta.groups[gid];
-      if (!this.isResident(g.pageId)) continue;
-      let allParentsReady = true;
-      for (let i = 0; i < g.parentGroups.length; i++) {
-        if (this.groupReady[g.parentGroups[i]] !== 1) {
-          allParentsReady = false;
-          break;
-        }
-      }
-      if (!allParentsReady) continue;
-
-      this.groupReady[gid] = 1;
-      this.setGroupReadyBit(gid, true);
-      for (let i = 0; i < g.parentGroups.length; i++) {
-        const pg = g.parentGroups[i];
-        this.groupReadyChildren[pg]++;
-        this.pageReadyChildren[this.groupPageIds[pg]]++;
-      }
-      for (let i = 0; i < g.childGroups.length; i++) {
-        const cg = g.childGroups[i];
-        if (this.groupReady[cg] === 0 && this.isResident(this.meta.groups[cg].pageId)) {
-          queue.push(cg);
-        }
-      }
-    }
-    queue.length = 0;
-  }
-
-  private deactivatePageGroups(pid: number, notifyUnlockedParents = false): void {
-    const grps = this.meta.pages[pid].groups;
-    for (let i = 0; i < grps.length; i++) {
-      const gid = grps[i];
-      if (this.groupReady[gid] === 1) {
-        this.groupReady[gid] = 0;
-        this.setGroupReadyBit(gid, false);
-        const parents = this.meta.groups[gid].parentGroups;
-        for (let k = 0; k < parents.length; k++) {
-          const pg = parents[k];
-          if (this.groupReadyChildren[pg] > 0) {
-            this.groupReadyChildren[pg]--;
-            const ppid = this.groupPageIds[pg];
-            if (this.pageReadyChildren[ppid] > 0) {
-              this.pageReadyChildren[ppid]--;
-            }
-            if (notifyUnlockedParents && this.pageReadyChildren[ppid] === 0 && this.pinned[ppid] === 0) {
-              const pe = this.pageToEntry[ppid];
-              if (pe && !pe.pinned) {
-                this.arena.onParentBecameEvictable(pe);
-              }
-            }
+  onGlobalEvict(entry: ResidentEntry, cameraEpoch: number): void {
+    const pid = entry.pageId;
+    this.pageToEntry[pid] = null;
+    this.dag.onPageEvicted(
+      pid,
+      (p) => this.pageToEntry[p] !== null,
+      (ppid) => {
+        if (this.pinned[ppid] === 0) {
+          const pe = this.pageToEntry[ppid];
+          if (pe && !pe.pinned) {
+            this.arena.onParentBecameEvictable(pe);
           }
         }
       }
-    }
-  }
-
-  onGlobalEvict(entry: ResidentEntry, cameraEpoch: number): void {
-    const pid = entry.pageId;
-    this.deactivatePageGroups(pid, true);
-    this.pageToEntry[pid] = null;
+    );
     this.pageLastUsedFrame[pid] = 0;
     this.pageLoadFrame[pid] = 0;
     this.pagePriority[pid] = 0;
@@ -1707,8 +1753,8 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     let pagesEvicted = 0;
     let pagesRejected = 0;
     let rejectedPageIds: number[] | undefined;
-    const newlyResidentGroupSeeds = this.groupSeedScratch;
-    newlyResidentGroupSeeds.length = 0;
+    const newlyInstalledPages = this.newlyInstalledPagesScratch;
+    newlyInstalledPages.length = 0;
     // Exact per-block-size failure memo so a failed 5-block alloc NEVER falsely rejects a 4-block page!
     let failedPrioByBlocks: Map<number, number> | null = null;
 
@@ -1776,31 +1822,12 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.arena.stagePageUpload(dstByteOff, item.payload, alignedBytes);
       bytesUploaded += alignedBytes;
       pagesInstalled++;
-
-      const grps = this.meta.pages[pid].groups;
-      for (let k = 0; k < grps.length; k++) {
-        newlyResidentGroupSeeds.push(grps[k]);
-      }
+      newlyInstalledPages.push(pid);
     }
 
-    if (newlyResidentGroupSeeds.length > 0) {
-      // Pages arrive sorted coarse-to-fine; skip O(K log K) sort when lodLevels are already monotonic descending!
-      let outOfOrder = false;
-      const grpsMeta = this.meta.groups;
-      let prevLod = grpsMeta[newlyResidentGroupSeeds[0]].lodLevel;
-      for (let i = 1; i < newlyResidentGroupSeeds.length; i++) {
-        const l = grpsMeta[newlyResidentGroupSeeds[i]].lodLevel;
-        if (l > prevLod) {
-          outOfOrder = true;
-          break;
-        }
-        prevLod = l;
-      }
-      if (outOfOrder) {
-        newlyResidentGroupSeeds.sort((a, b) => grpsMeta[b].lodLevel - grpsMeta[a].lodLevel);
-      }
-      this.tryActivateGroupsFrom(newlyResidentGroupSeeds);
-      newlyResidentGroupSeeds.length = 0;
+    if (newlyInstalledPages.length > 0) {
+      this.dag.onPagesInstalled(newlyInstalledPages, (p) => this.pageToEntry[p] !== null);
+      newlyInstalledPages.length = 0;
     }
 
     // When inside a multi-asset frame batch, defer dirty table flushing to ONE endInstallBatch() call!
@@ -1811,7 +1838,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     return { bytesUploaded, pagesInstalled, pagesEvicted, pagesRejected, rejectedPageIds };
   }
 
-  flushDirtyTables(): number {
+  flushDirtyTables(uploadLoadFrames = true): number {
     let bytesUploaded = 0;
     if (this.dirtyTableMinWord <= this.dirtyTableMaxWord) {
       const startW = this.dirtyTableMinWord;
@@ -1827,7 +1854,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.dirtyTableMinWord = 0x7fffffff;
       this.dirtyTableMaxWord = -1;
     }
-    if (this.dirtyLoadMin <= this.dirtyLoadMax) {
+    if (uploadLoadFrames && this.dirtyLoadMin <= this.dirtyLoadMax) {
       const startP = this.dirtyLoadMin;
       const countP = this.dirtyLoadMax - startP + 1;
       this.device.queue.writeBuffer(
@@ -1866,19 +1893,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.totalEvictions = 0;
     this.totalInstalls = this.residentPageCount;
 
-    this.groupReady.fill(0);
-    this.groupReadyChildren.fill(0);
-    this.pageReadyChildren.fill(0);
-    this.groupBitWords.fill(0);
-
-    const rootSeeds: number[] = [];
-    for (let r = 0; r < this.meta.header.rootPageCount; r++) {
-      const sortedGrps = [...this.meta.pages[r].groups].sort(
-        (a, b) => this.meta.groups[b].lodLevel - this.meta.groups[a].lodLevel
-      );
-      for (const g of sortedGrps) rootSeeds.push(g);
-    }
-    this.tryActivateGroupsFrom(rootSeeds);
+    const rootPageIds: number[] = [];
+    for (let r = 0; r < this.meta.header.rootPageCount; r++) rootPageIds.push(r);
+    this.dag.reset(rootPageIds, (p) => this.pageToEntry[p] !== null);
 
     for (let pid = 0; pid < totalPages; pid++) {
       const e = this.pageToEntry[pid];

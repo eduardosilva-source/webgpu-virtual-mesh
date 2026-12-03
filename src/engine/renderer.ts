@@ -994,6 +994,7 @@ export class VirtualMeshRenderer {
     if (this.settings.enablePrefetchFrustum) flags |= 8;
     if (this.settings.enableOcclusionCulling && !referenceMode && !useFrozen) flags |= 16;
     if (usePrevHiZ && (flags & 16) !== 0) flags |= 32;
+    if (!referenceMode && pool.hasBypassGroups()) flags |= 64;
 
     u32[152] = this.frameIndex;
     u32[153] = this.settings.visMode;

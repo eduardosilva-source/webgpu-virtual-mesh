@@ -885,9 +885,11 @@ async function sendCompressedIfAccepted(req, res, payloadBuf, contentType, extra
 
   let wireBuf = payloadBuf;
   if (allowCompress && zstdAsync && acceptEnc.includes('zstd')) {
-    wireBuf = await zstdAsync(payloadBuf, {
-      params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 },
-    });
+    const zParams = { [zlib.constants.ZSTD_c_compressionLevel]: 3 };
+    if (payloadBuf.length >= 256 * 1024 && zlib.constants.ZSTD_c_nbWorkers !== undefined) {
+      zParams[zlib.constants.ZSTD_c_nbWorkers] = 2;
+    }
+    wireBuf = await zstdAsync(payloadBuf, { params: zParams });
     headers['Content-Encoding'] = 'zstd';
   } else if (allowCompress && acceptEnc.includes('br')) {
     wireBuf = await brotliAsync(payloadBuf, {

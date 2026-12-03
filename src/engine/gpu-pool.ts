@@ -1,3 +1,4 @@
+import { DagResidencyState } from './dag-residency.ts';
 import { PAGE_NOT_RESIDENT, type VgmMetadata } from './vgm-format.ts';
 
 export interface PoolUploadStats {
@@ -13,6 +14,7 @@ export interface IPagePool {
   readonly maxPageBytes: number;
   readonly pageStrideWords: number;
   readonly maxSlots: number;
+  readonly tightPoolSettleFrames?: number;
   readonly budgetBytes: number;
   readonly groupBitsWordOffset: number;
   readonly groupBitWordsCount: number;
@@ -22,6 +24,8 @@ export interface IPagePool {
 
   isResident(pageId: number): boolean;
   isGroupReady(groupId: number): boolean;
+  hasBypassGroups(): boolean;
+  wasEvictedInCurrentEpoch?(pageId: number): boolean;
   notifyCameraOrLodChanged(currentFrame?: number): void;
   hasFreeSlots(): boolean;
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void;
@@ -87,7 +91,8 @@ export class GpuPagePool implements IPagePool {
   private lastCameraChangeFrame = 0;
   private lastObservedFrame = 0;
 
-  // Per-group watertight residency state
+  // Per-group watertight residency state (2-bit Ghost-Ancestor DAG!)
+  readonly dag: DagResidencyState;
   readonly groupReady: Uint8Array;
   readonly groupReadyChildren: Uint32Array;
   readonly groupBitWords: Uint32Array;
@@ -101,8 +106,6 @@ export class GpuPagePool implements IPagePool {
 
   private dirtyPageIds: number[] = [];
   private dirtyPageMark: Uint8Array;
-  private dirtyBitWordIds: number[] = [];
-  private dirtyBitWordMark: Uint8Array;
   private scratchU32 = new Uint32Array(1);
 
   // Zero-GC scratch buffers for bottom-up multi-level stale DAG subtree admission peel
@@ -111,7 +114,7 @@ export class GpuPagePool implements IPagePool {
   private peelGroupGen: Uint32Array;
   private peelGen = 1;
   private peelQueue: number[] = [];
-  readonly tightPoolSettleFrames = 7;
+  readonly tightPoolSettleFrames = 4;
 
   private stagingBuffer: GPUBuffer;
   private readonly stagingCapacityBytes: number;
@@ -138,8 +141,9 @@ export class GpuPagePool implements IPagePool {
 
     const totalPages = meta.header.totalPages;
     const totalGroups = meta.header.totalGroups;
+    this.dag = new DagResidencyState(meta);
     this.groupBitsWordOffset = totalPages;
-    this.groupBitWordsCount = Math.max(1, Math.ceil(totalGroups / 32));
+    this.groupBitWordsCount = this.dag.groupBitWordsCount;
 
     this.pageToSlot = new Int32Array(totalPages).fill(-1);
     this.slotToPage = new Int32Array(this.maxSlots).fill(-1);
@@ -149,12 +153,11 @@ export class GpuPagePool implements IPagePool {
     this.pinned = new Uint8Array(totalPages);
     this.evictedAtCameraEpoch = new Uint32Array(totalPages);
 
-    this.groupReady = new Uint8Array(totalGroups);
-    this.groupReadyChildren = new Uint32Array(totalGroups);
-    this.groupBitWords = new Uint32Array(this.groupBitWordsCount);
+    this.groupReady = this.dag.groupReady;
+    this.groupReadyChildren = this.dag.groupReadyChildren;
+    this.groupBitWords = this.dag.groupBitWords;
 
     this.dirtyPageMark = new Uint8Array(totalPages);
-    this.dirtyBitWordMark = new Uint8Array(this.groupBitWordsCount);
     this.peelPageState = new Uint8Array(totalPages);
     this.peelRemChildren = new Uint32Array(totalGroups);
     this.peelGroupGen = new Uint32Array(totalGroups);
@@ -215,6 +218,14 @@ export class GpuPagePool implements IPagePool {
     return groupId >= 0 && groupId < this.groupReady.length && this.groupReady[groupId] !== 0;
   }
 
+  hasBypassGroups(): boolean {
+    return this.dag.activeBypassCount > 0;
+  }
+
+  wasEvictedInCurrentEpoch(pageId: number): boolean {
+    return pageId >= 0 && pageId < this.evictedAtCameraEpoch.length && this.evictedAtCameraEpoch[pageId] === this.cameraEpoch;
+  }
+
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void {
     this.lastObservedFrame = Math.max(this.lastObservedFrame, feedbackFrame);
     this.lastFeedbackGpuFrame = Math.max(this.lastFeedbackGpuFrame, feedbackFrame);
@@ -234,72 +245,12 @@ export class GpuPagePool implements IPagePool {
     }
   }
 
-  private markBitWordDirty(wordIdx: number): void {
-    if (!this.dirtyBitWordMark[wordIdx]) {
-      this.dirtyBitWordMark[wordIdx] = 1;
-      this.dirtyBitWordIds.push(wordIdx);
-    }
-  }
-
-  private setGroupReadyBit(gid: number, ready: boolean): void {
-    const wordIdx = gid >>> 5;
-    const bit = 1 << (gid & 31);
-    if (ready) {
-      this.groupBitWords[wordIdx] = (this.groupBitWords[wordIdx] | bit) >>> 0;
-    } else {
-      this.groupBitWords[wordIdx] = (this.groupBitWords[wordIdx] & ~bit) >>> 0;
-    }
-    this.markBitWordDirty(wordIdx);
-  }
-
-  /**
-   * Activate `startGroupId` and cascade down to any already-resident child groups whose
-   * 1-2 parent groups are now all ready. Strictly preserves 100% watertightness!
-   */
-  private tryActivateGroupsFrom(seedGroups: number[]): void {
-    const queue = [...seedGroups];
-    let head = 0;
-    while (head < queue.length) {
-      const gid = queue[head++];
-      if (this.groupReady[gid]) continue;
-      const g = this.meta.groups[gid];
-      if (!this.isResident(g.pageId)) continue;
-
-      let parentsOk = true;
-      for (let i = 0; i < g.parentGroups.length; i++) {
-        if (!this.groupReady[g.parentGroups[i]]) {
-          parentsOk = false;
-          break;
-        }
-      }
-      if (!parentsOk) continue;
-
-      this.groupReady[gid] = 1;
-      this.setGroupReadyBit(gid, true);
-      for (let i = 0; i < g.parentGroups.length; i++) {
-        this.groupReadyChildren[g.parentGroups[i]]++;
-      }
-
-      // Check if any already-resident child groups can now activate too
-      for (let i = 0; i < g.childGroups.length; i++) {
-        const cg = g.childGroups[i];
-        if (!this.groupReady[cg] && this.isResident(this.meta.groups[cg].pageId)) {
-          queue.push(cg);
-        }
-      }
-    }
-  }
-
   /**
    * Check whether a page has zero active child groups depending on any of its groups.
    */
   private isPageEvictable(pid: number): boolean {
     if (this.pinned[pid]) return false;
-    const grps = this.meta.pages[pid].groups;
-    for (let i = 0; i < grps.length; i++) {
-      if (this.groupReadyChildren[grps[i]] > 0) return false;
-    }
-    return true;
+    return this.dag.pageReadyChildren[pid] === 0;
   }
 
   notifyCameraOrLodChanged(currentFrame?: number): void {
@@ -348,15 +299,39 @@ export class GpuPagePool implements IPagePool {
     let hasStaleParent = false;
     const touchedStalePages: number[] = [];
 
+    // Pre-mark any ghost-bypassed ancestors that currently cover HOT/protected pages so
+    // evicting an occluded sibling never collapses a hot bypassed subtree!
+    const checkHotBypass = this.dag.activeBypassCount > 0;
+    if (checkHotBypass) {
+      this.dag.beginHotBypassMark();
+      for (let slot = 0; slot < this.maxSlots; slot++) {
+        const pid = this.slotToPage[slot];
+        if (pid < 0) continue;
+        if (this.pinned[pid] || protectedResidentPages?.has(pid)) {
+          this.dag.markHotPageBypassAncestors(pid);
+          continue;
+        }
+        const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
+        const lastUsed = this.pageLastUsedFrame[pid];
+        const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+        const fromPrevCam =
+          this.lastCameraChangeFrame > 0 &&
+          this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
+          lastUsed <= this.lastCameraChangeFrame + 1;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) || age < (fromPrevCam ? 3 : 4)) {
+          this.dag.markHotPageBypassAncestors(pid);
+        }
+      }
+    }
+
     for (let slot = 0; slot < this.maxSlots; slot++) {
       const pid = this.slotToPage[slot];
       if (pid < 0) continue;
       if (this.pinned[pid]) continue;
       if (protectedResidentPages?.has(pid)) continue;
+      if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
 
       const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
-      if (currentFrame > 16 && loadAge < 6) continue;
-
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
       const evictNow = this.isPageEvictable(pid);
@@ -364,23 +339,26 @@ export class GpuPagePool implements IPagePool {
         this.lastCameraChangeFrame > 0 &&
         this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
         lastUsed <= this.lastCameraChangeFrame + 1;
-      if (age >= 4) {
+      if (currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) continue;
+      // Never treat a newly downloaded same-camera page that hasn't activated yet (waiting for siblings
+      // to complete a ghost-bypassed ancestor!) as stale-evictable during admission -> 0 drops!
+      if (!fromPrevCam && !this.dag.hasAnyReadyGroup(pid)) continue;
+      if (fromPrevCam ? age >= 4 : age >= 5) {
         if (evictNow) {
-          // Never speculatively book a current-camera lod>0 ancestor slot while its children are in-flight!
-          if (this.meta.pages[pid].lodLevel === 0 || fromPrevCam || alreadyCommittedCount === 0) {
-            staleEvictable++;
-            peelState[pid] = 1;
-            peelQueue.push(pid);
-            touchedStalePages.push(pid);
-          }
+          // StreamingManager already protects direct parent pages of all in-flight/ready pages,
+          // so any non-protected evictNow stale page is 100% safe to reclaim in parallel (eliminates 9-hop tail trickles!)
+          staleEvictable++;
+          peelState[pid] = 1;
+          peelQueue.push(pid);
+          touchedStalePages.push(pid);
         } else if (fromPrevCam && this.meta.pages[pid].lodLevel <= 2) {
           // Peel localized stale parent subtrees (LOD 1..2) left over from a PREVIOUS camera viewpoint
-          // in 1 wave; never speculatively peel shared coarse LOD >= 3 roots!
+          // in 1 wave while preserving coarse LOD >= 3 revisit cache & guaranteeing 0 drops!
           peelState[pid] = 2;
           hasStaleParent = true;
           touchedStalePages.push(pid);
         }
-      } else if (evictNow && !admitSettled && loadAge >= 12 && this.meta.pages[pid].lodLevel === 0) {
+      } else if (evictNow && !admitSettled && loadAge >= 9 && this.meta.pages[pid].lodLevel === 0) {
         activeEvictablePrios.push(this.pagePriority[pid]);
       }
     }
@@ -513,27 +491,61 @@ export class GpuPagePool implements IPagePool {
     // Allow already-admitted 4G waves to complete active priority swaps cleanly even after admitSettled (> 24f)!
     const installSettled = currentFrame - this.lastCameraChangeFrame > 120;
 
+    // Protect siblings under any ghost-bypassed ancestor that still covers a HOT page (strict subset of admission hot set!)
+    const checkHotBypass = this.dag.activeBypassCount > 0;
+    if (checkHotBypass) {
+      this.dag.beginHotBypassMark();
+      for (let slot = 0; slot < this.maxSlots; slot++) {
+        const pid = this.slotToPage[slot];
+        if (pid < 0) continue;
+        if (this.pinned[pid] || protectedPages.has(pid)) {
+          this.dag.markHotPageBypassAncestors(pid);
+          continue;
+        }
+        const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
+        const lastUsed = this.pageLastUsedFrame[pid];
+        const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+        const fromPrevCam =
+          this.lastCameraChangeFrame > 0 &&
+          this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
+          lastUsed <= this.lastCameraChangeFrame + 1;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 2 : 3)) || age < (fromPrevCam ? 2 : 3)) {
+          this.dag.markHotPageBypassAncestors(pid);
+        }
+      }
+    }
+
     for (let slot = 0; slot < this.maxSlots; slot++) {
       const pid = this.slotToPage[slot];
       if (pid < 0) continue;
       if (protectedPages.has(pid)) continue;
       if (!this.isPageEvictable(pid)) continue;
+      if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
 
       const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+      const fromPrevCam =
+        this.lastCameraChangeFrame > 0 &&
+        this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
+        lastUsed <= this.lastCameraChangeFrame + 1;
 
-      // Never evict a page before 3-slot async GPU feedback has had a chance to observe it (4 frames)
-      if (currentFrame > 16 && loadAge < 4) {
+      // Never evict a page before 3-slot async GPU feedback has observed it (strictly looser than admission -> 0 drops!)
+      if (currentFrame > 16 && loadAge < (fromPrevCam ? 2 : 3)) {
         continue;
       }
-      if (age < 3 && (installSettled || loadAge < 8 || incomingPrio <= 0 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
+      // Same-camera page still waiting for siblings to activate a ghost-bypassed parent (never rendered yet!)
+      if (!fromPrevCam && !this.dag.hasAnyReadyGroup(pid)) {
+        continue;
+      }
+      const staleAge = fromPrevCam ? 2 : 3;
+      if (age < staleAge && (installSettled || loadAge < 7 || incomingPrio <= 0 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
         continue;
       }
 
       // Strongly evict off-screen/occluded stale pages first (oldest first);
       // only touch active on-screen pages during active motion/settling when incoming error dominates >= 3x!
-      const activePenalty = age < 3 ? 1e11 + this.pagePriority[pid] : 0;
+      const activePenalty = age < staleAge ? 1e11 + this.pagePriority[pid] : 0;
       const score = lastUsed + activePenalty;
       if (score < bestScore) {
         bestScore = score;
@@ -542,22 +554,6 @@ export class GpuPagePool implements IPagePool {
     }
 
     if (bestPage < 0) return -1;
-
-    // Deactivate all ready groups residing in `bestPage` cleanly before reclaiming its slot
-    const grps = this.meta.pages[bestPage].groups;
-    for (let i = 0; i < grps.length; i++) {
-      const gid = grps[i];
-      if (this.groupReady[gid]) {
-        this.groupReady[gid] = 0;
-        this.setGroupReadyBit(gid, false);
-        const pGroups = this.meta.groups[gid].parentGroups;
-        for (let k = 0; k < pGroups.length; k++) {
-          if (this.groupReadyChildren[pGroups[k]] > 0) {
-            this.groupReadyChildren[pGroups[k]]--;
-          }
-        }
-      }
-    }
 
     const slot = this.pageToSlot[bestPage];
     this.pageToSlot[bestPage] = -1;
@@ -568,6 +564,9 @@ export class GpuPagePool implements IPagePool {
     this.residentGeometryBytes -= this.meta.pages[bestPage].decodedByteSize;
     this.totalEvictions++;
     this.markPageDirty(bestPage);
+
+    // Deactivate all ready groups residing in `bestPage` (+ any bypassed ancestors that depended on them!)
+    this.dag.onPageEvicted(bestPage, (p) => this.pageToSlot[p] >= 0);
 
     return slot;
   }
@@ -648,18 +647,9 @@ export class GpuPagePool implements IPagePool {
       newlyInstalledPages.push(pid);
     }
 
-    // Activate any groups inside newly installed pages whose 1-2 parent groups are ready!
+    // Activate any groups inside newly installed pages (+ ghost-bypassed ancestors whose children are now covered!)
     if (!skipGroupActivation && newlyInstalledPages.length > 0) {
-      const seedGroups: number[] = [];
-      for (const pid of newlyInstalledPages) {
-        const grps = this.meta.pages[pid].groups;
-        // Sort descending by lodLevel so coarser groups inside Root Page 0 activate before finer ones
-        const sortedGrps = [...grps].sort(
-          (a, b) => this.meta.groups[b].lodLevel - this.meta.groups[a].lodLevel
-        );
-        for (const g of sortedGrps) seedGroups.push(g);
-      }
-      this.tryActivateGroupsFrom(seedGroups);
+      this.dag.onPagesInstalled(newlyInstalledPages, (p) => this.pageToSlot[p] >= 0);
     }
 
     let bytesUploaded = 0;
@@ -740,16 +730,17 @@ export class GpuPagePool implements IPagePool {
       this.dirtyPageIds.length = 0;
     }
 
-    // 3. Upload ONLY dirty groupReady bitfield words (typically 4-64 bytes!)
-    if (this.dirtyBitWordIds.length > 0) {
-      this.dirtyBitWordIds.sort((a, b) => a - b);
+    // 3. Upload ONLY dirty 2-bit groupReady/groupForceRefine bitfield words (typically 4-64 bytes!)
+    const dirtyBits = this.dag.dirtyBitWordIds;
+    if (dirtyBits.length > 0) {
+      dirtyBits.sort((a, b) => a - b);
       let i = 0;
-      while (i < this.dirtyBitWordIds.length) {
-        const startW = this.dirtyBitWordIds[i];
+      while (i < dirtyBits.length) {
+        const startW = dirtyBits[i];
         let endW = startW;
-        while (i + 1 < this.dirtyBitWordIds.length && this.dirtyBitWordIds[i + 1] === endW + 1) {
+        while (i + 1 < dirtyBits.length && dirtyBits[i + 1] === endW + 1) {
           i++;
-          endW = this.dirtyBitWordIds[i];
+          endW = dirtyBits[i];
         }
         const count = endW - startW + 1;
         const dstByteOff = (this.groupBitsWordOffset + startW) * 4;
@@ -763,8 +754,7 @@ export class GpuPagePool implements IPagePool {
         bytesUploaded += count * 4;
         i++;
       }
-      for (const w of this.dirtyBitWordIds) this.dirtyBitWordMark[w] = 0;
-      this.dirtyBitWordIds.length = 0;
+      this.dag.clearDirtyBitWords();
     }
 
     return { bytesUploaded, pagesInstalled: uploads.length, pagesEvicted, pagesRejected, rejectedPageIds };
@@ -795,25 +785,12 @@ export class GpuPagePool implements IPagePool {
     this.totalEvictions = 0;
     this.totalInstalls = this.residentPageCount;
 
-    // Rebuild groupReady cleanly from pinned root page(s)
-    this.groupReady.fill(0);
-    this.groupReadyChildren.fill(0);
-    this.groupBitWords.fill(0);
+    // Rebuild 2-bit DAG residency cleanly from pinned root page(s)
     this.dirtyPageMark.fill(0);
     this.dirtyPageIds.length = 0;
-    this.dirtyBitWordMark.fill(0);
-    this.dirtyBitWordIds.length = 0;
-
-    const rootSeeds: number[] = [];
-    for (let r = 0; r < this.meta.header.rootPageCount; r++) {
-      const sortedGrps = [...this.meta.pages[r].groups].sort(
-        (a, b) => this.meta.groups[b].lodLevel - this.meta.groups[a].lodLevel
-      );
-      for (const g of sortedGrps) rootSeeds.push(g);
-    }
-    this.tryActivateGroupsFrom(rootSeeds);
-    this.dirtyBitWordMark.fill(0);
-    this.dirtyBitWordIds.length = 0;
+    const rootPageIds: number[] = [];
+    for (let r = 0; r < this.meta.header.rootPageCount; r++) rootPageIds.push(r);
+    this.dag.reset(rootPageIds, (p) => this.pageToSlot[p] >= 0);
 
     // Upload clean combined table once
     const combined = new Uint32Array(totalPages + this.groupBitWordsCount);

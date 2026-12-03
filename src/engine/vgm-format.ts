@@ -80,10 +80,51 @@ export interface VgmMetadata {
   clusterMetaBytes: Uint8Array;
   pages: PageDirEntry[];
   groups: GroupDirEntry[];
+  /** 1 iff every cluster in group g refines to a child group (non-root, non-leaf -> safe for ghost bypass!). */
+  groupCanBypass: Uint8Array;
   rootPagesData: Map<number, Uint8Array>;
   lod0PageIds: number[];
   initialBytesDownloaded: number;
   initialWireBytes: number;
+}
+
+function computeGroupCanBypass(
+  header: VgmHeader,
+  clusterMetaBytes: Uint8Array,
+  groups: GroupDirEntry[]
+): Uint8Array {
+  const G = header.totalGroups;
+  const N = header.totalClusters;
+  const rootP = header.rootPageCount;
+  const cmU32 = new Uint32Array(
+    clusterMetaBytes.buffer,
+    clusterMetaBytes.byteOffset,
+    clusterMetaBytes.byteLength >>> 2
+  );
+  const hasLeaf = new Uint8Array(G);
+  const hasChild = new Uint8Array(G);
+  for (let c = 0; c < N; c++) {
+    const base = c * 20;
+    const chG = cmU32[base + 16];
+    const ownG = cmU32[base + 19] >>> 8;
+    if (ownG < G) {
+      if (chG === INVALID_GROUP) hasLeaf[ownG] = 1;
+      else hasChild[ownG] = 1;
+    }
+  }
+  const canBypass = new Uint8Array(G);
+  for (let g = 0; g < G; g++) {
+    if (
+      hasChild[g] &&
+      !hasLeaf[g] &&
+      groups[g].pageId >= rootP &&
+      groups[g].childGroups.length > 0 &&
+      groups[g].parentGroups.length > 0
+    ) {
+      canBypass[g] = 1;
+    }
+  }
+  return canBypass;
 }
 
 function parseHeaderAt(dv: DataView, base: number): VgmHeader {
@@ -337,12 +378,16 @@ function parseVmt2MetaPrefix(
     }
   }
 
+  const clusterMetaBytes = new Uint8Array(clusterMetaBuf);
+  const groupCanBypass = computeGroupCanBypass(header, clusterMetaBytes, groups);
+
   return {
     assetId,
     header,
-    clusterMetaBytes: new Uint8Array(clusterMetaBuf),
+    clusterMetaBytes,
     pages,
     groups,
+    groupCanBypass,
     rootPagesData,
     lod0PageIds,
     initialBytesDownloaded: buffer.byteLength,
@@ -639,12 +684,16 @@ function parseVmt3MetaPrefix(
     }
   }
 
+  const clusterMetaBytes = new Uint8Array(clusterMetaBuf);
+  const groupCanBypass = computeGroupCanBypass(header, clusterMetaBytes, groups);
+
   return {
     assetId,
     header,
-    clusterMetaBytes: new Uint8Array(clusterMetaBuf),
+    clusterMetaBytes,
     pages,
     groups,
+    groupCanBypass,
     rootPagesData,
     lod0PageIds,
     initialBytesDownloaded: buffer.byteLength,
@@ -737,12 +786,15 @@ export function parseVgmMetaPrefix(
     }
   }
 
+  const groupCanBypass = computeGroupCanBypass(header, clusterMetaBytes, groups);
+
   return {
     assetId,
     header,
     clusterMetaBytes,
     pages,
     groups,
+    groupCanBypass,
     rootPagesData,
     lod0PageIds,
     initialBytesDownloaded: buffer.byteLength,

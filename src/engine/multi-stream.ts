@@ -15,7 +15,9 @@ interface GlobalCandidate {
   pageId: number;
   lod: number;
   prio: number;
-  tier: number; // 0 = coarse (lod >= 3), 1 = medium (lod 1..2), 2 = fine (lod 0)
+  subtreeId: number;
+  subtreePrio: number;
+  tier: number; // 0 = coarse (lod >= 3), 1 = fine/medium subtree-coherent (lod <= 2)
 }
 
 interface ActiveGlobalBatch {
@@ -47,7 +49,7 @@ export class MultiAssetStreamCoordinator {
   rampBatchPages = 28;
   ramp2BatchPages = 48;
   maxPagesPerBatch = 72;
-  bulkMaxPagesPerBatch = 108;
+  bulkMaxPagesPerBatch = 144;
   transportMode: TransportMode = 'coalesced';
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
 
@@ -121,8 +123,8 @@ export class MultiAssetStreamCoordinator {
 
   private pump(): void {
     if (this.destroyed) return;
-    const maxTotalActive = this.maxConcurrentBatches + 4;
-    if (this.activeNetBatches >= this.maxConcurrentBatches || this.activeBatches.size >= maxTotalActive) return;
+    const maxTotalActive = this.maxConcurrentBatches + 6;
+    if (this.activeNetBatches >= this.maxConcurrentBatches + 2 || this.activeBatches.size >= maxTotalActive) return;
 
     // In explicit HTTP Range mode, delegate single-page Range requests directly in global priority order
     const allCands: GlobalCandidate[] = [];
@@ -130,12 +132,14 @@ export class MultiAssetStreamCoordinator {
       const cands = member.streaming.collectPendingCandidates();
       for (let i = 0; i < cands.length; i++) {
         const c = cands[i];
-        const tier = c.lod >= 3 ? 0 : c.lod >= 1 ? 1 : 2;
+        const tier = c.lod >= 3 ? 0 : 1;
         allCands.push({
           member,
           pageId: c.pageId,
           lod: c.lod,
           prio: c.prio,
+          subtreeId: c.subtreeId,
+          subtreePrio: c.subtreePrio,
           tier,
         });
       }
@@ -143,13 +147,20 @@ export class MultiAssetStreamCoordinator {
     if (allCands.length === 0) return;
 
     // Global Priority Order:
-    //   1. Coarse ancestor tier (lod >= 3) across ALL assets first (instant zero-pop rough-in!)
-    //   2. Medium detail tier (lod 1..2) sorted by highest screen-space pixel error across ALL assets!
-    //   3. Fine detail tier (lod 0) sorted by highest screen-space pixel error across ALL assets!
-    //   (High-priority foreground hero assets jump ahead of distant background assets.)
+    //   1. Coarse ancestor tier (lod >= 3) across ALL assets first (instant zero-pop rough-in & Hi-Z!)
+    //   2. Subtree-coherent fine/medium detail (lod <= 2) sorted by highest foreground hero subtree error:
+    //      completes ghost-bypassed hero patches in early waves -> huge PSNR@120/300ms + tighter zstd compression!
     allCands.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
-      if (a.tier === 0 && b.lod !== a.lod) return b.lod - a.lod;
+      if (a.tier === 0) {
+        if (b.lod !== a.lod) return b.lod - a.lod;
+        if (b.prio !== a.prio) return b.prio - a.prio;
+        return a.pageId - b.pageId;
+      }
+      if (b.subtreePrio !== a.subtreePrio) return b.subtreePrio - a.subtreePrio;
+      if (a.member !== b.member) return a.member.assetId < b.member.assetId ? -1 : 1;
+      if (a.subtreeId !== b.subtreeId) return a.subtreeId - b.subtreeId;
+      if (b.lod !== a.lod) return b.lod - a.lod;
       if (b.prio !== a.prio) return b.prio - a.prio;
       return a.pageId - b.pageId;
     });
@@ -175,8 +186,14 @@ export class MultiAssetStreamCoordinator {
     }
 
     let cursor = 0;
+    const initialFreeSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
     while (
-      this.activeNetBatches < this.maxConcurrentBatches &&
+      this.activeNetBatches <
+        (this.transportMode !== 'range' &&
+        this.completedWaveBatches >= 2 &&
+        allCands.length - cursor > 160
+          ? this.maxConcurrentBatches + 2
+          : this.maxConcurrentBatches) &&
       this.activeBatches.size < maxTotalActive &&
       cursor < allCands.length
     ) {
@@ -189,7 +206,6 @@ export class MultiAssetStreamCoordinator {
       }
 
       const rem = allCands.length - cursor;
-      const freeSlots = this.maxConcurrentBatches - this.activeNetBatches;
       if (this.activeBatches.size === 0) {
         this.completedWaveBatches = 0;
       }
@@ -207,9 +223,10 @@ export class MultiAssetStreamCoordinator {
         rem > this.ramp2BatchPages &&
         allCands[cursor].tier <= 1;
       // Progressive slow-start on Wave 1 (14 -> 28 -> 48 -> 72) for instant early pop-in PSNR & Hi-Z refinement,
-      // then ramp to 108-page bulk SoA batches on sustained Wave 2+ deep queues for fewer 4G RTTs & better zstd!
+      // then ramp to 144-page bulk SoA batches on deep Wave 2+ queues (cuts 4G RTT waves in half & boosts zstd!),
+      // while exact N-way byte-balance eliminates straggler tail waves across all 6 parallel connections!
       const bulkCap =
-        this.completedWaveBatches >= 2 && rem > 400
+        this.completedWaveBatches >= 2 && rem > 360
           ? this.bulkMaxPagesPerBatch
           : this.maxPagesPerBatch;
       const limit = isPilot
@@ -220,9 +237,15 @@ export class MultiAssetStreamCoordinator {
         ? this.ramp2BatchPages
         : bulkCap;
 
-      const useByteBalance = !isPilot && !isRamp && !isRamp2 && freeSlots > 1;
+      // Exact N-way byte-balanced parallel scheduling: divides remaining bytes by remaining open slots (6..1)
+      // on parallel waves so 100% of the tail finishes in 1 single RTT wave instead of leaving (5/6)^6 behind!
+      const useByteBalance = !isPilot && !isRamp && !isRamp2;
+      const remSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
+      const divisor = initialFreeSlots >= 2 && this.activeNetBatches < this.maxConcurrentBatches
+        ? remSlots
+        : this.maxConcurrentBatches;
       const targetBytes = useByteBalance
-        ? Math.max(360 * 1024, Math.ceil(remBytes / freeSlots))
+        ? Math.max(360 * 1024, Math.ceil(remBytes / divisor))
         : 0x7fffffff;
 
       const byAsset = new Map<string, { member: CoordinatedMember; pageIds: number[] }>();

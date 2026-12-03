@@ -31,6 +31,7 @@ struct Uniforms {
 //   bit 3 (8):  enablePrefetchFrustum
 //   bit 4 (16): enableOcclusionCulling (Two-Phase Hi-Z)
 //   bit 5 (32): prevHizValid (previous-frame Hi-Z ready)
+//   bit 6 (64): hasBypassGroups (2-bit groupForceRefine active)
 
 struct ClusterMeta {
   cullSphere: vec4<f32>,
@@ -97,10 +98,18 @@ struct ControlBlock {
 
 @group(1) @binding(0) var hizTex: texture_2d<f32>;
 
-fn isGroupReady(gid: u32) -> bool {
+fn getGroupState(gid: u32) -> u32 {
   let base = uniforms.hizInfo.w;
-  let w = pageTable[base + (gid >> 5u)];
-  return ((w >> (gid & 31u)) & 1u) != 0u;
+  let w = pageTable[base + (gid >> 4u)];
+  return (w >> ((gid & 15u) * 2u)) & 3u;
+}
+
+fn isGroupReady(gid: u32) -> bool {
+  return (getGroupState(gid) & 1u) != 0u;
+}
+
+fn isForceRefine(gid: u32) -> bool {
+  return (getGroupState(gid) & 2u) != 0u;
 }
 
 fn projectError(worldErr: f32, sphere: vec4<f32>, camPos: vec3<f32>, projScale: f32) -> f32 {
@@ -330,27 +339,41 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cullCamPos = uniforms.cullCamPosAndThresh.xyz;
     let errorThreshold = uniforms.cullCamPosAndThresh.w;
     let projScale = uniforms.camPosAndProjScale.w;
+    let hasBypass = (flags & 64u) != 0u;
 
     // 1. Parent cut check FIRST (~85% of clusters exit BEFORE touching pageTable or full 80B ClusterMeta!)
     let parentErrPx = projectError(clusters[cid].parentError, clusters[cid].parentSphere, cullCamPos, projScale);
     if (parentErrPx <= errorThreshold) {
-      return;
+      if (!hasBypass) {
+        return;
+      }
+      let ownGCheck = (clusters[cid].lodAndGroup >> 8u) & 0xFFFFFFu;
+      if (!isForceRefine(ownGCheck)) {
+        return;
+      }
     }
 
     cl = clusters[cid];
     pageId = cl.pageAndChildPage & 0xFFFFu;
     slot = pageTable[pageId];
     let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
-    let isReady = (slot != PAGE_NOT_RESIDENT) && isGroupReady(ownGroupId);
+    let ownLod = cl.lodAndGroup & 0xFFu;
+    let ownGrpReady = isGroupReady(ownGroupId);
+    if (slot == PAGE_NOT_RESIDENT && ownGrpReady) {
+      // Ghost-bypassed ancestor group: all children are ready & forceRefine=1 -> delegates with 0 bytes in VRAM!
+      return;
+    }
+    let isReady = (slot != PAGE_NOT_RESIDENT) && ownGrpReady;
     if (!isReady && waitingHizWarmup) {
       return;
     }
 
     // 2. Own cut check & per-group child readiness
     ownErrPx = projectError(cl.ownError, cl.ownSphere, cullCamPos, projScale);
-    let wantsFiner = (cl.childGroupId != INVALID_GROUP) && (ownErrPx > errorThreshold);
+    let wantsFiner = (cl.childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(cl.childGroupId)));
 
     // Direct target-cut requesting for non-resident ideal-cut clusters (1-RTT convergence!)
+    // Bit 31 (0x80000000) marks direct target-cut draw demand so ghost-bypass never skips a drawn group!
     if (!isReady) {
       if (wantsFiner) {
         return;
@@ -364,7 +387,7 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (enableHiZ && prevHizReady && isOccludedByHiZ(cl.cullSphere, uniforms.prevCullView, uniforms.prevCullProj)) {
         return;
       }
-      let prio = packStreamPriority(parentErrPx);
+      let prio = packStreamPriority(parentErrPx) | 0x80000000u;
       let prev = atomicMax(&groupRequests[ownGroupId], prio);
       if (prev == 0u) {
         atomicAdd(&ctrl.requestedGroups, 1u);

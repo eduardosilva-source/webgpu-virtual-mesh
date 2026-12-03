@@ -84,6 +84,7 @@ interface SceneAssetGroup {
   instanceMaxScales: Float32Array;
   lodCutoffsWgX: Uint32Array;
   lodCutoffsMaxErr: Float32Array;
+  maxWgForLod: Uint32Array;
   totalClusterWgX: number;
   // GPU feedback buffers (written only by Main camera cull pass)
   groupReqBuf: GPUBuffer;
@@ -339,6 +340,11 @@ export class VirtualMeshSceneRenderer {
   // Scratch math matrices & Hi-Z temporal camera history
   private shadowPlanes = new Float32Array(24);
   private instSortDist = new Float32Array(128);
+  private mainVisCountsScratch = new Uint32Array(32);
+  private mainMaxWgXScratch = new Uint32Array(32);
+  private shadVisCountsScratch = new Uint32Array(32);
+  private shadMaxWgXScratch = new Uint32Array(32);
+  private groupInFrustumScratch = new Uint8Array(32);
   private lastShadowVP = new Float32Array(16);
   private lastShadowFocus: Vec3 = [1e6, 1e6, 1e6];
   private lastShadowHalfExt = 0;
@@ -1202,7 +1208,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         this.streamCoord.register(spec.id, streaming);
 
         // Repack 80B AoS ClusterMeta into 20B Hot (parentSphere + parentError) + 60B Cold
-        // inside the SAME single storage buffer -> 4x fewer cache lines for ~92%-culled clusters!
+        // Hot/Cold split ClusterMeta: pack 24B hot (parentSphere.xyzw + parentError + lodAndGroup)
+        // followed by 56B cold (cullSphere..vertCountTriCnt) inside the SAME single storage buffer!
         const totalClMeta = meta.header.totalClusters;
         const srcMetaU32 = new Uint32Array(
           meta.clusterMetaBytes.buffer,
@@ -1210,18 +1217,19 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           totalClMeta * 20
         );
         const splitMetaU32 = new Uint32Array(totalClMeta * 20);
-        const coldBaseOff = totalClMeta * 5;
+        const coldBaseOff = totalClMeta * 6;
         for (let ci = 0; ci < totalClMeta; ci++) {
           const s = ci * 20;
-          const h = ci * 5;
-          const c = coldBaseOff + ci * 15;
-          // Hot 20B: parentSphere (8..11), parentError (13)
+          const h = ci * 6;
+          const c = coldBaseOff + ci * 14;
+          // Hot 24B: parentSphere (8..11), parentError (13), lodAndGroup (19)
           splitMetaU32[h + 0] = srcMetaU32[s + 8];
           splitMetaU32[h + 1] = srcMetaU32[s + 9];
           splitMetaU32[h + 2] = srcMetaU32[s + 10];
           splitMetaU32[h + 3] = srcMetaU32[s + 11];
           splitMetaU32[h + 4] = srcMetaU32[s + 13];
-          // Cold 60B: cullSphere (0..3), ownSphere (4..7), ownError (12), cone..lodAndGroup (14..19)
+          splitMetaU32[h + 5] = srcMetaU32[s + 19];
+          // Cold 56B: cullSphere (0..3), ownSphere (4..7), ownError (12), cone..vertCountTriCnt (14..18)
           splitMetaU32[c + 0] = srcMetaU32[s + 0];
           splitMetaU32[c + 1] = srcMetaU32[s + 1];
           splitMetaU32[c + 2] = srcMetaU32[s + 2];
@@ -1236,7 +1244,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           splitMetaU32[c + 11] = srcMetaU32[s + 16];
           splitMetaU32[c + 12] = srcMetaU32[s + 17];
           splitMetaU32[c + 13] = srcMetaU32[s + 18];
-          splitMetaU32[c + 14] = srcMetaU32[s + 19];
         }
         const clusterMetaBuf = this.device.createBuffer({
           label: `vgm-scene-cm-${spec.id}`,
@@ -1309,6 +1316,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const totalCl = meta.header.totalClusters;
         const totalClusterWgX = Math.max(1, Math.ceil(totalCl / 64));
         const blockMaxParentErr = new Float32Array(totalClusterWgX);
+        const maxWgForLod = new Uint32Array(32);
         const cmDv = new DataView(
           meta.clusterMetaBytes.buffer,
           meta.clusterMetaBytes.byteOffset,
@@ -1317,6 +1325,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (let ci = 0; ci < totalCl; ci++) {
           const base = ci * 80;
           const tc = (cmDv.getUint32(base + 72, true) >>> 16) & 0x7fff;
+          const clLod = cmDv.getUint32(base + 76, true) & 31;
           if (tc <= 48) cnt48++;
           else if (tc <= 84) cnt84++;
           else if (tc <= 112) cnt112++;
@@ -1331,6 +1340,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (dR > localParentRad) localParentRad = dR;
           const b = ci >>> 6;
           if (pErr > blockMaxParentErr[b]) blockMaxParentErr[b] = pErr;
+          if (b + 1 > maxWgForLod[clLod]) maxWgForLod[clLod] = b + 1;
+        }
+        // Suffix max from coarse to fine so maxWgForLod[minLod] covers ALL clusters with lod >= minLod!
+        for (let l = 30; l >= 0; l--) {
+          if (maxWgForLod[l + 1] > maxWgForLod[l]) maxWgForLod[l] = maxWgForLod[l + 1];
         }
         const instanceParentRadii = new Float32Array(list.length);
         for (let i = 0; i < list.length; i++) {
@@ -1431,6 +1445,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           instanceMaxScales,
           lodCutoffsWgX,
           lodCutoffsMaxErr,
+          maxWgForLod,
           totalClusterWgX,
           groupReqBuf,
           pageUseBuf,
@@ -2204,9 +2219,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     f[54] = g.meta.header.aabbExtent[2];
     u32[55] = g.meta.header.totalClusters;
 
+    const hasBypass = g.pool.hasBypassGroups();
     u32[56] = frameIndex;
     u32[57] = visMode;
-    u32[58] = flags;
+    u32[58] = flags | (hasBypass ? 256 : 0);
     u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
 
     u32[60] = g.instanceCount;
@@ -2237,6 +2253,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const doFrust = (flags & 1) !== 0;
     const useCompact = g.instanceCount <= 128 ? 1 : 0;
     const fullWgX = g.totalClusterWgX;
+    const forceMinWgX = hasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
     const cutWg = g.lodCutoffsWgX;
     const cutErr = g.lodCutoffsMaxErr;
     const nCuts = cutWg.length;
@@ -2253,7 +2270,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const errFactor = (mScales[i] * invThresh) / minDist;
       for (let k = 0; k < nCuts; k++) {
         if (cutErr[k] * errFactor <= 0.995) {
-          return cutWg[k];
+          const w = cutWg[k];
+          return w > forceMinWgX ? w : forceMinWgX;
         }
       }
       return fullWgX;
@@ -2388,11 +2406,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (anyPendingInstalls && this.sharedArena) {
       const installT0 = performance.now();
-      const maxGlobalPages = moved ? 64 : 1024;
-      const cpuBudgetMs = moved ? 1.5 : 8.0;
-      const minGuaranteedPages = moved ? 12 : 128;
+      const maxGlobalPages = moved ? 64 : 2048;
+      const cpuBudgetMs = moved ? 1.5 : 16.0;
+      const minGuaranteedPages = moved ? 12 : 256;
       const numGroups = this.groups.length;
-      const perAssetPass1Cap = moved ? 12 : 512;
+      const perAssetPass1Cap = moved ? 12 : 1024;
 
       this.sharedArena.beginInstallBatch(this.frameIndex);
       // Pass 1: Fair round-robin slice per asset so coarse pages of ALL visible assets land together
@@ -2425,7 +2443,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         remainingPages -= up.pagesInstalled;
       }
       this.installAssetCursor = (this.installAssetCursor + 1) % Math.max(1, numGroups);
-      uploadedBytes += this.sharedArena.endInstallBatch(encoder);
+      uploadedBytes += this.sharedArena.endInstallBatch(encoder, settings.visMode === 4);
+    } else if (settings.visMode === 4 && this.sharedArena) {
+      uploadedBytes += this.sharedArena.flushAllDirtyTables(true);
     }
 
     // Directional shadow frustum bounds (delegated to optional scene callback, snapped to world-texel grid!)
@@ -2589,10 +2609,17 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Fill all per-asset uniforms into ONE contiguous buffer -> 1 single writeBuffer IPC call instead of 30!
     const numGroups = this.groups.length;
-    const mainVisCounts = new Uint32Array(numGroups);
-    const mainMaxWgX = new Uint32Array(numGroups);
-    const shadVisCounts = new Uint32Array(numGroups);
-    const shadMaxWgX = new Uint32Array(numGroups);
+    if (numGroups > this.mainVisCountsScratch.length) {
+      this.mainVisCountsScratch = new Uint32Array(numGroups);
+      this.mainMaxWgXScratch = new Uint32Array(numGroups);
+      this.shadVisCountsScratch = new Uint32Array(numGroups);
+      this.shadMaxWgXScratch = new Uint32Array(numGroups);
+      this.groupInFrustumScratch = new Uint8Array(numGroups);
+    }
+    const mainVisCounts = this.mainVisCountsScratch;
+    const mainMaxWgX = this.mainMaxWgXScratch;
+    const shadVisCounts = this.shadVisCountsScratch;
+    const shadMaxWgX = this.shadMaxWgXScratch;
     for (let gi = 0; gi < numGroups; gi++) {
       const g = this.groups[gi];
       const mr = this.fillInstUniforms(
@@ -2644,7 +2671,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const eyeY = camera.eyePos[1];
     const eyeZ = camera.eyePos[2];
     const sortedVisGroups = this.visSortEntries;
-    const groupInFrustum = new Uint8Array(numGroups);
+    const groupInFrustum = this.groupInFrustumScratch;
     for (let gi = 0; gi < sortedVisGroups.length; gi++) {
       const entry = sortedVisGroups[gi];
       const g = entry.g;
