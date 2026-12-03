@@ -1137,7 +1137,9 @@ inline DagBuildStats buildAndWriteVgm(
     };
 
     // Reserve 4 bytes at end of each GPU page for a zero guard word (safe WGSL bit-reader lookahead!)
-    const uint32_t usablePageBytes = maxPageBytes - 4u;
+    // Keep targetStreamPageBytes fixed at 16 KB so a >16 KB pinned root page NEVER inflates streaming pages to 24-53 KB!
+    const uint32_t targetStreamPageBytes = maxPageBytes;
+    const uint32_t usablePageBytes = targetStreamPageBytes - 4u;
 
     // 4. Top-Down Spatial Parent-Affinity Page Packing + Per-Group Watertight Dependency DAG (.vgm v3)
     std::cout << "  [3/4] Packing bit-packed spatial pages & per-group DAG (maxPageBytes=" << maxPageBytes << ")...\n";
@@ -1236,7 +1238,7 @@ inline DagBuildStats buildAndWriteVgm(
         PageBuild curPage;
         curPage.lodLevel = static_cast<uint32_t>(lod);
         uint32_t curBytes = 0;
-        const uint32_t effUsable = maxPageBytes - 4u;
+        const uint32_t effUsable = targetStreamPageBytes - 4u;
 
         auto flushPage = [&]() {
             if (curPage.clusterRefs.empty()) return;

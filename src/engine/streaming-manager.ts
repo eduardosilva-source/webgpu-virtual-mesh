@@ -385,8 +385,8 @@ export class StreamingManager {
           continue;
         }
         const defers = this.readyDeferCounts.get(pid) ?? 0;
-        // Defer still-demanded pages briefly past the 12-frame loadAge + feedback-lag grace window!
-        if (this.pageDemandPriorities.has(pid) && defers < 16) {
+        // Defer still-demanded pages past the 12-frame loadAge + 4G wave feedback grace window!
+        if (this.pageDemandPriorities.has(pid) && defers < 24) {
           this.readyDeferCounts.set(pid, defers + 1);
         } else {
           this.readyToInstall.delete(pid);
@@ -441,12 +441,17 @@ export class StreamingManager {
       return a.pageId - b.pageId;
     });
 
+    // Pre-sum remaining encoded byte size so parallel connections get equal byte-balanced waves
+    // (eliminates 72+16+0+0 straggler tails on 4G while keeping >= 360 KB per batch for full zstd compression!)
+    let remBytes = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      remBytes += this.meta.pages[candidates[i].pageId].byteSize;
+    }
+
     let cursor = 0;
     while (this.activeBatches.size < this.maxConcurrentBatches && cursor < candidates.length) {
-      // Progressive ramp wave sizing (14 -> 28 -> 72):
-      // Wave 0 = 14-page coarse pilot (earliest RTT snap-in), Wave 1 = 28-page ramp,
-      // Waves 2..5 = 72-page full zstd SoA batches for maximum wire compression!
       const rem = candidates.length - cursor;
+      const freeSlots = this.maxConcurrentBatches - this.activeBatches.size;
       const isPilot =
         this.transportMode !== 'range' &&
         this.activeBatches.size === 0 &&
@@ -457,6 +462,7 @@ export class StreamingManager {
         this.activeBatches.size === 1 &&
         rem > 36 &&
         candidates[cursor].lod > 0;
+
       const batchLimit =
         this.transportMode === 'range'
           ? 1
@@ -465,9 +471,24 @@ export class StreamingManager {
           : isRamp
           ? 28
           : this.maxPagesPerBatch;
+
+      // Byte-balanced target across remaining free connections (floor 360 KB raw keeps full zstd efficiency!)
+      const useByteBalance = this.transportMode !== 'range' && !isPilot && !isRamp && freeSlots > 1;
+      const targetBytes = useByteBalance
+        ? Math.max(360 * 1024, Math.ceil(remBytes / freeSlots))
+        : 0x7fffffff;
+
       const batchIds: number[] = [];
-      for (let k = 0; k < batchLimit && cursor < candidates.length; k++, cursor++) {
+      let batchBytes = 0;
+      while (batchIds.length < batchLimit && cursor < candidates.length) {
         const pid = candidates[cursor].pageId;
+        const pBytes = this.meta.pages[pid].byteSize;
+        if (batchIds.length >= 24 && batchBytes + pBytes > targetBytes) {
+          break;
+        }
+        cursor++;
+        batchBytes += pBytes;
+        remBytes -= pBytes;
         batchIds.push(pid);
         this.inFlightPages.add(pid);
       }

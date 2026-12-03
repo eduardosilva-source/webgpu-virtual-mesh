@@ -725,10 +725,15 @@ export class SharedGpuPageArena {
         const refFrame = s.lastFeedbackGpuFrame;
         const lastUsed = s.pageLastUsedFrame[e.pageId];
         const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-        if (age >= 5) {
-          if (currentFrame > 16 && loadAge < 8) continue;
+        // Admission/Eviction hysteresis: admission conservatively requires age >= 6 & loadAge >= 10
+        // (while eviction allows age >= 5 & loadAge >= 8), and active victims require loadAge >= 14 & 3.5x prio
+        // (vs 12 & 3.0x at install) so 4G-in-flight feedback jitter NEVER causes drops!
+        if (age >= 6) {
+          if (currentFrame > 16 && loadAge < 10) continue;
           this.staleMark[e.id] = 1;
-        } else if (!admitSettled && loadAge >= 12) {
+        } else if (!admitSettled && loadAge >= 14 && s.meta.pages[e.pageId].lodLevel === 0) {
+          // Only count active leaf (LOD-0) pages as displacement victims during admission:
+          // coarse/medium active pages can gain a resident child mid-flight and flip non-evictable!
           this.admitBaseActive.push({ blocks: e.numBlocks, prio: s.pagePriority[e.pageId] });
         }
       }
@@ -762,8 +767,10 @@ export class SharedGpuPageArena {
       spans[i] = this.admitBaseSpans[i];
     }
 
-    // Reserve blocks already committed across ALL slices (wider margin under tight-pool eviction pressure -> 0 drops!)
-    const safetyMargin = this.freeBlocks < 64 ? 24 : 8;
+    // Reserve blocks already committed across ALL slices (trigger wider margin as soon as
+    // effective free blocks after in-flight commits drop tight -> 0 drops under 4G waves!)
+    const effectiveFree = this.freeBlocks - globalCommittedBlocks;
+    const safetyMargin = effectiveFree < 128 ? 64 : 16;
     let remCommit = Math.round(globalCommittedBlocks) + safetyMargin;
     for (let i = 0; i < spans.length && remCommit > 0; i++) {
       const take = Math.min(spans[i], remCommit);
@@ -813,7 +820,7 @@ export class SharedGpuPageArena {
         for (let k = activeStart; k < activeVictims.length; k++) {
           if (activeUsedBits[k]) continue;
           const av = activeVictims[k];
-          if (c.prio <= av.prio * 3.0) break;
+          if (c.prio <= av.prio * 3.5) break;
           if (av.blocks >= needB) {
             activeUsedBits[k] = 1;
             allowed.add(c.pageId);

@@ -137,6 +137,15 @@ export class MultiAssetStreamCoordinator {
       return a.pageId - b.pageId;
     });
 
+    // Pre-sum remaining encoded byte size for byte-balanced parallel 4G wave scheduling:
+    // eliminates uneven straggler tail batches across the 6 HTTP connections while preserving >= 360 KB
+    // per non-pilot batch for full cross-asset zstd l=3 SoA compression!
+    let remBytes = 0;
+    for (let i = 0; i < allCands.length; i++) {
+      const c = allCands[i];
+      remBytes += c.member.streaming.meta.pages[c.pageId].byteSize;
+    }
+
     let cursor = 0;
     while (this.activeBatches.size < this.maxConcurrentBatches && cursor < allCands.length) {
       if (this.transportMode === 'range') {
@@ -148,6 +157,7 @@ export class MultiAssetStreamCoordinator {
       }
 
       const rem = allCands.length - cursor;
+      const freeSlots = this.maxConcurrentBatches - this.activeBatches.size;
       const isPilot =
         this.activeBatches.size === 0 &&
         rem > this.pilotBatchPages &&
@@ -162,10 +172,23 @@ export class MultiAssetStreamCoordinator {
         ? this.rampBatchPages
         : this.maxPagesPerBatch;
 
+      const useByteBalance = !isPilot && !isRamp && freeSlots > 1;
+      const targetBytes = useByteBalance
+        ? Math.max(360 * 1024, Math.ceil(remBytes / freeSlots))
+        : 0x7fffffff;
+
       const byAsset = new Map<string, { member: CoordinatedMember; pageIds: number[] }>();
       let count = 0;
+      let batchBytes = 0;
       while (count < limit && cursor < allCands.length) {
-        const c = allCands[cursor++];
+        const c = allCands[cursor];
+        const pBytes = c.member.streaming.meta.pages[c.pageId].byteSize;
+        if (count >= 24 && batchBytes + pBytes > targetBytes) {
+          break;
+        }
+        cursor++;
+        batchBytes += pBytes;
+        remBytes -= pBytes;
         let entry = byAsset.get(c.member.assetId);
         if (!entry) {
           entry = { member: c.member, pageIds: [] };
