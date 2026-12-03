@@ -1,0 +1,217 @@
+import type { Vec3 } from './math.ts';
+import type { DecodedVgmPage } from './meshlet-decoder.ts';
+import type {
+  DecodeWorkerRequest,
+  DecodeWorkerResponse,
+  VgmmWorkerResult,
+  Vzb5WorkerResult,
+} from './decode-worker.ts';
+
+interface WorkerSlot {
+  worker: Worker;
+  inFlight: number;
+}
+
+interface PendingJob {
+  slot: WorkerSlot;
+  resolve: (res: DecodeWorkerResponse) => void;
+  reject: (err: unknown) => void;
+  cleanupAbort?: () => void;
+}
+
+export interface DecodedVzb5Fetch {
+  pages: DecodedVgmPage[];
+  wireBytes: number;
+  rawBytes: number;
+}
+
+export interface DecodedVgmmGroup {
+  assetId: string;
+  wireShare: number;
+  rawGeomBytes: number;
+  pages: DecodedVgmPage[];
+}
+
+/**
+ * Persistent Multi-Core Web Worker Fetch + Decode Pool:
+ * Offloads HTTP fetch + native zstd/br decompression + VZB5/VGMM Edge-FIFO/parallelogram/octahedral
+ * meshlet decoding off the main thread onto up to 6 parallel CPU worker threads with ZERO-COPY
+ * single-ArrayBuffer Transferable handoff!
+ */
+export class DecodeWorkerPool {
+  private slots: WorkerSlot[] = [];
+  private jobs = new Map<number, PendingJob>();
+  private nextJobId = 1;
+  private initialized = false;
+  readonly available: boolean;
+
+  constructor(private readonly maxWorkers = 6) {
+    this.available = typeof Worker !== 'undefined' && typeof window !== 'undefined';
+  }
+
+  private ensureWorkers(): void {
+    if (this.initialized || !this.available) return;
+    this.initialized = true;
+    const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+    const count = Math.min(this.maxWorkers, Math.max(2, hw));
+    for (let i = 0; i < count; i++) {
+      const worker = new Worker(new URL('./decode-worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      const slot: WorkerSlot = { worker, inFlight: 0 };
+      worker.onmessage = (ev: MessageEvent<DecodeWorkerResponse>) => {
+        const res = ev.data;
+        const job = this.jobs.get(res.jobId);
+        if (!job) return;
+        this.jobs.delete(res.jobId);
+        job.slot.inFlight = Math.max(0, job.slot.inFlight - 1);
+        job.cleanupAbort?.();
+        if (res.type === 'err') {
+          if (res.aborted) {
+            job.reject(new DOMException('Aborted', 'AbortError'));
+          } else {
+            job.reject(new Error(res.message));
+          }
+        } else {
+          job.resolve(res);
+        }
+      };
+      worker.onerror = (ev) => {
+        console.warn('[decode-pool] Worker error:', ev.message || ev);
+      };
+      this.slots.push(slot);
+    }
+  }
+
+  /** Eagerly spawn & warm up all worker threads during engine init (zero cold-start latency on first wave!). */
+  warmUp(): void {
+    if (!this.available) return;
+    this.ensureWorkers();
+    for (const slot of this.slots) {
+      const jobId = this.nextJobId++;
+      slot.inFlight++;
+      const promise = new Promise<DecodeWorkerResponse>((resolve, reject) => {
+        this.jobs.set(jobId, { slot, resolve, reject });
+      });
+      slot.worker.postMessage({ type: 'ping', jobId } satisfies DecodeWorkerRequest);
+      void promise.catch(() => {});
+    }
+  }
+
+  private pickLeastBusySlot(): WorkerSlot {
+    this.ensureWorkers();
+    let best = this.slots[0];
+    for (let i = 1; i < this.slots.length; i++) {
+      if (this.slots[i].inFlight < best.inFlight) {
+        best = this.slots[i];
+      }
+    }
+    return best;
+  }
+
+  private resolveUrl(url: string): string {
+    if (typeof globalThis.location !== 'undefined' && globalThis.location.href) {
+      return new URL(url, globalThis.location.href).href;
+    }
+    return url;
+  }
+
+  private runJob(req: DecodeWorkerRequest, signal?: AbortSignal): Promise<DecodeWorkerResponse> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const slot = this.pickLeastBusySlot();
+    const jobId = req.jobId;
+    slot.inFlight++;
+
+    return new Promise<DecodeWorkerResponse>((resolve, reject) => {
+      const job: PendingJob = { slot, resolve, reject };
+      if (signal) {
+        const onAbort = () => {
+          slot.worker.postMessage({ type: 'abort', jobId } satisfies DecodeWorkerRequest);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        job.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+      this.jobs.set(jobId, job);
+      slot.worker.postMessage(req);
+    });
+  }
+
+  async fetchAndDecodeVzb5(
+    url: string,
+    aabbExtent: Vec3,
+    signal?: AbortSignal
+  ): Promise<DecodedVzb5Fetch> {
+    const jobId = this.nextJobId++;
+    const res = (await this.runJob(
+      {
+        type: 'vzb5',
+        jobId,
+        url: this.resolveUrl(url),
+        aabbExtent,
+      },
+      signal
+    )) as Vzb5WorkerResult;
+
+    const count = res.pageIds.length;
+    const pages: DecodedVgmPage[] = new Array(count);
+    for (let i = 0; i < count; i++) {
+      pages[i] = {
+        pageId: res.pageIds[i],
+        payload: new Uint8Array(res.packedBuffer, res.byteOffsets[i], res.byteLengths[i]),
+      };
+    }
+    return {
+      pages,
+      wireBytes: res.wireBytes,
+      rawBytes: res.rawBytes,
+    };
+  }
+
+  async fetchAndDecodeVgmm(
+    url: string,
+    extents: Record<string, Vec3>,
+    signal?: AbortSignal
+  ): Promise<DecodedVgmmGroup[]> {
+    const jobId = this.nextJobId++;
+    const res = (await this.runJob(
+      {
+        type: 'vgmm',
+        jobId,
+        url: this.resolveUrl(url),
+        extents,
+      },
+      signal
+    )) as VgmmWorkerResult;
+
+    const out: DecodedVgmmGroup[] = new Array(res.groups.length);
+    for (let g = 0; g < res.groups.length; g++) {
+      const gr = res.groups[g];
+      const cnt = gr.pageIds.length;
+      const pages: DecodedVgmPage[] = new Array(cnt);
+      for (let i = 0; i < cnt; i++) {
+        pages[i] = {
+          pageId: gr.pageIds[i],
+          payload: new Uint8Array(res.packedBuffer, gr.byteOffsets[i], gr.byteLengths[i]),
+        };
+      }
+      out[g] = {
+        assetId: gr.assetId,
+        wireShare: gr.wireShare,
+        rawGeomBytes: gr.rawGeomBytes,
+        pages,
+      };
+    }
+    return out;
+  }
+}
+
+let sharedPool: DecodeWorkerPool | null = null;
+
+export function getSharedDecodePool(): DecodeWorkerPool {
+  if (!sharedPool) {
+    sharedPool = new DecodeWorkerPool(6);
+  }
+  return sharedPool;
+}

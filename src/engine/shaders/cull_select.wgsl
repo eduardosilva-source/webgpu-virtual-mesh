@@ -293,26 +293,27 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cl = clusters[cid];
   let pageId = cl.pageAndChildPage & 0xFFFFu;
   let slot = pageTable[pageId];
-  if (slot == PAGE_NOT_RESIDENT) {
-    return;
-  }
 
   let flags = uniforms.params0.z;
   let frameIndex = uniforms.params0.x;
   let lodLevel = cl.lodAndGroup & 0xFFu;
   let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
   let referenceMode = (flags & 4u) != 0u;
+  let enableHiZ = (flags & 16u) != 0u;
+  let prevHizReady = (flags & 32u) != 0u;
+  let waitingHizWarmup = enableHiZ && !prevHizReady;
+
+  let isReady = (slot != PAGE_NOT_RESIDENT) && (referenceMode || isGroupReady(ownGroupId));
 
   var isFallback = false;
   var ownErrPx = 0.0;
 
   if (referenceMode) {
-    if (lodLevel != 0u) {
+    if (!isReady || lodLevel != 0u) {
       return;
     }
   } else {
-    // 0. Per-group watertight residency gate: dormant sibling groups inside a resident page stay inactive!
-    if (!isGroupReady(ownGroupId)) {
+    if (!isReady && waitingHizWarmup) {
       return;
     }
 
@@ -329,6 +330,28 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 2. Own cut check & per-group child readiness
     ownErrPx = projectError(cl.ownError, cl.ownSphere, cullCamPos, projScale);
     let wantsFiner = (cl.childGroupId != INVALID_GROUP) && (ownErrPx > errorThreshold);
+
+    // Direct target-cut requesting for non-resident ideal-cut clusters (1-RTT convergence!)
+    if (!isReady) {
+      if (wantsFiner) {
+        return;
+      }
+      if ((flags & 1u) != 0u && !sphereInFrustum(cl.cullSphere, 1.0)) {
+        return;
+      }
+      if ((flags & 2u) != 0u && isBackfaceCulled(cl.cullSphere, cl.normalConePacked, cullCamPos)) {
+        return;
+      }
+      if (enableHiZ && prevHizReady && isOccludedByHiZ(cl.cullSphere, uniforms.prevCullView, uniforms.prevCullProj)) {
+        return;
+      }
+      let prio = packStreamPriority(parentErrPx);
+      let prev = atomicMax(&groupRequests[ownGroupId], prio);
+      if (prev == 0u) {
+        atomicAdd(&ctrl.requestedGroups, 1u);
+      }
+      return;
+    }
 
     if (wantsFiner) {
       if (isGroupReady(cl.childGroupId)) {
@@ -351,8 +374,6 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 5. Phase 1 Hi-Z occlusion culling against previous frame's depth pyramid
-    let enableHiZ = (flags & 16u) != 0u;
-    let prevHizReady = (flags & 32u) != 0u;
     if (enableHiZ && prevHizReady && isOccludedByHiZ(cl.cullSphere, uniforms.prevCullView, uniforms.prevCullProj)) {
       let occIdx = atomicAdd(&ctrl.occludedCount, 1u);
       if (occIdx < uniforms.params0.w) {
@@ -368,7 +389,6 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Confirmed visible! Keep owning page hot in LRU & request missing child group if needed
     pageLastUsed[pageId] = frameIndex;
-    let waitingHizWarmup = enableHiZ && !prevHizReady;
     if (isFallback && cl.childGroupId != INVALID_GROUP && !waitingHizWarmup) {
       let prio = packStreamPriority(ownErrPx);
       let prev = atomicMax(&groupRequests[cl.childGroupId], prio);

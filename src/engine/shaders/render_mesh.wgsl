@@ -89,16 +89,16 @@ fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   return normalize(n);
 }
 
-fn decodeOctNormal12(w2: u32) -> vec3<f32> {
-  let ox = (f32(w2 & 0xFFFu) - 2048.0) / 2047.0;
-  let oy = (f32((w2 >> 12u) & 0xFFFu) - 2048.0) / 2047.0;
-  return decodeOctNormal(ox, oy);
-}
-
-fn decodeOctNormal10(w1: u32) -> vec3<f32> {
-  let ox = (f32((w1 >> 4u) & 0x3FFu) - 512.0) / 511.0;
-  let oy = (f32((w1 >> 14u) & 0x3FFu) - 512.0) / 511.0;
-  return decodeOctNormal(ox, oy);
+fn readPoolBits(baseWord: u32, bitPos: u32, bitCnt: u32) -> u32 {
+  if (bitCnt == 0u) { return 0u; }
+  let wIdx = baseWord + (bitPos >> 5u);
+  let bitOff = bitPos & 31u;
+  let mask = (1u << bitCnt) - 1u;
+  var val = pagePool[wIdx] >> bitOff;
+  if (bitOff + bitCnt > 32u) {
+    val |= pagePool[wIdx + 1u] << (32u - bitOff);
+  }
+  return val & mask;
 }
 
 @vertex
@@ -114,9 +114,7 @@ fn vs_main(
 
   let vis = visibleClusters[instanceIndex];
   let cl = clusters[vis.clusterId];
-  let vertCount = cl.vertCountTriCnt & 0xFFFFu;
   let triCount = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
-  let isWide = (cl.vertCountTriCnt & 0x80000000u) != 0u;
 
   let triIdx = vertexIndex / 3u;
   let corner = vertexIndex - triIdx * 3u;
@@ -129,48 +127,63 @@ fn vs_main(
   let pageStrideWords = bitcast<u32>(uniforms.aabbMinAndPageStride.w);
   let clusterBaseWord = vis.pageSlot * pageStrideWords + cl.clusterDataOff;
 
-  let vertSectionWords = select(2u + vertCount * 2u, vertCount * 3u, isWide);
-  let idxByte = triIdx * 3u + corner;
-  let idxWord = pagePool[clusterBaseWord + vertSectionWords + (idxByte >> 2u)];
-  let localVert = (idxWord >> ((idxByte & 3u) * 8u)) & 0xFFu;
+  // O(1) GPU Bit-Packed Cluster Header (.vgm v3)
+  let h0 = pagePool[clusterBaseWord + 0u];
+  let h1 = pagePool[clusterBaseWord + 1u];
+  let h2 = pagePool[clusterBaseWord + 2u];
+  let dataBaseWord = clusterBaseWord + 3u;
 
-  var gx: u32;
-  var gy: u32;
-  var gz: u32;
-  var worldNormal: vec3<f32>;
-  var cavity: f32;
+  let minX = h0 & 0xFFFFu;
+  let minY = h0 >> 16u;
+  let minZ = h1 & 0xFFFFu;
+  let bx = (h1 >> 16u) & 31u;
+  let by = (h1 >> 21u) & 31u;
+  let bz = (h1 >> 26u) & 31u;
+  let idxBits = h2 & 15u;
+  let triDeltaBits = (h2 >> 4u) & 15u;
+  let norBits = (h2 >> 8u) & 15u;
+  let cavBits = (h2 >> 12u) & 15u;
+  let triBitOff = h2 >> 16u;
 
-  if (isWide) {
-    let vBase = clusterBaseWord + localVert * 3u;
-    let w0 = pagePool[vBase + 0u];
-    let w1 = pagePool[vBase + 1u];
-    let w2 = pagePool[vBase + 2u];
-    gx = w0 & 0x3FFFFu;
-    gy = (w0 >> 18u) | ((w1 & 0xFu) << 14u);
-    gz = (w1 >> 4u) & 0x3FFFFu;
-    worldNormal = decodeOctNormal12(w2);
-    cavity = f32((w2 >> 24u) & 0xFFu) / 255.0;
-  } else {
-    let h0 = pagePool[clusterBaseWord + 0u];
-    let h1 = pagePool[clusterBaseWord + 1u];
-    let ox = h0 & 0x3FFFFu;
-    let oy = (h0 >> 18u) | ((h1 & 0xFu) << 14u);
-    let oz = (h1 >> 4u) & 0x3FFFFu;
-
-    let vBase = clusterBaseWord + 2u + localVert * 2u;
-    let w0 = pagePool[vBase + 0u];
-    let w1 = pagePool[vBase + 1u];
-    let dx = w0 & 0xFFFu;
-    let dy = (w0 >> 12u) & 0xFFFu;
-    let dz = (w0 >> 24u) | ((w1 & 0xFu) << 8u);
-    gx = ox + dx;
-    gy = oy + dy;
-    gz = oz + dz;
-    worldNormal = decodeOctNormal10(w1);
-    cavity = f32((w1 >> 24u) & 0xFFu) / 255.0;
+  // O(1) bit-packed min-rotated CCW delta triangle index decode
+  let triBits = idxBits + 2u * triDeltaBits;
+  let tBitPos = triBitOff + triIdx * triBits;
+  let v0 = readPoolBits(dataBaseWord, tBitPos, idxBits);
+  var localVert = v0;
+  if (corner == 1u) {
+    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits, triDeltaBits);
+  } else if (corner == 2u) {
+    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits + triDeltaBits, triDeltaBits);
   }
 
-  let invMax = 1.0 / 65535.0;
+  // O(1) per-cluster variable-bitwidth vertex decode on exact 16-bit global lattice
+  let vertBits = bx + by + bz + 2u * norBits + cavBits;
+  var vBitPos = localVert * vertBits;
+
+  let gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
+  vBitPos += bx;
+  let gy = minY + readPoolBits(dataBaseWord, vBitPos, by);
+  vBitPos += by;
+  let gz = minZ + readPoolBits(dataBaseWord, vBitPos, bz);
+  vBitPos += bz;
+
+  let nxQ = readPoolBits(dataBaseWord, vBitPos, norBits);
+  vBitPos += norBits;
+  let nyQ = readPoolBits(dataBaseWord, vBitPos, norBits);
+  vBitPos += norBits;
+  let nBias = f32(1u << (norBits - 1u));
+  let nScale = nBias - 1.0;
+  let ox = (f32(nxQ) - nBias) / nScale;
+  let oy = (f32(nyQ) - nBias) / nScale;
+  let worldNormal = decodeOctNormal(ox, oy);
+
+  var cavity = 1.0;
+  if (cavBits > 0u) {
+    let cavMax = f32((1u << cavBits) - 1u);
+    cavity = f32(readPoolBits(dataBaseWord, vBitPos, cavBits)) / cavMax;
+  }
+
+  let invMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);
   let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invMax;
   let worldPos = uniforms.aabbMinAndPageStride.xyz + normPos * uniforms.aabbExtentAndTotalClusters.xyz;
 

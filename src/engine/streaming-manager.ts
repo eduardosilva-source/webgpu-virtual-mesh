@@ -1,4 +1,10 @@
-import type { GpuPagePool, PoolUploadStats } from './gpu-pool.ts';
+import type { IPagePool, PoolUploadStats } from './gpu-pool.ts';
+import { getSharedDecodePool } from './decode-pool.ts';
+import {
+  decodeVmz5SinglePage,
+  decodeVzb5Batch,
+  VZB5_MAGIC,
+} from './meshlet-decoder.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 
 export type TransportMode = 'coalesced' | 'range';
@@ -12,6 +18,7 @@ export interface StreamingStats {
   totalNetworkBytes: number;
   totalWireBytes: number;
   pagesStreamed: number;
+  droppedPages: number;
   batchesCompleted: number;
   batchesAborted: number;
   inFlightPages: number;
@@ -36,13 +43,13 @@ interface ActiveBatch {
  */
 export class StreamingManager {
   readonly meta: VgmMetadata;
-  readonly pool: GpuPagePool;
+  readonly pool: IPagePool;
 
   transportMode: TransportMode = 'coalesced';
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
-  maxConcurrentBatches = 4;
-  maxPagesPerBatch = 32;
-  maxInstallsPerFrame = 48;
+  maxConcurrentBatches = 6;
+  maxPagesPerBatch = 72;
+  maxInstallsPerFrame = 256;
 
   private inFlightPages = new Set<number>();
   private activeBatches = new Map<number, ActiveBatch>();
@@ -52,62 +59,128 @@ export class StreamingManager {
   private pageDemandPriorities = new Map<number, number>();
   private lastKnownPriorities = new Map<number, number>();
   private readyToInstall = new Map<number, Uint8Array>();
+  private protectedAncestors = new Set<number>();
 
   private totalNetworkBytes = 0;
   private totalWireBytes = 0;
   private pagesStreamed = 0;
+  private droppedPages = 0;
   private batchesCompleted = 0;
   private batchesAborted = 0;
   private lastUploadStats: PoolUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0 };
   private lastDemandCount = 0;
+  private lastFeedbackFrame = 0;
+  private lastInstallFrame = -100;
+  private externalCoordinatorWake: (() => void) | null = null;
   private destroyed = false;
 
-  constructor(meta: VgmMetadata, pool: GpuPagePool) {
+  constructor(meta: VgmMetadata, pool: IPagePool) {
     this.meta = meta;
     this.pool = pool;
     this.totalNetworkBytes = meta.initialBytesDownloaded;
-    this.totalWireBytes = meta.initialBytesDownloaded;
+    this.totalWireBytes = meta.initialWireBytes;
+    if ('committedPagesProvider' in pool) {
+      (pool as { committedPagesProvider: (() => number) | null }).committedPagesProvider = () => {
+        // Count ALL inFlight + readyToInstall + approved-queued demand pages without double-counting!
+        let count = this.inFlightPages.size + this.readyToInstall.size;
+        for (const pid of this.pageDemandPriorities.keys()) {
+          if (!this.inFlightPages.has(pid) && !this.readyToInstall.has(pid) && !this.pool.isResident(pid)) {
+            count++;
+          }
+        }
+        return count;
+      };
+    }
+  }
+
+  setExternalCoordinator(wakeFn: (() => void) | null): void {
+    this.externalCoordinatorWake = wakeFn;
+  }
+
+  collectPendingCandidates(): Array<{ pageId: number; lod: number; prio: number }> {
+    const out: Array<{ pageId: number; lod: number; prio: number }> = [];
+    for (const [pid, prio] of this.pageDemandPriorities.entries()) {
+      if (this.pool.isResident(pid)) continue;
+      if (this.inFlightPages.has(pid)) continue;
+      if (this.readyToInstall.has(pid)) continue;
+      out.push({ pageId: pid, lod: this.meta.pages[pid].lodLevel, prio });
+    }
+    return out;
+  }
+
+  hasAnyDemanded(pageIds: number[]): boolean {
+    for (let i = 0; i < pageIds.length; i++) {
+      if (this.pageDemandPriorities.has(pageIds[i])) return true;
+    }
+    return false;
+  }
+
+  markExternalInFlight(pageIds: number[]): void {
+    for (let i = 0; i < pageIds.length; i++) {
+      this.inFlightPages.add(pageIds[i]);
+    }
+  }
+
+  clearExternalInFlight(pageIds: number[], aborted = false): void {
+    for (let i = 0; i < pageIds.length; i++) {
+      this.inFlightPages.delete(pageIds[i]);
+    }
+    if (aborted) this.batchesAborted++;
+  }
+
+  onExternalBatchDecoded(
+    decoded: Array<{ pageId: number; payload: Uint8Array }>,
+    wireBytesShare: number,
+    rawBytesShare: number
+  ): void {
+    if (this.destroyed) return;
+    this.totalWireBytes += wireBytesShare;
+    this.totalNetworkBytes += rawBytesShare;
+    for (let i = 0; i < decoded.length; i++) {
+      this.readyToInstall.set(decoded[i].pageId, decoded[i].payload);
+      this.pagesStreamed++;
+    }
+    this.batchesCompleted++;
+  }
+
+  dispatchExternalRangeSingle(pageId: number): void {
+    if (this.inFlightPages.has(pageId)) return;
+    this.inFlightPages.add(pageId);
+    this.dispatchBatch([pageId]);
   }
 
   onGpuFeedback(groupRequests: Uint32Array, pageLastUsed: Uint32Array, currentFrame = 0): void {
     if (this.destroyed) return;
+    this.lastFeedbackFrame = Math.max(this.lastFeedbackFrame, currentFrame);
 
     this.pool.updateLastUsedFromGpu(pageLastUsed, currentFrame);
 
     // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone (O(V+E) memoized!)
     const visitedGroupPrio = new Map<number, number>();
-    const nextPageDemand = new Map<number, number>();
+    const rawPageDemand = new Map<number, number>();
+    const protectedRes = new Set<number>();
     const totalGroups = this.meta.header.totalGroups;
 
     for (let gid = 0; gid < totalGroups; gid++) {
       const prio = groupRequests[gid];
       if (prio === 0) continue;
       if (this.pool.isGroupReady(gid)) continue;
-      this.addGroupDemandWithAncestors(gid, prio, visitedGroupPrio, nextPageDemand);
+      this.addGroupDemandWithAncestors(gid, prio, visitedGroupPrio, rawPageDemand, protectedRes);
     }
 
-    // 2. Filter out page demands that cannot displace higher-priority active pages (zero thrashing!)
-    for (const [pid, prio] of nextPageDemand.entries()) {
-      this.lastKnownPriorities.set(pid, prio);
-      if (!this.pool.canAccommodate(pid, prio)) {
-        nextPageDemand.delete(pid);
-      }
-    }
+    this.protectedAncestors = protectedRes;
 
-    this.lastDemandCount = nextPageDemand.size;
-    this.pageDemandPriorities = nextPageDemand;
-
-    // 3. Cancel completely stale in-flight batches when simulated latency is active and camera moved
-    if (this.activeBatches.size > 0 && nextPageDemand.size > 0) {
+    // 2. Cancel completely stale in-flight batches FIRST so they don't eat capacity budget!
+    if (this.activeBatches.size > 0 && rawPageDemand.size > 0) {
       for (const batch of this.activeBatches.values()) {
         let stillWanted = false;
         for (let i = 0; i < batch.pageIds.length; i++) {
-          if (nextPageDemand.has(batch.pageIds[i])) {
+          if (rawPageDemand.has(batch.pageIds[i])) {
             stillWanted = true;
             break;
           }
         }
-        if (!stillWanted && (this.netSim.delayMs > 0 || this.netSim.kbps > 0)) {
+        if (!stillWanted) {
           batch.controller.abort();
           this.activeBatches.delete(batch.id);
           for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
@@ -116,13 +189,51 @@ export class StreamingManager {
       }
     }
 
-    if (this.readyToInstall.size > 160) {
+    // Drop stale un-installed ready pages that are no longer demanded when pool is full
+    if (this.readyToInstall.size > 0 && !this.pool.hasFreeSlots()) {
       for (const pid of this.readyToInstall.keys()) {
-        if (!nextPageDemand.has(pid) && this.readyToInstall.size > 80) {
+        if (!rawPageDemand.has(pid)) {
           this.readyToInstall.delete(pid);
         }
       }
     }
+
+    // 3. Exact-capacity admission planning: ONLY approve as many new pages as have verified slots!
+    let alreadyCommitted = 0;
+    const newMissing: Array<{ pageId: number; lod: number; prio: number }> = [];
+    for (const [pid, prio] of rawPageDemand.entries()) {
+      this.lastKnownPriorities.set(pid, prio);
+      if (this.pool.isResident(pid)) continue;
+      if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
+        alreadyCommitted++;
+      } else {
+        newMissing.push({ pageId: pid, lod: this.meta.pages[pid].lodLevel, prio });
+      }
+    }
+
+    // Sort highest priority first, coarser ancestor LOD first on ties -> any admitted prefix is topologically valid!
+    newMissing.sort((a, b) => {
+      if (b.prio !== a.prio) return b.prio - a.prio;
+      if (b.lod !== a.lod) return b.lod - a.lod;
+      return a.pageId - b.pageId;
+    });
+
+    const admitted = this.pool.filterAdmissibleCandidates(
+      newMissing,
+      alreadyCommitted,
+      currentFrame,
+      protectedRes
+    );
+
+    const nextPageDemand = new Map<number, number>();
+    for (const [pid, prio] of rawPageDemand.entries()) {
+      if (admitted.has(pid) || this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
+        nextPageDemand.set(pid, prio);
+      }
+    }
+
+    this.lastDemandCount = nextPageDemand.size;
+    this.pageDemandPriorities = nextPageDemand;
 
     this.pumpNetworkQueue();
   }
@@ -131,7 +242,8 @@ export class StreamingManager {
     gid: number,
     prio: number,
     visitedGroupPrio: Map<number, number>,
-    pageDemand: Map<number, number>
+    pageDemand: Map<number, number>,
+    protectedResident: Set<number>
   ): void {
     const prev = visitedGroupPrio.get(gid) ?? 0;
     if (prio <= prev) return; // O(V + E) memoization!
@@ -141,6 +253,8 @@ export class StreamingManager {
     if (!this.pool.isResident(g.pageId)) {
       const existingP = pageDemand.get(g.pageId) ?? 0;
       if (prio > existingP) pageDemand.set(g.pageId, prio);
+    } else {
+      protectedResident.add(g.pageId);
     }
 
     // Walk ONLY this visible group's own 1-2 parent groups (NEVER off-screen sibling groups!)
@@ -148,14 +262,22 @@ export class StreamingManager {
       const pg = g.parentGroups[i];
       if (!this.pool.isGroupReady(pg)) {
         // Keep pure pixel-error priority (tiny +1 tie-breaker so ancestor fetches ahead without LOD inversion!)
-        this.addGroupDemandWithAncestors(pg, Math.min(0x0fffffff, prio + 1), visitedGroupPrio, pageDemand);
+        this.addGroupDemandWithAncestors(
+          pg,
+          Math.min(0x0fffffff, prio + 1),
+          visitedGroupPrio,
+          pageDemand,
+          protectedResident
+        );
+      } else {
+        protectedResident.add(this.meta.groups[pg].pageId);
       }
     }
   }
 
   flushReadyInstalls(currentFrame: number): PoolUploadStats {
     if (this.readyToInstall.size === 0) {
-      this.lastUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0 };
+      this.lastUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0, pagesRejected: 0 };
       return this.lastUploadStats;
     }
 
@@ -175,15 +297,24 @@ export class StreamingManager {
     }
 
     if (toInstall.length === 0) {
-      this.lastUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0 };
+      this.lastUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0, pagesRejected: 0 };
       return this.lastUploadStats;
     }
 
-    const stats = this.pool.installPagesBatch(toInstall, currentFrame);
+    const stats = this.pool.installPagesBatch(
+      toInstall,
+      currentFrame,
+      false,
+      this.protectedAncestors
+    );
+    this.droppedPages += stats.pagesRejected ?? 0;
     for (const item of toInstall) {
       this.readyToInstall.delete(item.pageId);
     }
     this.lastUploadStats = stats;
+    if (stats.pagesInstalled > 0) {
+      this.lastInstallFrame = currentFrame;
+    }
 
     if (stats.pagesInstalled > 0 && this.pageDemandPriorities.size > 0) {
       this.pumpNetworkQueue();
@@ -193,6 +324,10 @@ export class StreamingManager {
 
   private pumpNetworkQueue(): void {
     if (this.destroyed) return;
+    if (this.externalCoordinatorWake) {
+      this.externalCoordinatorWake();
+      return;
+    }
     if (this.activeBatches.size >= this.maxConcurrentBatches) return;
 
     const candidates: Array<{ pageId: number; lod: number; prio: number }> = [];
@@ -215,7 +350,28 @@ export class StreamingManager {
 
     let cursor = 0;
     while (this.activeBatches.size < this.maxConcurrentBatches && cursor < candidates.length) {
-      const batchLimit = this.transportMode === 'range' ? 1 : this.maxPagesPerBatch;
+      // Progressive ramp wave sizing (14 -> 28 -> 72):
+      // Wave 0 = 14-page coarse pilot (earliest RTT snap-in), Wave 1 = 28-page ramp,
+      // Waves 2..5 = 72-page full zstd SoA batches for maximum wire compression!
+      const rem = candidates.length - cursor;
+      const isPilot =
+        this.transportMode !== 'range' &&
+        this.activeBatches.size === 0 &&
+        rem > 20 &&
+        candidates[cursor].lod > 0;
+      const isRamp =
+        this.transportMode !== 'range' &&
+        this.activeBatches.size === 1 &&
+        rem > 36 &&
+        candidates[cursor].lod > 0;
+      const batchLimit =
+        this.transportMode === 'range'
+          ? 1
+          : isPilot
+          ? 14
+          : isRamp
+          ? 28
+          : this.maxPagesPerBatch;
       const batchIds: number[] = [];
       for (let k = 0; k < batchLimit && cursor < candidates.length; k++, cursor++) {
         const pid = candidates[cursor].pageId;
@@ -257,28 +413,44 @@ export class StreamingManager {
     const sim = this.buildSimQuery();
     const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${batch.pageIds.join(',')}${sim ? '&' + sim : ''}`;
     try {
+      const decodePool = getSharedDecodePool();
+      if (decodePool.available) {
+        const res = await decodePool.fetchAndDecodeVzb5(
+          url,
+          this.meta.header.aabbExtent,
+          batch.controller.signal
+        );
+        if (this.destroyed) return;
+        this.totalWireBytes += res.wireBytes;
+        this.totalNetworkBytes += res.rawBytes;
+        for (let i = 0; i < res.pages.length; i++) {
+          this.readyToInstall.set(res.pages[i].pageId, res.pages[i].payload);
+          this.pagesStreamed++;
+        }
+        this.batchesCompleted++;
+        return;
+      }
+
       const resp = await fetch(url, { signal: batch.controller.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
       const contentLenHeader = resp.headers.get('content-length');
+      const rawGeomHeader = resp.headers.get('x-raw-geometry-bytes');
       const buf = await resp.arrayBuffer();
       if (this.destroyed) return;
 
       const wireBytes = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : buf.byteLength;
+      const rawBytes = rawGeomHeader ? Number.parseInt(rawGeomHeader, 10) : buf.byteLength;
       this.totalWireBytes += Number.isFinite(wireBytes) ? wireBytes : buf.byteLength;
-      this.totalNetworkBytes += buf.byteLength;
+      this.totalNetworkBytes += Number.isFinite(rawBytes) ? rawBytes : buf.byteLength;
 
       const dv = new DataView(buf);
-      const count = dv.getUint32(0, true);
-      let off = 4;
-      for (let i = 0; i < count; i++) {
-        const pid = dv.getUint32(off, true);
-        const size = dv.getUint32(off + 4, true);
-        off += 8;
-        const payload = new Uint8Array(size);
-        payload.set(new Uint8Array(buf, off, size));
-        off += size;
-        this.readyToInstall.set(pid, payload);
+      if (buf.byteLength < 4 || dv.getUint32(0, true) !== VZB5_MAGIC) {
+        throw new Error(`Invalid VZB5 batch magic`);
+      }
+      const decoded = decodeVzb5Batch(buf, this.meta.header.aabbExtent);
+      for (let i = 0; i < decoded.length; i++) {
+        this.readyToInstall.set(decoded[i].pageId, decoded[i].payload);
         this.pagesStreamed++;
       }
       this.batchesCompleted++;
@@ -310,9 +482,10 @@ export class StreamingManager {
       const buf = await resp.arrayBuffer();
       if (this.destroyed) return;
 
+      const decoded = decodeVmz5SinglePage(new Uint8Array(buf), this.meta.header.aabbExtent);
       this.totalWireBytes += buf.byteLength;
-      this.totalNetworkBytes += buf.byteLength;
-      this.readyToInstall.set(pageId, new Uint8Array(buf));
+      this.totalNetworkBytes += decoded.byteLength;
+      this.readyToInstall.set(pageId, decoded);
       this.pagesStreamed++;
       this.batchesCompleted++;
     } catch (err: unknown) {
@@ -337,21 +510,33 @@ export class StreamingManager {
     this.pageDemandPriorities.clear();
     this.lastKnownPriorities.clear();
     this.readyToInstall.clear();
+    this.protectedAncestors.clear();
     this.totalNetworkBytes = this.meta.initialBytesDownloaded;
-    this.totalWireBytes = this.meta.initialBytesDownloaded;
+    this.totalWireBytes = this.meta.initialWireBytes;
     this.pagesStreamed = 0;
+    this.droppedPages = 0;
     this.batchesCompleted = 0;
     this.batchesAborted = 0;
     this.lastDemandCount = 0;
+    this.lastInstallFrame = -100;
   }
 
   isConverged(): boolean {
-    return (
-      this.activeBatches.size === 0 &&
-      this.readyToInstall.size === 0 &&
-      this.pageDemandPriorities.size === 0 &&
-      this.lastDemandCount === 0
-    );
+    if (
+      this.activeBatches.size > 0 ||
+      this.inFlightPages.size > 0 ||
+      this.readyToInstall.size > 0 ||
+      this.pageDemandPriorities.size > 0 ||
+      this.lastDemandCount > 0
+    ) {
+      return false;
+    }
+    // When the GPU pool is completely full, wait for freshly installed pages to finish their 8-frame
+    // feedback grace check so occluded pages finish settling before reporting steady-state convergence!
+    if (!this.pool.hasFreeSlots() && this.lastInstallFrame >= 0 && this.lastFeedbackFrame - this.lastInstallFrame < 10) {
+      return false;
+    }
+    return true;
   }
 
   getStats(): StreamingStats {
@@ -359,6 +544,7 @@ export class StreamingManager {
       totalNetworkBytes: this.totalNetworkBytes,
       totalWireBytes: this.totalWireBytes,
       pagesStreamed: this.pagesStreamed,
+      droppedPages: this.droppedPages,
       batchesCompleted: this.batchesCompleted,
       batchesAborted: this.batchesAborted,
       inFlightPages: this.inFlightPages.size,

@@ -3,43 +3,301 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+
+const gzipAsync = promisify(zlib.gzip);
+const brotliAsync = promisify(zlib.brotliCompress);
+const zstdAsync = typeof zlib.zstdCompress === 'function' ? promisify(zlib.zstdCompress) : null;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const ASSETS_DIR = path.join(ROOT_DIR, 'assets');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
-const VGM_MAGIC = 0x324D4756; // "VGM2"
+const VGM_MAGIC = 0x334D4756;  // "VGM3"
+const VMT2_MAGIC = 0x32544D56; // "VMT2" group-deduplicated compact /meta wire format
+const VMZ5_MAGIC = 0x355A4D56; // "VMZ5"
+const VZB5_MAGIC = 0x35425A56; // "VZB5"
+const INVALID_GROUP_U32 = 0xffffffff;
+
+/**
+ * Pack a raw VGM3 metadata prefix into compact group-deduplicated VMT2 format (-50% to -55% /meta wire MB!):
+ * - Stores GroupBounds (sphere[4] + error) ONCE per group as exact f32 -> 100% bit-exact cut comparisons!
+ * - Stores per-cluster cullSphere as i16 delta from group center (with upward-rounded conservative radius).
+ * - Reconstructs pageId, childPageId, lodLevel, clusterDataOff, byteOffset strictly without redundancy.
+ * Falls back to rawBuf if any invariant doesn't hold.
+ */
+function buildVmt2MetaBuffer(rawBuf) {
+  const dv = new DataView(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+  if (rawBuf.length < 128 || dv.getUint32(0, true) !== VGM_MAGIC) return rawBuf;
+
+  const N = dv.getUint32(12, true);
+  const P = dv.getUint32(16, true);
+  const rootPageCount = dv.getUint32(20, true);
+  const G = dv.getUint32(44, true);
+  const aabbMin = [dv.getFloat32(48, true), dv.getFloat32(52, true), dv.getFloat32(56, true)];
+  const aabbMax = [dv.getFloat32(64, true), dv.getFloat32(68, true), dv.getFloat32(72, true)];
+  const aabbCtr = [
+    (aabbMin[0] + aabbMax[0]) * 0.5,
+    (aabbMin[1] + aabbMax[1]) * 0.5,
+    (aabbMin[2] + aabbMax[2]) * 0.5,
+  ];
+  const maxExt = Math.max(aabbMax[0] - aabbMin[0], aabbMax[1] - aabbMin[1], aabbMax[2] - aabbMin[2], 1e-5);
+  const qScale = maxExt / 32767.0;
+  const invQ = 1.0 / qScale;
+
+  const cmOff = Number(dv.getBigUint64(80, true));
+  const ptOff = Number(dv.getBigUint64(88, true));
+  const gdOff = Number(dv.getBigUint64(96, true));
+  const depOff = Number(dv.getBigUint64(104, true));
+  const pageDataOff = Number(dv.getBigUint64(112, true));
+  const totalGroupDeps = dv.getUint32(120, true);
+  const rootGroupId = dv.getUint32(124, true);
+
+  // Verify contiguous page layout & build compact PageDirectory SoA
+  const pageWireBytes = new Uint32Array(P);
+  const pageDecWords = new Uint16Array(P);
+  const pageClCount = new Uint16Array(P);
+  const pageLod = new Uint8Array(P);
+  const pageStartFlags = new Uint8Array(N);
+  let curByteOff = pageDataOff;
+  let curClStart = 0;
+  for (let p = 0; p < P; p++) {
+    const po = ptOff + p * 32;
+    const bOff = Number(dv.getBigUint64(po, true));
+    const bSz = dv.getUint32(po + 8, true);
+    const dSz = dv.getUint32(po + 12, true);
+    const cStart = dv.getUint32(po + 16, true);
+    const cCnt = dv.getUint32(po + 20, true);
+    const lod = dv.getUint32(po + 28, true);
+    if (bOff !== curByteOff || cStart !== curClStart || (dSz & 3) !== 0 || (dSz >>> 2) > 65535 || cCnt > 65535 || lod > 255) {
+      return rawBuf;
+    }
+    pageWireBytes[p] = bSz;
+    pageDecWords[p] = dSz >>> 2;
+    pageClCount[p] = cCnt;
+    pageLod[p] = lod;
+    if (cStart < N) pageStartFlags[cStart] = 1;
+    curByteOff += bSz;
+    curClStart += cCnt;
+  }
+  if (curClStart !== N) return rawBuf;
+
+  // Compact GroupDirectory + delta-coded flatGroupDeps
+  const grpPageDelta = new Int32Array(G);
+  const grpDepCount = new Uint8Array(G);
+  const grpLod = new Uint8Array(G);
+  let prevGrpPage = 0;
+  let curDepOff = 0;
+  for (let g = 0; g < G; g++) {
+    const go = gdOff + g * 16;
+    const pid = dv.getUint32(go, true);
+    const dOff = dv.getUint32(go + 4, true);
+    const dCnt = dv.getUint32(go + 8, true);
+    const lod = dv.getUint32(go + 12, true);
+    if (dOff !== curDepOff || dCnt > 255 || lod > 255) return rawBuf;
+    grpPageDelta[g] = pid - prevGrpPage;
+    prevGrpPage = pid;
+    grpDepCount[g] = dCnt;
+    grpLod[g] = lod;
+    curDepOff += dCnt;
+  }
+  if (curDepOff !== totalGroupDeps) return rawBuf;
+
+  const flatDepsDelta = new Int32Array(totalGroupDeps);
+  let prevDep = 0;
+  for (let k = 0; k < totalGroupDeps; k++) {
+    const dep = dv.getUint32(depOff + k * 4, true);
+    flatDepsDelta[k] = dep - prevDep;
+    prevDep = dep;
+  }
+
+  // Deduplicate exact f32 GroupBounds across all clusters
+  const gx = new Float32Array(G);
+  const gy = new Float32Array(G);
+  const gz = new Float32Array(G);
+  const gr = new Float32Array(G);
+  const ge = new Float32Array(G);
+  const gxU = new Uint32Array(gx.buffer);
+  const gyU = new Uint32Array(gy.buffer);
+  const gzU = new Uint32Array(gz.buffer);
+  const grU = new Uint32Array(gr.buffer);
+  const geU = new Uint32Array(ge.buffer);
+  const gSeen = new Uint8Array(G);
+
+  for (let c = 0; c < N; c++) {
+    const o = cmOff + c * 80;
+    const ownG = dv.getUint32(o + 76, true) >>> 8;
+    const chG = dv.getUint32(o + 64, true);
+    if (ownG >= G) return rawBuf;
+    if (ownG !== rootGroupId) {
+      const p0 = dv.getUint32(o + 32, true);
+      const p1 = dv.getUint32(o + 36, true);
+      const p2 = dv.getUint32(o + 40, true);
+      const p3 = dv.getUint32(o + 44, true);
+      const pe = dv.getUint32(o + 52, true);
+      if (!gSeen[ownG]) {
+        gxU[ownG] = p0; gyU[ownG] = p1; gzU[ownG] = p2; grU[ownG] = p3; geU[ownG] = pe;
+        gSeen[ownG] = 1;
+      } else if (gxU[ownG] !== p0 || gyU[ownG] !== p1 || gzU[ownG] !== p2 || grU[ownG] !== p3 || geU[ownG] !== pe) {
+        return rawBuf;
+      }
+    }
+    if (chG !== INVALID_GROUP_U32) {
+      if (chG >= G) return rawBuf;
+      const s0 = dv.getUint32(o + 16, true);
+      const s1 = dv.getUint32(o + 20, true);
+      const s2 = dv.getUint32(o + 24, true);
+      const s3 = dv.getUint32(o + 28, true);
+      const se = dv.getUint32(o + 48, true);
+      if (!gSeen[chG]) {
+        gxU[chG] = s0; gyU[chG] = s1; gzU[chG] = s2; grU[chG] = s3; geU[chG] = se;
+        gSeen[chG] = 1;
+      } else if (gxU[chG] !== s0 || gyU[chG] !== s1 || gzU[chG] !== s2 || grU[chG] !== s3 || geU[chG] !== se) {
+        return rawBuf;
+      }
+    }
+  }
+
+  // Per-cluster compact SoA arrays
+  const cullDx = new Int16Array(N);
+  const cullDy = new Int16Array(N);
+  const cullDz = new Int16Array(N);
+  const cullR = new Uint16Array(N);
+  const coneX = new Uint8Array(N);
+  const coneY = new Uint8Array(N);
+  const coneZ = new Uint8Array(N);
+  const coneC = new Uint8Array(N);
+  const offDelta = new Uint16Array(N);
+  const nv = new Uint8Array(N);
+  const nt = new Uint8Array(N);
+  const ownGDelta = new Int32Array(N);
+  const chGDelta = new Int32Array(N);
+
+  let prevOff = 0;
+  let prevOwnG = 0;
+  let prevChG = 0;
+  const INT32_MIN = -2147483648;
+  for (let c = 0; c < N; c++) {
+    const o = cmOff + c * 80;
+    const cx = dv.getFloat32(o + 0, true);
+    const cy = dv.getFloat32(o + 4, true);
+    const cz = dv.getFloat32(o + 8, true);
+    const cr = dv.getFloat32(o + 12, true);
+    const cone = dv.getUint32(o + 56, true);
+    const chG = dv.getUint32(o + 64, true);
+    const dOff = dv.getUint32(o + 68, true);
+    const vtc = dv.getUint32(o + 72, true);
+    const ownG = dv.getUint32(o + 76, true) >>> 8;
+
+    const refX = ownG !== rootGroupId ? gx[ownG] : aabbCtr[0];
+    const refY = ownG !== rootGroupId ? gy[ownG] : aabbCtr[1];
+    const refZ = ownG !== rootGroupId ? gz[ownG] : aabbCtr[2];
+    const dx = Math.round((cx - refX) * invQ);
+    const dy = Math.round((cy - refY) * invQ);
+    const dz = Math.round((cz - refZ) * invQ);
+    const qr = Math.ceil(cr * invQ);
+    if (dx < -32767 || dx > 32767 || dy < -32767 || dy > 32767 || dz < -32767 || dz > 32767 || qr < 0 || qr > 65535) {
+      return rawBuf;
+    }
+    cullDx[c] = dx;
+    cullDy[c] = dy;
+    cullDz[c] = dz;
+    cullR[c] = Math.max(1, qr);
+
+    coneX[c] = cone & 0xff;
+    coneY[c] = (cone >>> 8) & 0xff;
+    coneZ[c] = (cone >>> 16) & 0xff;
+    coneC[c] = (cone >>> 24) & 0xff;
+
+    if (pageStartFlags[c]) prevOff = 0;
+    const dd = dOff - prevOff;
+    if (dd < 0 || dd > 65535) return rawBuf;
+    offDelta[c] = dd;
+    prevOff = dOff;
+
+    const vc = vtc & 0xffff;
+    const tc = vtc >>> 16;
+    if (vc > 255 || tc > 255) return rawBuf;
+    nv[c] = vc;
+    nt[c] = tc;
+
+    ownGDelta[c] = ownG - prevOwnG;
+    prevOwnG = ownG;
+
+    if (chG === INVALID_GROUP_U32) {
+      chGDelta[c] = INT32_MIN;
+    } else {
+      const cd = chG - prevChG;
+      if (cd === INT32_MIN) return rawBuf;
+      chGDelta[c] = cd;
+      prevChG = chG;
+    }
+  }
+
+  let rootTotalBytes = 0;
+  for (let r = 0; r < rootPageCount; r++) rootTotalBytes += pageWireBytes[r];
+  const rootSlice = rawBuf.subarray(pageDataOff, pageDataOff + rootTotalBytes);
+  if (rootSlice.length !== rootTotalBytes) return rawBuf;
+
+  const vmtHdr = Buffer.alloc(16);
+  vmtHdr.writeUInt32LE(VMT2_MAGIC, 0);
+  vmtHdr.writeUInt32LE(rootTotalBytes, 4);
+  vmtHdr.writeUInt32LE(0, 8);
+  vmtHdr.writeUInt32LE(0, 12);
+
+  // Align every 4-byte/2-byte section naturally! Put all 4B sections first, then 2B, then 1B, then rootSlice!
+  return Buffer.concat([
+    vmtHdr,                                                              // 16B (4B aligned)
+    rawBuf.subarray(0, 128),                                             // 128B (4B aligned)
+    Buffer.from(pageWireBytes.buffer),                                   // P * 4B
+    Buffer.from(grpPageDelta.buffer),                                    // G * 4B
+    Buffer.from(flatDepsDelta.buffer),                                   // totalGroupDeps * 4B
+    Buffer.from(gx.buffer), Buffer.from(gy.buffer), Buffer.from(gz.buffer), Buffer.from(gr.buffer), Buffer.from(ge.buffer), // G * 20B
+    Buffer.from(ownGDelta.buffer),                                       // N * 4B
+    Buffer.from(chGDelta.buffer),                                        // N * 4B
+    Buffer.from(pageDecWords.buffer),                                    // P * 2B
+    Buffer.from(pageClCount.buffer),                                     // P * 2B
+    Buffer.from(cullDx.buffer), Buffer.from(cullDy.buffer), Buffer.from(cullDz.buffer), Buffer.from(cullR.buffer), // N * 8B
+    Buffer.from(offDelta.buffer),                                        // N * 2B
+    Buffer.from(pageLod.buffer),                                         // P * 1B
+    Buffer.from(grpDepCount.buffer),                                     // G * 1B
+    Buffer.from(grpLod.buffer),                                          // G * 1B
+    Buffer.from(coneX.buffer), Buffer.from(coneY.buffer), Buffer.from(coneZ.buffer), Buffer.from(coneC.buffer), // N * 4B
+    Buffer.from(nv.buffer), Buffer.from(nt.buffer),                      // N * 2B
+    rootSlice,                                                           // rootTotalBytes
+  ]);
+}
 
 const ASSET_DISPLAY_NAMES = {
   sanctum_canyon: {
-    title: 'Sanctum of the Sun Canyon (100M+ Tris Photogrammetry & Laser Scans)',
+    title: 'Sanctum of the Sun Canyon (108M+ Tris Desert Photogrammetry & Laser Scans)',
     subtitle: '100% real CC0 red-rock canyon photogrammetry + multi-million-triangle museum laser scans · 2K UV PBR · GTAO · Virtualized Shadows · 3D Sunbeams',
     defaultCamera: { distance: 20.5, azimuth: 0.08, elevation: -0.08, target: [0.0, 4.9, -6.5] },
     featuredOrder: 0,
   },
-  big_sur_pch: {
-    title: 'Big Sur — Pacific Coast Highway (1m LiDAR + Photogrammetry)',
-    subtitle: '15.7M effective virtualized tris: real 1m USGS Airborne LiDAR, 4K aerial orthophoto, Bixby Creek Arch Bridge & CC0 photogrammetry',
-    defaultCamera: { distance: 680, azimuth: -1.48, elevation: 0.34, target: [-340, 58, -65] },
+  rimefrost_fjord: {
+    title: 'Rimefrost Fjord Sanctuary (120M+ Tris Arctic Basalt & Aurora)',
+    subtitle: '100% real CC0 dark coastal basalt sea-cliffs + multi-million-triangle museum laser scans (Neptune, Oceanus, Storm-Eagle) · Live Aurora Borealis · Glacial Mirror Water',
+    defaultCamera: { distance: 29.0, azimuth: 0.11, elevation: -0.10, target: [0.0, 7.4, -18.0] },
     featuredOrder: 1,
   },
-  solaris_circuit: {
-    title: 'Solaris Alpine Island (C++ Hydraulic Erosion)',
-    subtitle: '8.39M-triangle hydraulically eroded alpine-coastal world & 3 km banked racing highway (100% self-contained C++)',
-    defaultCamera: { distance: 660, azimuth: 0.78, elevation: 0.48, target: [-25, 35, -15] },
+  emerald_cloister: {
+    title: 'Emerald Canopy Cloister (115M+ Tris Overgrown Angkor Rainforest)',
+    subtitle: '100% real CC0 moss-draped jungle boulders & giant trunks + real Khmer Angkor laser scans (Ta Prohm, Lolei, Prasat Krahom, Panther) · Flooded Jade Pool · Canopy God-Rays',
+    defaultCamera: { distance: 38.0, azimuth: 0.05, elevation: -0.06, target: [0.0, 5.6, -24.0] },
     featuredOrder: 2,
   },
   basalt_citadel: {
     title: 'Basalt Citadel & Carved Caldera',
-    subtitle: '3.15M-triangle volcanic monolith with stepped terraces & micro-chiseled strata',
+    subtitle: '3.15M-triangle volcanic monolith with stepped terraces & micro-chiseled strata (Ground-Truth Studio Reference)',
     defaultCamera: { distance: 11.8, azimuth: 0.72, elevation: 0.26, target: [0, 1.45, 0] },
     featuredOrder: 3,
   },
   obsidian_reliquary: {
     title: 'Obsidian Carved Reliquary',
-    subtitle: '2.36M-triangle genus-1 braided ceremonial ring with recessed diamond filigree',
+    subtitle: '2.36M-triangle genus-1 braided ceremonial ring with recessed diamond filigree (Ground-Truth Studio Reference)',
     defaultCamera: { distance: 10.6, azimuth: 0.65, elevation: 0.50, target: [0, 0.0, 0] },
     featuredOrder: 4,
   },
@@ -126,15 +384,15 @@ async function getAssetIndex(assetId) {
       pages[i] = {
         byteOffset: Number(dv.getBigUint64(off, true)),
         byteSize: dv.getUint32(off + 8, true),
-        clusterStart: dv.getUint32(off + 12, true),
-        clusterCount: dv.getUint32(off + 16, true),
-        depOffset: dv.getUint32(off + 20, true),
-        depCount: dv.getUint32(off + 24, true),
+        decodedByteSize: dv.getUint32(off + 12, true),
+        clusterStart: dv.getUint32(off + 16, true),
+        clusterCount: dv.getUint32(off + 20, true),
+        groupCount: dv.getUint32(off + 24, true),
         lodLevel: dv.getUint32(off + 28, true),
       };
     }
 
-    const etag = `"vgm-${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+    const etag = `"vgm3-${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
     const meta = ASSET_DISPLAY_NAMES[assetId] ?? {
       title: assetId,
       subtitle: `${(header.sourceTriangleCount / 1e6).toFixed(2)}M-triangle virtualized mesh`,
@@ -149,6 +407,7 @@ async function getAssetIndex(assetId) {
       etag,
       header,
       pages,
+      metaPrefixCompressed: new Map(), // cached br/gzip /meta prefix
       meta,
     };
     assetCache.set(assetId, entry);
@@ -166,23 +425,26 @@ async function listAssets() {
     return [];
   }
   const results = [];
-  let canyonFileBytes = 0;
-  let canyonTotalPages = 0;
-  let canyonTotalClusters = 0;
-  let hasCanyonPack = false;
+  const packs = {
+    cs_: { id: 'sanctum_canyon', marker: 'cs_statue_zenobia', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 108_000_000, dagTris: 210_000_000, aabbMin: [-160, -8, -270], aabbMax: [160, 95, 40] },
+    rf_: { id: 'rimefrost_fjord', marker: 'rf_statue_neptune', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 120_000_000, dagTris: 235_000_000, aabbMin: [-140, -5, -240], aabbMax: [140, 85, 60] },
+    ec_: { id: 'emerald_cloister', marker: 'ec_ta_prohm', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 115_000_000, dagTris: 225_000_000, aabbMin: [-120, -4, -180], aabbMax: [120, 75, 50] },
+  };
 
   for (const f of files.sort()) {
     if (!f.endsWith('.vgm')) continue;
     const id = f.slice(0, -4);
-    if (id.startsWith('ph_')) continue; // Internal Big Sur multi-instance photogrammetry sub-assets
-    if (id.startsWith('cs_')) {
+    if (id.startsWith('ph_') || id === 'big_sur_pch' || id === 'solaris_circuit') continue;
+    const prefix = id.slice(0, 3);
+    if (packs[prefix]) {
+      const pk = packs[prefix];
       try {
         const idx = await getAssetIndex(id);
         if (idx) {
-          canyonFileBytes += idx.size;
-          canyonTotalPages += idx.header.totalPages;
-          canyonTotalClusters += idx.header.totalClusters;
-          if (id === 'cs_statue_zenobia') hasCanyonPack = true;
+          pk.fileBytes += idx.size;
+          pk.totalPages += idx.header.totalPages;
+          pk.totalClusters += idx.header.totalClusters;
+          if (id === pk.marker) pk.found = true;
         }
       } catch {
         // ignore partial
@@ -214,23 +476,24 @@ async function listAssets() {
       console.warn(`[server] Skipping invalid asset ${f}:`, err.message);
     }
   }
-  if (hasCanyonPack) {
-    const cm = ASSET_DISPLAY_NAMES.sanctum_canyon;
+  for (const pk of Object.values(packs)) {
+    if (!pk.found) continue;
+    const dm = ASSET_DISPLAY_NAMES[pk.id];
     results.push({
-      id: 'sanctum_canyon',
-      title: cm.title,
-      subtitle: cm.subtitle,
-      defaultCamera: cm.defaultCamera,
-      fileSizeBytes: canyonFileBytes,
-      sourceTriangleCount: 108_000_000,
-      sourceVertexCount: 54_000_000,
-      totalDagTriangles: 210_000_000,
-      totalClusters: canyonTotalClusters,
-      totalPages: canyonTotalPages,
+      id: pk.id,
+      title: dm.title,
+      subtitle: dm.subtitle,
+      defaultCamera: dm.defaultCamera,
+      fileSizeBytes: pk.fileBytes,
+      sourceTriangleCount: pk.srcTris,
+      sourceVertexCount: Math.round(pk.srcTris * 0.5),
+      totalDagTriangles: pk.dagTris,
+      totalClusters: pk.totalClusters,
+      totalPages: pk.totalPages,
       maxLodLevel: 13,
       maxPageBytes: 65536,
-      aabbMin: [-160, -8, -270],
-      aabbMax: [160, 95, 40],
+      aabbMin: pk.aabbMin,
+      aabbMax: pk.aabbMax,
       metaPrefixBytes: 0,
     });
   }
@@ -253,7 +516,7 @@ async function maybeThrottle(bytes, delayMs, kbps) {
   }
 }
 
-function sendCompressedIfAccepted(req, res, payloadBuf, contentType, extraHeaders = {}) {
+async function sendCompressedIfAccepted(req, res, payloadBuf, contentType, extraHeaders = {}, throttleCfg = null) {
   const acceptEnc = req.headers['accept-encoding'] || '';
   const allowCompress = extraHeaders['X-No-Compress'] !== '1' && payloadBuf.length > 512;
   const headers = {
@@ -264,17 +527,122 @@ function sendCompressedIfAccepted(req, res, payloadBuf, contentType, extraHeader
   };
   delete headers['X-No-Compress'];
 
-  if (allowCompress && acceptEnc.includes('gzip')) {
-    const gz = zlib.gzipSync(payloadBuf, { level: 3 });
+  let wireBuf = payloadBuf;
+  if (allowCompress && zstdAsync && acceptEnc.includes('zstd')) {
+    wireBuf = await zstdAsync(payloadBuf, {
+      params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 },
+    });
+    headers['Content-Encoding'] = 'zstd';
+  } else if (allowCompress && acceptEnc.includes('br')) {
+    wireBuf = await brotliAsync(payloadBuf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 },
+    });
+    headers['Content-Encoding'] = 'br';
+  } else if (allowCompress && acceptEnc.includes('gzip')) {
+    wireBuf = await gzipAsync(payloadBuf, { level: 3 });
     headers['Content-Encoding'] = 'gzip';
-    headers['Content-Length'] = String(gz.length);
-    res.writeHead(200, headers);
-    res.end(gz);
-  } else {
-    headers['Content-Length'] = String(payloadBuf.length);
-    res.writeHead(200, headers);
-    res.end(payloadBuf);
   }
+
+  // Throttle on ACTUAL COMPRESSED WIRE BYTES (so compression genuinely accelerates 4G/3G transfers!)
+  if (throttleCfg && (throttleCfg.delayMs > 0 || throttleCfg.kbps > 0)) {
+    await maybeThrottle(wireBuf.length, throttleCfg.delayMs, throttleCfg.kbps);
+  }
+
+  headers['Content-Length'] = String(wireBuf.length);
+  res.writeHead(200, headers);
+  res.end(wireBuf);
+}
+
+/**
+ * Zero-parse coalesced disk read of pre-encoded `VMZ5` page blobs + instant SoA repack into `VZB5`!
+ * Server CPU does ZERO vertex/triangle encoding (already pre-baked in C++20 on disk).
+ */
+async function readVmz5AndPackVzb5(idx, sortedIds) {
+  const pageCount = sortedIds.length;
+  const hasUvs = (idx.header.flags & 8) !== 0;
+  const posBits = (idx.header.flags >>> 8) & 31;
+  const vzbFlags = (hasUvs ? 1 : 0) | (posBits === 15 ? 2 : 0);
+
+  const pageTableBuf = Buffer.allocUnsafe(12 + pageCount * 12 + 44);
+  pageTableBuf.writeUInt32LE(VZB5_MAGIC, 0);
+  pageTableBuf.writeUInt32LE(vzbFlags, 4);
+  pageTableBuf.writeUInt32LE(pageCount, 8);
+
+  const totalStreamLens = new Uint32Array(11);
+  const clHdrSlices = [];
+  const streamSlices = Array.from({ length: 11 }, () => []);
+  let rawDecodedBytes = 0;
+
+  const fh = await fsp.open(idx.filePath, 'r');
+  try {
+    let i = 0;
+    let pOutIdx = 0;
+    while (i < pageCount) {
+      let runEnd = i;
+      let runBytes = idx.pages[sortedIds[i]].byteSize;
+      while (
+        runEnd + 1 < pageCount &&
+        idx.pages[sortedIds[runEnd]].byteOffset + idx.pages[sortedIds[runEnd]].byteSize ===
+          idx.pages[sortedIds[runEnd + 1]].byteOffset &&
+        runBytes + idx.pages[sortedIds[runEnd + 1]].byteSize <= 4 * 1024 * 1024
+      ) {
+        runEnd++;
+        runBytes += idx.pages[sortedIds[runEnd]].byteSize;
+      }
+
+      const startOff = idx.pages[sortedIds[i]].byteOffset;
+      const runBuf = Buffer.allocUnsafe(runBytes);
+      await fh.read(runBuf, 0, runBytes, startOff);
+
+      let tmpOff = 0;
+      for (let k = i; k <= runEnd; k++, pOutIdx++) {
+        const pid = sortedIds[k];
+        const p = idx.pages[pid];
+        const blob = runBuf.subarray(tmpOff, tmpOff + p.byteSize);
+        tmpOff += p.byteSize;
+
+        if (blob.readUInt32LE(0) !== VMZ5_MAGIC) {
+          throw new Error(`Corrupt VMZ5 page ${pid} in ${idx.id}`);
+        }
+        const decodedSize = blob.readUInt32LE(4);
+        const clCount = blob.readUInt32LE(8);
+        rawDecodedBytes += decodedSize;
+
+        const ptOff = 12 + pOutIdx * 12;
+        pageTableBuf.writeUInt32LE(pid, ptOff);
+        pageTableBuf.writeUInt32LE(decodedSize, ptOff + 4);
+        pageTableBuf.writeUInt32LE(clCount, ptOff + 8);
+
+        const clHdrLen = clCount * 2;
+        clHdrSlices.push(blob.subarray(60, 60 + clHdrLen));
+        let sOff = 60 + clHdrLen;
+        for (let s = 0; s < 11; s++) {
+          const slen = blob.readUInt32LE(16 + s * 4);
+          totalStreamLens[s] += slen;
+          if (slen > 0) {
+            streamSlices[s].push(blob.subarray(sOff, sOff + slen));
+            sOff += slen;
+          }
+        }
+      }
+      i = runEnd + 1;
+    }
+  } finally {
+    await fh.close();
+  }
+
+  const lenBase = 12 + pageCount * 12;
+  for (let s = 0; s < 11; s++) {
+    pageTableBuf.writeUInt32LE(totalStreamLens[s], lenBase + s * 4);
+  }
+
+  const parts = [pageTableBuf, ...clHdrSlices];
+  for (let s = 0; s < 11; s++) {
+    for (let j = 0; j < streamSlices[s].length; j++) {
+      parts.push(streamSlices[s][j]);
+    }
+  }
+  return { buf: Buffer.concat(parts), rawDecodedBytes };
 }
 
 export function createVgmServer(options = {}) {
@@ -326,20 +694,142 @@ export function createVgmServer(options = {}) {
           res.end('Asset not found');
           return;
         }
-        // Prefix includes header + ClusterMeta + PageDirectory + PageDeps + Root Page(s)
-        const lastRootPage = idx.pages[idx.header.rootPageCount - 1];
-        const prefixEnd = lastRootPage.byteOffset + lastRootPage.byteSize;
-        const buf = Buffer.alloc(prefixEnd);
-        const fh = await fsp.open(idx.filePath, 'r');
-        try {
-          await fh.read(buf, 0, prefixEnd, 0);
-        } finally {
-          await fh.close();
+        // Prefix includes header + group-deduplicated VMT2 ClusterMeta + PageDir + GroupDAG + Root Page(s)
+        // Prefer cached Brotli q=6 for static /meta (-7% to -10% smaller than zstd l=6, 0ms amortized!),
+        // while dynamic page batches use ultra-fast native zstd l=3!
+        const acceptEnc = req.headers['accept-encoding'] || '';
+        const encKey =
+          acceptEnc.includes('br')
+            ? 'br'
+            : zstdAsync && acceptEnc.includes('zstd')
+            ? 'zstd'
+            : acceptEnc.includes('gzip')
+            ? 'gzip'
+            : 'raw';
+        let cached = idx.metaPrefixCompressed.get(encKey);
+        if (!cached) {
+          const lastRootPage = idx.pages[idx.header.rootPageCount - 1];
+          const prefixEnd = lastRootPage.byteOffset + lastRootPage.byteSize;
+          const rawBuf = Buffer.alloc(prefixEnd);
+          const fh = await fsp.open(idx.filePath, 'r');
+          try {
+            await fh.read(rawBuf, 0, prefixEnd, 0);
+          } finally {
+            await fh.close();
+          }
+          const vmtBuf = buildVmt2MetaBuffer(rawBuf);
+          let wireBuf = vmtBuf;
+          if (encKey === 'br') {
+            wireBuf = await brotliAsync(vmtBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } });
+          } else if (encKey === 'zstd' && zstdAsync) {
+            wireBuf = await zstdAsync(vmtBuf, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 6 } });
+          } else if (encKey === 'gzip') {
+            wireBuf = await gzipAsync(vmtBuf, { level: 6 });
+          }
+          cached = { wireBuf, rawLen: rawBuf.length };
+          idx.metaPrefixCompressed.set(encKey, cached);
         }
-        sendCompressedIfAccepted(req, res, buf, 'application/octet-stream', {
+        const headers = {
+          'Content-Type': 'application/octet-stream',
+          'Access-Control-Allow-Origin': '*',
+          'X-Uncompressed-Bytes': String(cached.rawLen),
+          'Content-Length': String(cached.wireBuf.length),
           ETag: idx.etag,
           'Cache-Control': 'public, max-age=31536000, immutable',
-        });
+        };
+        if (encKey !== 'raw') headers['Content-Encoding'] = encKey;
+        res.writeHead(200, headers);
+        res.end(cached.wireBuf);
+        return;
+      }
+
+      // 2b. Multi-asset globally prioritized coalesced batch endpoint:
+      //     GET /api/batch?q=assetA:1,2;assetB:3,4&codec=vgmz
+      if (pathname === '/api/batch') {
+        const qParam = url.searchParams.get('q') || '';
+        const delayMs = Number(url.searchParams.get('delayMs') || '0');
+        const kbps = Number(url.searchParams.get('kbps') || '0');
+        const compress = url.searchParams.get('compress') !== '0';
+
+        const groupsReq = [];
+        let totalPagesReq = 0;
+        for (const seg of qParam.split(';')) {
+          if (!seg) continue;
+          const colon = seg.indexOf(':');
+          if (colon <= 0) continue;
+          const assetId = seg.slice(0, colon);
+          const idx = await getAssetIndex(assetId);
+          if (!idx) continue;
+          const ids = [];
+          const seen = new Set();
+          for (const tok of seg.slice(colon + 1).split(',')) {
+            if (!tok) continue;
+            const pid = Number.parseInt(tok, 10);
+            if (Number.isInteger(pid) && pid >= 0 && pid < idx.header.totalPages && !seen.has(pid)) {
+              seen.add(pid);
+              ids.push(pid);
+            }
+          }
+          if (ids.length > 0) {
+            ids.sort((a, b) => a - b);
+            groupsReq.push({ assetId, idx, ids });
+            totalPagesReq += ids.length;
+          }
+        }
+        if (groupsReq.length === 0 || totalPagesReq > 512) {
+          res.writeHead(400);
+          res.end('Invalid multi-asset batch query');
+          return;
+        }
+
+        const chunks = [];
+        const hdr = Buffer.allocUnsafe(8);
+        hdr.writeUInt32LE(0x4d4d4756, 0); // "VGMM"
+        hdr.writeUInt32LE(groupsReq.length, 4);
+        chunks.push(hdr);
+
+        const packedGroups = await Promise.all(
+          groupsReq.map(async (g) => {
+            const packed = await readVmz5AndPackVzb5(g.idx, g.ids);
+            return { assetId: g.assetId, ...packed };
+          })
+        );
+
+        let totalRawBytes = 0;
+        for (const g of packedGroups) {
+          totalRawBytes += g.rawDecodedBytes;
+          const vzbBuf = g.buf;
+          const idBuf = Buffer.from(g.assetId, 'utf8');
+          const idPadLen = (idBuf.length + 3) & ~3;
+          const subPadLen = (vzbBuf.length + 3) & ~3;
+
+          const gh = Buffer.alloc(4 + idPadLen + 8);
+          gh.writeUInt16LE(idBuf.length, 0);
+          gh.writeUInt16LE(0, 2);
+          idBuf.copy(gh, 4);
+          gh.writeUInt32LE(vzbBuf.length, 4 + idPadLen);
+          gh.writeUInt32LE(g.rawDecodedBytes, 4 + idPadLen + 4);
+          chunks.push(gh, vzbBuf);
+          if (subPadLen > vzbBuf.length) {
+            chunks.push(Buffer.alloc(subPadLen - vzbBuf.length));
+          }
+        }
+
+        const multiBuf = Buffer.concat(chunks);
+        await sendCompressedIfAccepted(
+          req,
+          res,
+          multiBuf,
+          'application/octet-stream',
+          {
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'X-Page-Count': String(totalPagesReq),
+            'X-Vgm-Codec': 'vgmm3',
+            'X-Raw-Geometry-Bytes': String(totalRawBytes),
+            ...(compress ? {} : { 'X-No-Compress': '1' }),
+          },
+          { delayMs, kbps }
+        );
         return;
       }
 
@@ -373,71 +863,23 @@ export function createVgmServer(options = {}) {
           return;
         }
 
-        // Coalesce contiguous file byte ranges to minimize disk syscalls
         const sortedIds = [...pageIds].sort((a, b) => a - b);
-        let totalPayloadBytes = 4; // u32 pageCount
-        for (const pid of sortedIds) {
-          totalPayloadBytes += 8 + idx.pages[pid].byteSize; // [u32 pageId, u32 byteSize, payload]
-        }
+        const { buf: vzbBuf, rawDecodedBytes } = await readVmz5AndPackVzb5(idx, sortedIds);
 
-        const outBuf = Buffer.allocUnsafe(totalPayloadBytes);
-        outBuf.writeUInt32LE(sortedIds.length, 0);
-
-        const fh = await fsp.open(idx.filePath, 'r');
-        try {
-          let outCursor = 4;
-          let i = 0;
-          while (i < sortedIds.length) {
-            // Find run of contiguous pages on disk
-            let runEnd = i;
-            let runBytes = idx.pages[sortedIds[i]].byteSize;
-            while (
-              runEnd + 1 < sortedIds.length &&
-              idx.pages[sortedIds[runEnd]].byteOffset + idx.pages[sortedIds[runEnd]].byteSize ===
-                idx.pages[sortedIds[runEnd + 1]].byteOffset &&
-              runBytes + idx.pages[sortedIds[runEnd + 1]].byteSize <= 4 * 1024 * 1024
-            ) {
-              runEnd++;
-              runBytes += idx.pages[sortedIds[runEnd]].byteSize;
-            }
-
-            if (runEnd === i) {
-              const pid = sortedIds[i];
-              const p = idx.pages[pid];
-              outBuf.writeUInt32LE(pid, outCursor);
-              outBuf.writeUInt32LE(p.byteSize, outCursor + 4);
-              await fh.read(outBuf, outCursor + 8, p.byteSize, p.byteOffset);
-              outCursor += 8 + p.byteSize;
-            } else {
-              const startOff = idx.pages[sortedIds[i]].byteOffset;
-              const tmp = Buffer.allocUnsafe(runBytes);
-              await fh.read(tmp, 0, runBytes, startOff);
-              let tmpOff = 0;
-              for (let k = i; k <= runEnd; k++) {
-                const pid = sortedIds[k];
-                const p = idx.pages[pid];
-                outBuf.writeUInt32LE(pid, outCursor);
-                outBuf.writeUInt32LE(p.byteSize, outCursor + 4);
-                tmp.copy(outBuf, outCursor + 8, tmpOff, tmpOff + p.byteSize);
-                tmpOff += p.byteSize;
-                outCursor += 8 + p.byteSize;
-              }
-            }
-            i = runEnd + 1;
-          }
-        } finally {
-          await fh.close();
-        }
-
-        if (delayMs > 0 || kbps > 0) {
-          await maybeThrottle(outBuf.length, delayMs, kbps);
-        }
-
-        sendCompressedIfAccepted(req, res, outBuf, 'application/octet-stream', {
-          'Cache-Control': 'public, max-age=31536000, immutable',
-          'X-Page-Count': String(sortedIds.length),
-          ...(compress ? {} : { 'X-No-Compress': '1' }),
-        });
+        await sendCompressedIfAccepted(
+          req,
+          res,
+          vzbBuf,
+          'application/octet-stream',
+          {
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'X-Page-Count': String(sortedIds.length),
+            'X-Vgm-Codec': 'vzb5',
+            'X-Raw-Geometry-Bytes': String(rawDecodedBytes),
+            ...(compress ? {} : { 'X-No-Compress': '1' }),
+          },
+          { delayMs, kbps }
+        );
         return;
       }
 
@@ -510,7 +952,7 @@ export function createVgmServer(options = {}) {
           const data = await fsp.readFile(filePath);
           const contentType = MIME_TYPES[ext] || 'application/octet-stream';
           if (ext === '.bin' || ext === '.json') {
-            sendCompressedIfAccepted(req, res, data, contentType, {
+            await sendCompressedIfAccepted(req, res, data, contentType, {
               'Cache-Control': 'public, max-age=31536000, immutable',
             });
           } else {

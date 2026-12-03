@@ -284,6 +284,17 @@ export class OrbitCamera {
     this.targetCenter[2] += (-right[2] * dx + camUp[2] * dy) * scale;
   }
 
+  /**
+   * Direct world-space translation for responsive WASD free-fly (updates targetCenter directly
+   * without reading back lagging damped target, preserving buttery inertia at full speed!).
+   */
+  translateTarget(dx: number, dy: number, dz: number): void {
+    this.directActive = false;
+    this.targetCenter[0] += dx;
+    this.targetCenter[1] += dy;
+    this.targetCenter[2] += dz;
+  }
+
   update(dtSec: number, aspect: number, snap = false): boolean {
     const prevEx = this.eyePos[0], prevEy = this.eyePos[1], prevEz = this.eyePos[2];
     const prevTx = this.target[0], prevTy = this.target[1], prevTz = this.target[2];

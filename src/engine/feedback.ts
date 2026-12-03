@@ -59,7 +59,7 @@ export class GpuFeedbackRing {
     this.cpuGroupRequests = new Uint32Array(totalGroups);
     this.cpuPageLastUsed = new Uint32Array(totalPages);
 
-    this.slots = [0, 1].map((i) => ({
+    this.slots = [0, 1, 2].map((i) => ({
       buffer: device.createBuffer({
         label: `vgm-feedback-readback-${i}`,
         size: this.totalSlotBytes,

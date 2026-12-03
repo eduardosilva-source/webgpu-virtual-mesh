@@ -4,6 +4,50 @@ export interface PoolUploadStats {
   bytesUploaded: number;
   pagesInstalled: number;
   pagesEvicted: number;
+  pagesRejected?: number;
+}
+
+export interface IPagePool {
+  readonly meta: VgmMetadata;
+  readonly maxPageBytes: number;
+  readonly pageStrideWords: number;
+  readonly maxSlots: number;
+  readonly budgetBytes: number;
+  readonly groupBitsWordOffset: number;
+  readonly groupBitWordsCount: number;
+  readonly pagePoolBuffer: GPUBuffer;
+  readonly pageTableBuffer: GPUBuffer;
+  readonly pageLoadFramesBuffer: GPUBuffer;
+
+  isResident(pageId: number): boolean;
+  isGroupReady(groupId: number): boolean;
+  notifyCameraOrLodChanged(): void;
+  hasFreeSlots(): boolean;
+  updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void;
+  canAccommodate(incomingPageId: number, incomingPrio: number): boolean;
+  filterAdmissibleCandidates(
+    candidates: Array<{ pageId: number; lod: number; prio: number }>,
+    alreadyCommittedCount: number,
+    currentFrame: number,
+    protectedResidentPages?: Set<number>
+  ): Set<number>;
+  installPagesBatch(
+    batch: Array<{ pageId: number; payload: Uint8Array; priority: number }>,
+    currentFrame: number,
+    pin?: boolean,
+    protectedResidentPages?: Set<number>
+  ): PoolUploadStats;
+  resetToRootOnly(): void;
+  getStats(): {
+    residentPages: number;
+    maxSlots: number;
+    totalPages: number;
+    residentGeometryBytes: number;
+    poolAllocatedBytes: number;
+    totalEvictions: number;
+    totalInstalls: number;
+  };
+  destroy(): void;
 }
 
 /**
@@ -15,7 +59,7 @@ export interface PoolUploadStats {
  *   [totalPages .. totalPages+groupBitWords-1]: 1-bit per-group groupReady bitmask
  * keeping compute storage buffer count at 7 (100% portable within universal limit of 8).
  */
-export class GpuPagePool {
+export class GpuPagePool implements IPagePool {
   readonly device: GPUDevice;
   readonly meta: VgmMetadata;
   readonly maxPageBytes: number;
@@ -39,6 +83,8 @@ export class GpuPagePool {
   // Stationary-camera eviction epoch prevents Hi-Z parent/child ping-pong thrashing!
   readonly evictedAtCameraEpoch: Uint32Array;
   private cameraEpoch = 1;
+  private lastCameraChangeFrame = 0;
+  private lastObservedFrame = 0;
 
   // Per-group watertight residency state
   readonly groupReady: Uint8Array;
@@ -129,8 +175,8 @@ export class GpuPagePool {
     device.queue.writeBuffer(this.pageTableBuffer, 0, initCombined);
 
     this.stagingCapacityBytes = Math.min(
-      2 * 1024 * 1024,
-      Math.max(this.maxPageBytes * 32, 256 * 1024)
+      4 * 1024 * 1024,
+      Math.max(this.maxPageBytes * 64, 512 * 1024)
     );
     this.stagingBuffer = device.createBuffer({
       label: 'vgm-page-upload-staging',
@@ -244,6 +290,98 @@ export class GpuPagePool {
 
   notifyCameraOrLodChanged(): void {
     this.cameraEpoch++;
+    this.lastCameraChangeFrame = this.lastObservedFrame;
+  }
+
+  hasFreeSlots(): boolean {
+    return this.freeSlots.length > 0;
+  }
+
+  /**
+   * Exact-capacity slot admission planner:
+   * Given prioritized missing candidate pages (already sorted highest priority / ancestors first)
+   * and the number of pages already in-flight / ready-to-install for this pool, returns ONLY the
+   * exact subset of page IDs that have a verified free or legitimately evictable slot.
+   * Eliminates the "1 free slot approves 128 pages -> 127 dropped on floor -> infinite re-fetch" bug!
+   */
+  filterAdmissibleCandidates(
+    candidates: Array<{ pageId: number; lod: number; prio: number }>,
+    alreadyCommittedCount: number,
+    currentFrame: number,
+    protectedResidentPages?: Set<number>
+  ): Set<number> {
+    this.lastObservedFrame = Math.max(this.lastObservedFrame, currentFrame);
+    const allowed = new Set<number>();
+    if (candidates.length === 0) return allowed;
+
+    let freeBudget = this.freeSlots.length;
+    // Compare GPU pageLastUsedFrame strictly against lastFeedbackGpuFrame (ZERO async readback lag bias!)
+    const refFrame = this.lastFeedbackGpuFrame;
+    const cameraSettled = currentFrame - this.lastCameraChangeFrame > 24;
+
+    // Count genuinely evictable stale slots (off-screen/occluded >= 5 GPU frames)
+    // + sorted active evictable priorities (only while camera is still actively settling!)
+    let staleEvictable = 0;
+    const activeEvictablePrios: number[] = [];
+
+    for (let slot = 0; slot < this.maxSlots; slot++) {
+      const pid = this.slotToPage[slot];
+      if (pid < 0) continue;
+      if (protectedResidentPages?.has(pid)) continue;
+      if (!this.isPageEvictable(pid)) continue;
+
+      const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
+      // Brief grace period (8 frames) so 3-slot async GPU feedback observes & stamps freshly installed pages
+      if (currentFrame > 16 && loadAge < 8) continue;
+
+      const lastUsed = this.pageLastUsedFrame[pid];
+      const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+      if (age >= 5) {
+        staleEvictable++;
+      } else if (!cameraSettled && loadAge >= 12) {
+        activeEvictablePrios.push(this.pagePriority[pid]);
+      }
+    }
+
+    // Reserve capacity already spoken for by in-flight / ready-to-install pages
+    let remCommitted = alreadyCommittedCount;
+    const usedFree = Math.min(freeBudget, remCommitted);
+    freeBudget -= usedFree;
+    remCommitted -= usedFree;
+
+    const usedStale = Math.min(staleEvictable, remCommitted);
+    staleEvictable -= usedStale;
+    remCommitted -= usedStale;
+
+    activeEvictablePrios.sort((a, b) => a - b);
+    let activeCursor = Math.min(activeEvictablePrios.length, remCommitted);
+
+    for (let i = 0; i < candidates.length; i++) {
+      const { pageId, prio } = candidates[i];
+      if (this.pageToSlot[pageId] >= 0) continue;
+      if (freeBudget > 0) {
+        freeBudget--;
+        allowed.add(pageId);
+        continue;
+      }
+      // Stationary anti-ping-pong guard: never re-fetch a page evicted during this camera epoch
+      if (this.evictedAtCameraEpoch[pageId] === this.cameraEpoch) {
+        continue;
+      }
+      if (staleEvictable > 0) {
+        staleEvictable--;
+        allowed.add(pageId);
+        continue;
+      }
+      if (activeCursor < activeEvictablePrios.length && prio > activeEvictablePrios[activeCursor] * 3.0) {
+        activeCursor++;
+        allowed.add(pageId);
+        continue;
+      }
+      break;
+    }
+
+    return allowed;
   }
 
   canAccommodate(incomingPageId: number, incomingPrio: number): boolean {
@@ -258,16 +396,17 @@ export class GpuPagePool {
       if (pid < 0 || !this.isPageEvictable(pid)) continue;
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      if (age >= 16) return true;
-      if (incomingPrio > this.pagePriority[pid] * 1.35) return true;
+      if (age >= 5) return true;
+      if (incomingPrio > this.pagePriority[pid] * 3.0) return true;
     }
     return false;
   }
 
-  private evictOneLru(protectedPages: Set<number>, incomingPrio: number): number {
+  private evictOneLru(protectedPages: Set<number>, incomingPrio: number, currentFrame: number): number {
     let bestPage = -1;
     let bestScore = Infinity;
     const refFrame = this.lastFeedbackGpuFrame;
+    const cameraSettled = currentFrame - this.lastCameraChangeFrame > 24;
 
     for (let slot = 0; slot < this.maxSlots; slot++) {
       const pid = this.slotToPage[slot];
@@ -275,15 +414,21 @@ export class GpuPagePool {
       if (protectedPages.has(pid)) continue;
       if (!this.isPageEvictable(pid)) continue;
 
+      const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
       const lastUsed = this.pageLastUsedFrame[pid];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
 
-      if (age < 16 && incomingPrio <= this.pagePriority[pid] * 1.35) {
+      // Never evict a page before 3-slot async GPU feedback has had a chance to observe it (8 frames)
+      if (currentFrame > 16 && loadAge < 8) {
+        continue;
+      }
+      if (age < 5 && (cameraSettled || loadAge < 12 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
         continue;
       }
 
-      // Strongly evict off-screen/occluded stale pages first; tie-break by lowest screen-error priority
-      const activePenalty = age < 16 ? 1e11 + this.pagePriority[pid] : 0;
+      // Strongly evict off-screen/occluded stale pages first (oldest first);
+      // only touch active on-screen pages during active motion/settling when incoming error dominates >= 3x!
+      const activePenalty = age < 5 ? 1e11 + this.pagePriority[pid] : 0;
       const score = lastUsed + activePenalty;
       if (score < bestScore) {
         bestScore = score;
@@ -315,7 +460,7 @@ export class GpuPagePool {
     this.pagePriority[bestPage] = 0;
     this.evictedAtCameraEpoch[bestPage] = this.cameraEpoch;
     this.residentPageCount--;
-    this.residentGeometryBytes -= this.meta.pages[bestPage].byteSize;
+    this.residentGeometryBytes -= this.meta.pages[bestPage].decodedByteSize;
     this.totalEvictions++;
     this.markPageDirty(bestPage);
 
@@ -329,19 +474,24 @@ export class GpuPagePool {
   installPagesBatch(
     items: Array<{ pageId: number; payload: Uint8Array; priority?: number }>,
     currentFrame: number,
-    skipGroupActivation = false
+    skipGroupActivation = false,
+    extraProtectedPages?: Set<number>
   ): PoolUploadStats {
     if (items.length === 0) {
-      return { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0 };
+      return { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0, pagesRejected: 0 };
     }
 
     const sorted = [...items].sort((a, b) => a.pageId - b.pageId);
     const protectedSet = new Set<number>();
     for (const it of sorted) protectedSet.add(it.pageId);
+    if (extraProtectedPages) {
+      for (const p of extraProtectedPages) protectedSet.add(p);
+    }
 
     const uploads: Array<{ pageId: number; slot: number; payload: Uint8Array }> = [];
     const newlyInstalledPages: number[] = [];
     let pagesEvicted = 0;
+    let pagesRejected = 0;
 
     for (const it of sorted) {
       const pid = it.pageId;
@@ -352,8 +502,11 @@ export class GpuPagePool {
       if (this.freeSlots.length > 0) {
         slot = this.freeSlots.pop()!;
       } else {
-        slot = this.evictOneLru(protectedSet, prio);
-        if (slot < 0) continue;
+        slot = this.evictOneLru(protectedSet, prio, currentFrame);
+        if (slot < 0) {
+          pagesRejected++;
+          continue;
+        }
         pagesEvicted++;
       }
 
@@ -490,13 +643,15 @@ export class GpuPagePool {
       this.dirtyBitWordIds.length = 0;
     }
 
-    return { bytesUploaded, pagesInstalled: uploads.length, pagesEvicted };
+    return { bytesUploaded, pagesInstalled: uploads.length, pagesEvicted, pagesRejected };
   }
 
   resetToRootOnly(): void {
     const totalPages = this.meta.header.totalPages;
     this.lastFeedbackGpuFrame = 0;
     this.cameraEpoch++;
+    this.lastCameraChangeFrame = 0;
+    this.lastObservedFrame = 0;
     this.evictedAtCameraEpoch.fill(0);
 
     for (let pid = 0; pid < totalPages; pid++) {
@@ -507,11 +662,14 @@ export class GpuPagePool {
         this.slotToPage[slot] = -1;
         this.freeSlots.push(slot);
         this.residentPageCount--;
-        this.residentGeometryBytes -= this.meta.pages[pid].byteSize;
+        this.residentGeometryBytes -= this.meta.pages[pid].decodedByteSize;
       }
       this.pageLastUsedFrame[pid] = 0;
+      this.pageLoadFrame[pid] = 0;
       this.pagePriority[pid] = 0;
     }
+    this.totalEvictions = 0;
+    this.totalInstalls = this.residentPageCount;
 
     // Rebuild groupReady cleanly from pinned root page(s)
     this.groupReady.fill(0);

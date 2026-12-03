@@ -1,0 +1,300 @@
+import { getSharedDecodePool } from './decode-pool.ts';
+import type { Vec3 } from './math.ts';
+import { decodeVzb5Batch, VZB5_MAGIC } from './meshlet-decoder.ts';
+import type { NetworkSimulationConfig, StreamingManager, TransportMode } from './streaming-manager.ts';
+
+const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
+
+interface CoordinatedMember {
+  assetId: string;
+  streaming: StreamingManager;
+}
+
+interface GlobalCandidate {
+  member: CoordinatedMember;
+  pageId: number;
+  lod: number;
+  prio: number;
+  tier: number; // 0 = coarse (lod >= 3), 1 = medium (lod 1..2), 2 = fine (lod 0)
+}
+
+interface ActiveGlobalBatch {
+  id: number;
+  items: Array<{ member: CoordinatedMember; pageIds: number[] }>;
+  controller: AbortController;
+}
+
+/**
+ * Global Cross-Asset Priority Streaming Coordinator:
+ * Solves HTTP/1.1 6-connection head-of-line starvation across multi-asset scenes (e.g., 12-asset Canyon!).
+ * Instead of 12 assets independently firing 72 uncoordinated fetches in array order (blocking hero statues
+ * behind distant boulders for 700+ ms), this coordinator merges ALL missing demanded pages across ALL assets
+ * into ONE global screen-space pixel-error priority queue and packs multi-asset waves into <= 6 concurrent
+ * HTTP requests to `/api/batch`!
+ */
+export class MultiAssetStreamCoordinator {
+  private members = new Map<string, CoordinatedMember>();
+  private activeBatches = new Map<number, ActiveGlobalBatch>();
+  private nextBatchId = 1;
+  private pumpScheduled = false;
+  private destroyed = false;
+
+  maxConcurrentBatches = 6;
+  pilotBatchPages = 14;
+  rampBatchPages = 28;
+  maxPagesPerBatch = 72;
+  transportMode: TransportMode = 'coalesced';
+  netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
+
+  register(assetId: string, streaming: StreamingManager): void {
+    const member: CoordinatedMember = { assetId, streaming };
+    this.members.set(assetId, member);
+    streaming.setExternalCoordinator(() => this.schedulePump());
+  }
+
+  clear(): void {
+    this.abortAll();
+    this.members.clear();
+  }
+
+  abortAll(): void {
+    for (const b of this.activeBatches.values()) {
+      b.controller.abort();
+      for (const it of b.items) {
+        it.member.streaming.clearExternalInFlight(it.pageIds);
+      }
+    }
+    this.activeBatches.clear();
+  }
+
+  /**
+   * Cancel any in-flight global batch where ZERO pages across all assets are still demanded.
+   */
+  pruneStaleBatches(): void {
+    if (this.activeBatches.size === 0) return;
+    for (const batch of this.activeBatches.values()) {
+      let anyWanted = false;
+      for (const it of batch.items) {
+        if (it.member.streaming.hasAnyDemanded(it.pageIds)) {
+          anyWanted = true;
+          break;
+        }
+      }
+      if (!anyWanted) {
+        batch.controller.abort();
+        this.activeBatches.delete(batch.id);
+        for (const it of batch.items) {
+          it.member.streaming.clearExternalInFlight(it.pageIds, true);
+        }
+      }
+    }
+  }
+
+  schedulePump(): void {
+    if (this.destroyed || this.pumpScheduled) return;
+    this.pumpScheduled = true;
+    // Coalesce all 12 asset feedback microtasks arriving in the same frame into ONE global priority sort!
+    queueMicrotask(() => {
+      this.pumpScheduled = false;
+      if (!this.destroyed) {
+        this.pruneStaleBatches();
+        this.pump();
+      }
+    });
+  }
+
+  private pump(): void {
+    if (this.destroyed) return;
+    if (this.activeBatches.size >= this.maxConcurrentBatches) return;
+
+    // In explicit HTTP Range mode, delegate single-page Range requests directly in global priority order
+    const allCands: GlobalCandidate[] = [];
+    for (const member of this.members.values()) {
+      const cands = member.streaming.collectPendingCandidates();
+      for (let i = 0; i < cands.length; i++) {
+        const c = cands[i];
+        const tier = c.lod >= 3 ? 0 : c.lod >= 1 ? 1 : 2;
+        allCands.push({
+          member,
+          pageId: c.pageId,
+          lod: c.lod,
+          prio: c.prio,
+          tier,
+        });
+      }
+    }
+    if (allCands.length === 0) return;
+
+    // Global Priority Order:
+    //   1. Coarse ancestor tier (lod >= 3) across ALL assets first (instant zero-pop rough-in!)
+    //   2. Medium detail tier (lod 1..2) sorted by highest screen-space pixel error across ALL assets!
+    //   3. Fine detail tier (lod 0) sorted by highest screen-space pixel error across ALL assets!
+    //   (Zenobia close-up face & foreground lions ALWAYS jump ahead of distant boulders!)
+    allCands.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.tier === 0 && b.lod !== a.lod) return b.lod - a.lod;
+      if (b.prio !== a.prio) return b.prio - a.prio;
+      return a.pageId - b.pageId;
+    });
+
+    let cursor = 0;
+    while (this.activeBatches.size < this.maxConcurrentBatches && cursor < allCands.length) {
+      if (this.transportMode === 'range') {
+        const c = allCands[cursor++];
+        c.member.streaming.dispatchExternalRangeSingle(c.pageId);
+        // Track lightweight slot via member's own in-flight count
+        if (cursor >= this.maxConcurrentBatches) break;
+        continue;
+      }
+
+      const rem = allCands.length - cursor;
+      const isPilot =
+        this.activeBatches.size === 0 &&
+        rem > this.pilotBatchPages &&
+        allCands[cursor].tier <= 1;
+      const isRamp =
+        this.activeBatches.size === 1 &&
+        rem > this.rampBatchPages &&
+        allCands[cursor].tier <= 1;
+      const limit = isPilot
+        ? this.pilotBatchPages
+        : isRamp
+        ? this.rampBatchPages
+        : this.maxPagesPerBatch;
+
+      const byAsset = new Map<string, { member: CoordinatedMember; pageIds: number[] }>();
+      let count = 0;
+      while (count < limit && cursor < allCands.length) {
+        const c = allCands[cursor++];
+        let entry = byAsset.get(c.member.assetId);
+        if (!entry) {
+          entry = { member: c.member, pageIds: [] };
+          byAsset.set(c.member.assetId, entry);
+        }
+        entry.pageIds.push(c.pageId);
+        count++;
+      }
+
+      const items = Array.from(byAsset.values());
+      for (const it of items) {
+        it.member.streaming.markExternalInFlight(it.pageIds);
+      }
+      this.dispatchMultiBatch(items);
+    }
+  }
+
+  private buildSimQuery(): string {
+    const parts: string[] = [];
+    if (this.netSim.delayMs > 0) parts.push(`delayMs=${Math.round(this.netSim.delayMs)}`);
+    if (this.netSim.kbps > 0) parts.push(`kbps=${Math.round(this.netSim.kbps)}`);
+    return parts.join('&');
+  }
+
+  private async dispatchMultiBatch(
+    items: Array<{ member: CoordinatedMember; pageIds: number[] }>
+  ): Promise<void> {
+    const batchId = this.nextBatchId++;
+    const controller = new AbortController();
+    const batch: ActiveGlobalBatch = { id: batchId, items, controller };
+    this.activeBatches.set(batchId, batch);
+
+    const q = items
+      .map((it) => `${encodeURIComponent(it.member.assetId)}:${it.pageIds.join(',')}`)
+      .join(';');
+    const sim = this.buildSimQuery();
+    const url = `/api/batch?q=${q}${sim ? '&' + sim : ''}`;
+
+    try {
+      const decodePool = getSharedDecodePool();
+      if (decodePool.available) {
+        const extents: Record<string, Vec3> = {};
+        for (let i = 0; i < items.length; i++) {
+          const id = items[i].member.assetId;
+          extents[id] = items[i].member.streaming.meta.header.aabbExtent;
+        }
+        const groups = await decodePool.fetchAndDecodeVgmm(url, extents, controller.signal);
+        if (this.destroyed) return;
+        for (let i = 0; i < groups.length; i++) {
+          const gr = groups[i];
+          const member = this.members.get(gr.assetId);
+          if (!member) continue;
+          member.streaming.onExternalBatchDecoded(gr.pages, gr.wireShare, gr.rawGeomBytes);
+        }
+        return;
+      }
+
+      const resp = await fetch(url, { signal: controller.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+      const contentLenHeader = resp.headers.get('content-length');
+      const buf = await resp.arrayBuffer();
+      if (this.destroyed) return;
+
+      const totalWire = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : buf.byteLength;
+      const wireBytesTotal = Number.isFinite(totalWire) ? totalWire : buf.byteLength;
+
+      const dv = new DataView(buf);
+      if (buf.byteLength < 8 || dv.getUint32(0, true) !== VGMM_MAGIC) {
+        throw new Error('Invalid VGMM multi-asset batch response');
+      }
+      const groupCount = dv.getUint32(4, true);
+      const td = new TextDecoder();
+
+      // First pass: parse group slices & total sub-payload length for exact proportional wire attribution
+      let off = 8;
+      const parsed: Array<{
+        assetId: string;
+        subOff: number;
+        subLen: number;
+        rawGeomBytes: number;
+      }> = [];
+      let sumSubLen = 0;
+      for (let g = 0; g < groupCount; g++) {
+        const idLen = dv.getUint16(off, true);
+        off += 4;
+        const assetId = td.decode(new Uint8Array(buf, off, idLen));
+        off += (idLen + 3) & ~3;
+        const subLen = dv.getUint32(off, true);
+        const rawGeomBytes = dv.getUint32(off + 4, true);
+        off += 8;
+        parsed.push({ assetId, subOff: off, subLen, rawGeomBytes });
+        sumSubLen += subLen;
+        off += (subLen + 3) & ~3;
+      }
+
+      for (const p of parsed) {
+        const member = this.members.get(p.assetId);
+        if (!member) continue;
+        const wireShare =
+          sumSubLen > 0 ? Math.round((wireBytesTotal * p.subLen) / sumSubLen) : wireBytesTotal;
+        if (p.subLen >= 4 && dv.getUint32(p.subOff, true) === VZB5_MAGIC) {
+          const decoded = decodeVzb5Batch(
+            buf,
+            member.streaming.meta.header.aabbExtent,
+            p.subOff,
+            p.subLen
+          );
+          member.streaming.onExternalBatchDecoded(decoded, wireShare, p.rawGeomBytes);
+        }
+      }
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        console.warn('[multi-stream] Batch fetch error:', err);
+      }
+    } finally {
+      this.activeBatches.delete(batchId);
+      for (const it of items) {
+        it.member.streaming.clearExternalInFlight(it.pageIds);
+      }
+      if (!this.destroyed) {
+        this.pump();
+      }
+    }
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.abortAll();
+    this.members.clear();
+  }
+}

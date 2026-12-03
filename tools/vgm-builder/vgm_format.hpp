@@ -7,17 +7,19 @@
 
 namespace vgm {
 
-constexpr uint32_t VGM_MAGIC = 0x324D4756u; // "VGM2" little-endian
-constexpr uint32_t VGM_VERSION = 2u;
+constexpr uint32_t VGM_MAGIC = 0x334D4756u; // "VGM3" little-endian
+constexpr uint32_t VGM_VERSION = 3u;
 constexpr uint32_t VGM_FLAG_SOLARIS_WORLD = 1u;  // Self-contained C++ Hydraulic-Erosion Open World
 constexpr uint32_t VGM_FLAG_BIG_SUR_WORLD = 2u;  // Real 1m USGS LiDAR + 4K Aerial Orthophoto World
 constexpr uint32_t VGM_FLAG_PHOTOGRAMMETRY = 3u; // Real CC0 Photogrammetry multi-instance rock/cliff
 constexpr uint32_t VGM_FLAG_HAS_UVS = 8u;        // Per-vertex float16x2 UV word appended to each vertex!
+constexpr uint32_t VGM_FLAG_BITPACKED = 16u;     // O(1) bit-packed GPU pool + pre-encoded VMZ5 wire pages!
+constexpr uint32_t VMZ5_MAGIC = 0x355A4D56u;     // "VMZ5" adaptive-precision Exp+RawBits predictive meshlet blob
 constexpr uint32_t INVALID_PAGE = 0xFFFFu;
 constexpr uint32_t INVALID_GROUP = 0xFFFFFFFFu;
 constexpr uint32_t MAX_CLUSTER_TRIS = 128u;
-constexpr uint32_t MAX_CLUSTER_VERTS = 256u;
-constexpr uint32_t DEFAULT_MAX_PAGE_BYTES = 32768u; // 32 KB GPU pool slot stride
+constexpr uint32_t MAX_CLUSTER_VERTS = 255u; // <=255 guarantees Edge-FIFO back-ref (hwm - v) in [1..255] never aliases 0!
+constexpr uint32_t DEFAULT_MAX_PAGE_BYTES = 16384u; // 16 KB fine-grained GPU pool slot stride (2x more slots + tighter spatial culling!)
 
 struct Vec2 {
     float u = 0.0f, v = 0.0f;
@@ -135,13 +137,13 @@ struct ClusterMeta {
 };
 static_assert(sizeof(ClusterMeta) == 80, "ClusterMeta must be 80 bytes");
 
-// 32 bytes per page
+// 32 bytes per page (.vgm v3: stores both on-disk VMZ3 wire byteSize AND decoded GPU pagePool byteSize!)
 struct PageDirEntry {
-    uint64_t byteOffset;
-    uint32_t byteSize;
+    uint64_t byteOffset;      // byte offset of VMZ3 pre-encoded page blob in file
+    uint32_t byteSize;        // on-disk VMZ3 wire blob size in bytes
+    uint32_t decodedByteSize; // exact GPU pagePoolBuffer decoded size in bytes (<= maxPageBytes, 4B aligned)
     uint32_t clusterStart;
     uint32_t clusterCount;
-    uint32_t groupStart;
     uint32_t groupCount;
     uint32_t lodLevel;
 };
@@ -163,15 +165,23 @@ static_assert(sizeof(GroupDirEntry) == 16, "GroupDirEntry must be 16 bytes");
 // compact 8B/vert (12-bit local deltas = 1/16 AABB span, covering >95% of DAG!) and wide 12B/vert!)
 constexpr uint32_t POS_QUANT_BITS = 16u;
 constexpr uint32_t POS_QUANT_MAX = (1u << POS_QUANT_BITS) - 1u; // 65,535
-constexpr uint32_t LOCAL_DELTA_MAX = (1u << 12) - 1u;           // 4,095 (fits 12+12+12 = 36 bits)
-constexpr uint32_t CLUSTER_FLAG_WIDE_VERT = 0x80000000u;        // stored in bit 31 of vertCountTriCnt
+constexpr uint32_t LOCAL_DELTA_MAX = (1u << 12) - 1u;           // 4,095
+constexpr uint32_t CLUSTER_FLAG_WIDE_VERT = 0x80000000u;
+constexpr double UV_QUANT_SCALE = 2048.0; // 1/2048 linear UV lattice (0.5 texel on 2K maps, covers [-16..+16] in i16!)
+
+inline uint32_t quantizeUvLinear(float t) {
+    int32_t q = std::clamp(static_cast<int32_t>(std::floor(static_cast<double>(t) * UV_QUANT_SCALE + 0.5)), -32767, 32767);
+    return static_cast<uint32_t>(q + 32768); // biased [1..65535]
+}
 
 struct QuantGrid {
     Vec3 minB;
     Vec3 extent;
     Vec3 invExtent;
+    uint32_t posBits = 14u;
+    uint32_t posMax = 16383u;
 
-    void init(const Vec3& aabbMin, const Vec3& aabbMax) {
+    void init(const Vec3& aabbMin, const Vec3& aabbMax, uint32_t bits = 14u) {
         minB = aabbMin;
         extent = {
             std::max(aabbMax.x - aabbMin.x, 1e-5f),
@@ -179,12 +189,15 @@ struct QuantGrid {
             std::max(aabbMax.z - aabbMin.z, 1e-5f)
         };
         invExtent = {1.0f / extent.x, 1.0f / extent.y, 1.0f / extent.z};
+        posBits = bits;
+        posMax = (1u << bits) - 1u;
     }
 
     inline void quantize(const Vec3& p, uint32_t& gx, uint32_t& gy, uint32_t& gz) const {
-        auto q = [](float t) -> uint32_t {
+        const double pMaxD = static_cast<double>(posMax);
+        auto q = [pMaxD](float t) -> uint32_t {
             float c = std::clamp(t, 0.0f, 1.0f);
-            return static_cast<uint32_t>(std::lround(c * static_cast<double>(POS_QUANT_MAX)));
+            return static_cast<uint32_t>(std::lround(c * pMaxD));
         };
         gx = q((p.x - minB.x) * invExtent.x);
         gy = q((p.y - minB.y) * invExtent.y);
@@ -192,7 +205,7 @@ struct QuantGrid {
     }
 
     inline Vec3 dequantize(uint32_t gx, uint32_t gy, uint32_t gz) const {
-        constexpr float invMax = 1.0f / static_cast<float>(POS_QUANT_MAX);
+        const float invMax = 1.0f / static_cast<float>(posMax);
         return {
             minB.x + (static_cast<float>(gx) * invMax) * extent.x,
             minB.y + (static_cast<float>(gy) * invMax) * extent.y,
@@ -286,6 +299,44 @@ inline uint32_t packNormalCone(const Vec3& axis, float cutoff, bool valid) {
     // Conservative bias (+0.025) to account for 8-bit quantization of axis and cutoff
     float safeCutoff = std::min(0.99f, cutoff + 0.025f);
     return s8(a.x) | (s8(a.y) << 8) | (s8(a.z) << 16) | (s8(safeCutoff) << 24);
+}
+
+inline uint32_t ceilLog2U32(uint32_t n) {
+    if (n <= 1u) return 0u;
+    uint32_t bits = 0u;
+    uint32_t v = n - 1u;
+    while (v > 0u) {
+        v >>= 1u;
+        bits++;
+    }
+    return bits;
+}
+
+// Bit-exact double-precision octahedral quantization matching JS Math.floor(v + 0.5) identically!
+inline void packOctDeterministic(double x, double y, double z, int32_t scale, int32_t bias, uint32_t mask, uint32_t& outX, uint32_t& outY) {
+    double len = std::sqrt(x * x + y * y + z * z);
+    if (len > 1e-12) {
+        x /= len;
+        y /= len;
+        z /= len;
+    } else {
+        x = 0.0;
+        y = 1.0;
+        z = 0.0;
+    }
+    double l1 = std::abs(x) + std::abs(y) + std::abs(z);
+    double ox = (l1 > 1e-12) ? (x / l1) : 0.0;
+    double oy = (l1 > 1e-12) ? (y / l1) : 0.0;
+    if (z < 0.0) {
+        double tx = (1.0 - std::abs(oy)) * (ox >= 0.0 ? 1.0 : -1.0);
+        double ty = (1.0 - std::abs(ox)) * (oy >= 0.0 ? 1.0 : -1.0);
+        ox = tx;
+        oy = ty;
+    }
+    int32_t ix = std::clamp(static_cast<int32_t>(std::floor(ox * static_cast<double>(scale) + 0.5)), -scale, scale);
+    int32_t iy = std::clamp(static_cast<int32_t>(std::floor(oy * static_cast<double>(scale) + 0.5)), -scale, scale);
+    outX = static_cast<uint32_t>(ix + bias) & mask;
+    outY = static_cast<uint32_t>(iy + bias) & mask;
 }
 
 // 30-bit 3D Morton code (10 bits per axis) for spatial sorting
