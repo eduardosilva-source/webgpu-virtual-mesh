@@ -423,8 +423,7 @@ fn cull_scene(
   let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
   let isReady = (slot != PAGE_NOT_RESIDENT) && isGroupReady(ownGroupId);
   let waitingHizWarmup = (flags & 32u) != 0u;
-  let lodLevel = cl.lodAndGroup & 0xFFu;
-  if (!isReady && (isShadow || (waitingHizWarmup && lodLevel < 2u))) { return; }
+  if (!isReady && (isShadow || waitingHizWarmup)) { return; }
 
   let wOwnSphere = transformSphereMat(cl.ownSphere, model, sc);
   let ownErr = select(cl.ownError * sc, -1.0, cl.ownError < 0.0);
@@ -470,7 +469,7 @@ fn cull_scene(
     if (pageLastUsed[pageId] != curF) {
       pageLastUsed[pageId] = curF;
     }
-    if (isFallback && cl.childGroupId != INVALID_GROUP) {
+    if (isFallback && cl.childGroupId != INVALID_GROUP && !waitingHizWarmup) {
       let prio = u32(clamp(ownErrPx * 1024.0, 1.0, 268435455.0));
       let prev = atomicMax(&groupRequests[cl.childGroupId], prio);
       if (prev == 0u) {

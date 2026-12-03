@@ -394,7 +394,7 @@ export class SharedGpuPageArena {
       const e = cand.entry;
       if (vMap[e.id] !== cand) return false;
       if (e.slice === slice && protectedResidentPages?.has(e.pageId)) return false;
-      if (!cand.stale && incomingPriority <= cand.prio * 3.0) return false;
+      if (!cand.stale && (incomingPriority <= 0 || incomingPriority <= cand.prio * 3.0)) return false;
       return true;
     };
 
@@ -523,8 +523,8 @@ export class SharedGpuPageArena {
       if (res.entry) return res;
     }
 
-    // 4. Active priority swap (only when camera recently moved and incomingPriority > 3x victim prio)
-    if (!this.batchInstallSettled && this.activeAll.length > 0) {
+    // 4. Active priority swap (only when incomingPriority > 0, camera recently moved, and incomingPriority > 3x victim prio)
+    if (incomingPriority > 0 && !this.batchInstallSettled && this.activeAll.length > 0) {
       // 4a. Exact-size active bucket first (sorted ascending by prio -> break immediately once prio * 3 >= incoming!)
       const exactAct = this.activeBuckets.get(needBlocks);
       if (exactAct) {
@@ -1234,11 +1234,12 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       }
 
       const entry = alloc.entry;
+      const opportunistic = !pin && item.priority <= 0;
       this.pageToEntry[pid] = entry;
       this.pinned[pid] = pin ? 1 : 0;
-      this.pageLastUsedFrame[pid] = Math.max(currentFrame, this.lastFeedbackGpuFrame);
-      this.pageLoadFrame[pid] = currentFrame;
-      this.pagePriority[pid] = Math.min(0x7fffffff, Math.max(1, item.priority));
+      this.pageLastUsedFrame[pid] = opportunistic ? 0 : Math.max(currentFrame, this.lastFeedbackGpuFrame);
+      this.pageLoadFrame[pid] = opportunistic ? 0 : currentFrame;
+      this.pagePriority[pid] = opportunistic ? 0 : Math.min(0x7fffffff, Math.max(1, item.priority));
       this.residentPageCount++;
       this.residentGeometryBytes += byteLen;
       this.totalInstalls++;

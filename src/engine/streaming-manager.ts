@@ -101,16 +101,16 @@ export class StreamingManager {
         let blocks = 0;
         for (const pid of this.inFlightPages) blocks += pb[pid];
         for (const pid of this.readyToInstall.keys()) {
-          if (!this.inFlightPages.has(pid)) blocks += pb[pid];
+          if (!this.inFlightPages.has(pid) && this.pageDemandPriorities.has(pid)) blocks += pb[pid];
         }
         return blocks;
       };
       p.committedBlocksProvider = () => {
-        // Exact 4 KB block count across ALL inFlight + readyToInstall + approved-queued demand (no double-count!)
+        // Exact 4 KB block count across ALL inFlight + demanded readyToInstall + approved-queued demand (no double-count!)
         let blocks = 0;
         for (const pid of this.inFlightPages) blocks += pb[pid];
         for (const pid of this.readyToInstall.keys()) {
-          if (!this.inFlightPages.has(pid)) blocks += pb[pid];
+          if (!this.inFlightPages.has(pid) && this.pageDemandPriorities.has(pid)) blocks += pb[pid];
         }
         for (const pid of this.pageDemandPriorities.keys()) {
           if (!this.inFlightPages.has(pid) && !this.readyToInstall.has(pid) && !this.pool.isResident(pid)) {
@@ -202,10 +202,6 @@ export class StreamingManager {
       this.protectedAncestors = emptyProtected;
       // Always clear slice protection/committed state on SharedGpuPageArena so old stop's ancestors stay evictable!
       this.pool.filterAdmissibleCandidates([], 0, currentFrame, emptyProtected);
-      if (this.readyToInstall.size > 0 && !this.pool.hasFreeSlots()) {
-        this.readyToInstall.clear();
-        this.readyDeferCounts.clear();
-      }
       this.lastDemandCount = 0;
       if (this.pageDemandPriorities.size > 0) {
         this.pageDemandPriorities.clear();
@@ -289,16 +285,6 @@ export class StreamingManager {
           this.activeBatches.delete(batch.id);
           for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
           this.batchesAborted++;
-        }
-      }
-    }
-
-    // Drop stale un-installed ready pages that are no longer demanded when pool is full
-    if (this.readyToInstall.size > 0 && !this.pool.hasFreeSlots()) {
-      for (const pid of this.readyToInstall.keys()) {
-        if (rawDemand[pid] === 0) {
-          this.readyToInstall.delete(pid);
-          this.readyDeferCounts.delete(pid);
         }
       }
     }
@@ -413,8 +399,14 @@ export class StreamingManager {
       return this.lastUploadStats;
     }
 
-    // Install ascending by pageId (coarse top-down order so parent groups activate first!)
-    const candidateIds = Array.from(this.readyToInstall.keys()).sort((a, b) => a - b);
+    // Install demanded pages FIRST (coarse top-down order), then opportunistically install
+    // already-decoded currently-undemanded pages with priority=0 (stale-only, zero active eviction!).
+    const candidateIds = Array.from(this.readyToInstall.keys()).sort((a, b) => {
+      const da = this.pageDemandPriorities.has(a) ? 1 : 0;
+      const db = this.pageDemandPriorities.has(b) ? 1 : 0;
+      if (db !== da) return db - da;
+      return a - b;
+    });
     const toInstall: Array<{ pageId: number; payload: Uint8Array; priority: number }> = [];
 
     for (const pid of candidateIds) {
@@ -425,7 +417,8 @@ export class StreamingManager {
         continue;
       }
       const payload = this.readyToInstall.get(pid)!;
-      const prio = this.pageDemandPriorities.get(pid) ?? (this.lastKnownPriorities[pid] || 1);
+      const demandedPrio = this.pageDemandPriorities.get(pid);
+      const prio = demandedPrio !== undefined ? Math.max(1, demandedPrio) : 0;
       toInstall.push({ pageId: pid, payload, priority: prio });
     }
 
@@ -462,13 +455,16 @@ export class StreamingManager {
           continue;
         }
         const defers = this.readyDeferCounts.get(pid) ?? 0;
+        const stillDemanded = this.pageDemandPriorities.has(pid);
         // Defer still-demanded pages past the 12-frame loadAge + 4G wave feedback grace window!
-        if (this.pageDemandPriorities.has(pid) && defers < 24) {
+        if (stillDemanded && defers < 24) {
           this.readyDeferCounts.set(pid, defers + 1);
         } else {
           this.readyToInstall.delete(pid);
           this.readyDeferCounts.delete(pid);
-          stamper.stampRejectedEpoch(pid);
+          if (stillDemanded) {
+            stamper.stampRejectedEpoch(pid);
+          }
           finalDrops++;
         }
       }

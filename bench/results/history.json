@@ -2033,5 +2033,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle41-zero-drop-stream",
+    "timestamp": "2026-12-03T16:46:08.068Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 14.9,
+      "avgResidentMB": 15.24,
+      "avgWireStreamedMB": 9.73,
+      "avgGpuTotalMs": 0.484,
+      "avgRefGpuTotalMs": 2.259,
+      "gpuSpeedupVsRef": 4.66,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 188.3,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 111,
+      "midFlightFallbackClusters": 1270,
+      "midFlightInteriorCrackPx": 11,
+      "midFlightPsnr": 20.3,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

@@ -1631,6 +1631,7 @@ export class VirtualMeshSceneRenderer {
 
   notifyCameraChanged(): void {
     this.cameraMovingFrames = 24;
+    this.sharedArena?.observeFrame(this.frameIndex);
     this.sharedArena?.notifyCameraOrLodChanged();
   }
 
@@ -1666,10 +1667,26 @@ export class VirtualMeshSceneRenderer {
 
   setDirectCamera(camera: OrbitCamera, eye: Vec3, target: Vec3, fovYDeg = 48): void {
     this.tourActive = false;
+    // Only invalidate previous-frame Hi-Z on genuine camera cuts/teleports; preserve Hi-Z across smooth flight!
+    const prevEye = camera.eyePos;
+    const prevTgt = camera.target;
+    const eyeDelta = Math.hypot(eye[0] - prevEye[0], eye[1] - prevEye[1], eye[2] - prevEye[2]);
+    let pfx = prevTgt[0] - prevEye[0];
+    let pfy = prevTgt[1] - prevEye[1];
+    let pfz = prevTgt[2] - prevEye[2];
+    const pfLen = Math.hypot(pfx, pfy, pfz) || 1;
+    pfx /= pfLen; pfy /= pfLen; pfz /= pfLen;
+
     const dx = eye[0] - target[0];
     const dy = eye[1] - target[1];
     const dz = eye[2] - target[2];
     const dist = Math.max(0.8, Math.hypot(dx, dy, dz));
+    const nfx = -dx / dist;
+    const nfy = -dy / dist;
+    const nfz = -dz / dist;
+    const dirDot = pfx * nfx + pfy * nfy + pfz * nfz;
+    const isCameraCut = !this.prevHizValid || eyeDelta > 6.0 || dirDot < 0.85;
+
     const el = Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist)));
     const az = Math.atan2(dx, dz);
     camera.setPoseImmediate({
@@ -1680,7 +1697,9 @@ export class VirtualMeshSceneRenderer {
       fovYDeg,
     });
     this.freeFlyVel = [0, 0, 0];
-    this.prevHizValid = false;
+    if (isCameraCut) {
+      this.prevHizValid = false;
+    }
     this.notifyCameraChanged();
   }
 

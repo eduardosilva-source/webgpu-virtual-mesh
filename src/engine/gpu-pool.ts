@@ -424,7 +424,7 @@ export class GpuPagePool implements IPagePool {
       if (currentFrame > 16 && loadAge < 6) {
         continue;
       }
-      if (age < 3 && (cameraSettled || loadAge < 10 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
+      if (age < 3 && (cameraSettled || loadAge < 10 || incomingPrio <= 0 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
         continue;
       }
 
@@ -469,6 +469,12 @@ export class GpuPagePool implements IPagePool {
     return slot;
   }
 
+  stampRejectedEpoch(pageId: number): void {
+    if (pageId >= 0 && pageId < this.evictedAtCameraEpoch.length) {
+      this.evictedAtCameraEpoch[pageId] = this.cameraEpoch;
+    }
+  }
+
   /**
    * Install a batch of downloaded pages into the fixed GPU pool, activate ready groups,
    * and flush ONLY the dirty page table entries & groupReady bitwords!
@@ -477,13 +483,19 @@ export class GpuPagePool implements IPagePool {
     items: Array<{ pageId: number; payload: Uint8Array; priority?: number }>,
     currentFrame: number,
     skipGroupActivation = false,
-    extraProtectedPages?: Set<number>
+    extraProtectedPages?: Set<number>,
+    stampRejected = true
   ): PoolUploadStats {
     if (items.length === 0) {
       return { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0, pagesRejected: 0 };
     }
 
-    const sorted = [...items].sort((a, b) => a.pageId - b.pageId);
+    const sorted = [...items].sort((a, b) => {
+      const da = (a.priority ?? 1) > 0 ? 1 : 0;
+      const db = (b.priority ?? 1) > 0 ? 1 : 0;
+      if (db !== da) return db - da;
+      return a.pageId - b.pageId;
+    });
     const protectedSet = new Set<number>();
     for (const it of sorted) protectedSet.add(it.pageId);
     if (extraProtectedPages) {
@@ -494,19 +506,26 @@ export class GpuPagePool implements IPagePool {
     const newlyInstalledPages: number[] = [];
     let pagesEvicted = 0;
     let pagesRejected = 0;
+    let rejectedPageIds: number[] | undefined;
 
     for (const it of sorted) {
       const pid = it.pageId;
       if (this.pageToSlot[pid] >= 0) continue;
 
       const prio = it.priority ?? 1;
+      const opportunistic = prio <= 0;
       let slot: number;
       if (this.freeSlots.length > 0) {
         slot = this.freeSlots.pop()!;
       } else {
         slot = this.evictOneLru(protectedSet, prio, currentFrame);
         if (slot < 0) {
+          if (stampRejected && !opportunistic) {
+            this.evictedAtCameraEpoch[pid] = this.cameraEpoch;
+          }
           pagesRejected++;
+          if (!rejectedPageIds) rejectedPageIds = [];
+          rejectedPageIds.push(pid);
           continue;
         }
         pagesEvicted++;
@@ -514,9 +533,9 @@ export class GpuPagePool implements IPagePool {
 
       this.pageToSlot[pid] = slot;
       this.slotToPage[slot] = pid;
-      this.pageLastUsedFrame[pid] = Math.max(currentFrame, this.lastFeedbackGpuFrame);
-      this.pageLoadFrame[pid] = currentFrame;
-      this.pagePriority[pid] = prio;
+      this.pageLastUsedFrame[pid] = opportunistic ? 0 : Math.max(currentFrame, this.lastFeedbackGpuFrame);
+      this.pageLoadFrame[pid] = opportunistic ? 0 : currentFrame;
+      this.pagePriority[pid] = opportunistic ? 0 : prio;
       this.residentPageCount++;
       this.residentGeometryBytes += it.payload.byteLength;
       this.totalInstalls++;
@@ -645,7 +664,7 @@ export class GpuPagePool implements IPagePool {
       this.dirtyBitWordIds.length = 0;
     }
 
-    return { bytesUploaded, pagesInstalled: uploads.length, pagesEvicted, pagesRejected };
+    return { bytesUploaded, pagesInstalled: uploads.length, pagesEvicted, pagesRejected, rejectedPageIds };
   }
 
   resetToRootOnly(): void {
