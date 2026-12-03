@@ -1333,7 +1333,12 @@ export class VirtualMeshRenderer {
     if (fbSlot >= 0) {
       const submittedFrame = this.frameIndex;
       this.feedback.beginAsyncReadback(fbSlot, (snap) => {
-        this.streaming?.onGpuFeedback(snap.groupRequests, snap.pageLastUsed, submittedFrame);
+        this.streaming?.onGpuFeedback(
+          snap.groupRequests,
+          snap.pageLastUsed,
+          submittedFrame,
+          snap.stats.requestedPages
+        );
       });
     }
     if (recordTs) {

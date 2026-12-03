@@ -221,6 +221,7 @@ export class CanyonSanctumRenderer {
 
   private sharedArena: SharedGpuPageArena | null = null;
   private groups: CanyonAssetGroup[] = [];
+  private installAssetCursor = 0;
   private streamCoord = new MultiAssetStreamCoordinator();
   private texCache = new Map<string, GPUTexture>();
   private floorDiffTex!: GPUTexture;
@@ -1697,17 +1698,62 @@ export class CanyonSanctumRenderer {
     const cullPlanes = useFrozen ? this.frozenFrustumPlanes : camera.frustumPlanes;
     const projScale = useFrozen ? this.frozenProjScale : camera.getProjScale(height);
 
-    // Flush ready page installs FIRST so we know whether shadow geometry changed this frame!
+    // Flush ready page installs with a global cross-asset CPU/page budget + single coalesced staging upload!
     let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES + VOL_COMP_PARAM_BYTES;
     let totalPagesInstalled = 0;
     this.streamCoord.transportMode = settings.transportMode;
     this.streamCoord.netSim = settings.netSim;
-    for (const g of this.groups) {
+    let anyPendingInstalls = false;
+    for (let i = 0; i < this.groups.length; i++) {
+      const g = this.groups[i];
       g.streaming.transportMode = settings.transportMode;
       g.streaming.netSim = settings.netSim;
-      const up = g.streaming.flushReadyInstalls(this.frameIndex);
-      uploadedBytes += up.bytesUploaded;
-      totalPagesInstalled += up.pagesInstalled;
+      if (g.streaming.getPendingInstallCount() > 0) {
+        anyPendingInstalls = true;
+      }
+    }
+    if (anyPendingInstalls && this.sharedArena) {
+      const installT0 = performance.now();
+      const maxGlobalPages = moved ? 80 : 512;
+      const cpuBudgetMs = moved ? 2.0 : 6.0;
+      const minGuaranteedPages = moved ? 16 : 64;
+      const numGroups = this.groups.length;
+      const perAssetPass1Cap = moved
+        ? Math.max(8, Math.ceil(maxGlobalPages / Math.max(1, Math.min(numGroups, 4))))
+        : 256;
+
+      this.sharedArena.beginInstallBatch(this.frameIndex);
+      // Pass 1: Fair round-robin slice per asset so coarse pages of ALL visible assets land together
+      let remainingPages = maxGlobalPages;
+      for (let k = 0; k < numGroups && remainingPages > 0; k++) {
+        const idx = (this.installAssetCursor + k) % numGroups;
+        const g = this.groups[idx];
+        const pendingCnt = g.streaming.getPendingInstallCount();
+        if (pendingCnt === 0) continue;
+        if (totalPagesInstalled >= minGuaranteedPages && performance.now() - installT0 >= cpuBudgetMs) {
+          break;
+        }
+        const sliceCap = Math.min(remainingPages, perAssetPass1Cap);
+        const up = g.streaming.flushReadyInstalls(this.frameIndex, sliceCap);
+        uploadedBytes += up.bytesUploaded;
+        totalPagesInstalled += up.pagesInstalled;
+        remainingPages -= up.pagesInstalled;
+      }
+      // Pass 2: Drain any remaining ready pages within budget
+      for (let k = 0; k < numGroups && remainingPages > 0; k++) {
+        const idx = (this.installAssetCursor + k) % numGroups;
+        const g = this.groups[idx];
+        if (g.streaming.getPendingInstallCount() === 0) continue;
+        if (totalPagesInstalled >= minGuaranteedPages && performance.now() - installT0 >= cpuBudgetMs) {
+          break;
+        }
+        const up = g.streaming.flushReadyInstalls(this.frameIndex, remainingPages);
+        uploadedBytes += up.bytesUploaded;
+        totalPagesInstalled += up.pagesInstalled;
+        remainingPages -= up.pagesInstalled;
+      }
+      this.installAssetCursor = (this.installAssetCursor + 1) % Math.max(1, numGroups);
+      uploadedBytes += this.sharedArena.endInstallBatch(encoder);
     }
 
     // Adaptive shadow frustum tailored per showcase world (snapped to world-texel grid -> zero shadow shimmer!)
@@ -2179,7 +2225,12 @@ export class CanyonSanctumRenderer {
   ): void {
     for (const { g, slot } of pending) {
       g.feedback.beginAsyncReadback(slot, (snap) => {
-        g.streaming.onGpuFeedback(snap.groupRequests, snap.pageLastUsed, submittedFrame);
+        g.streaming.onGpuFeedback(
+          snap.groupRequests,
+          snap.pageLastUsed,
+          submittedFrame,
+          snap.stats.requestedPages
+        );
       });
     }
   }

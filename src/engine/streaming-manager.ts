@@ -59,6 +59,7 @@ export class StreamingManager {
   private pageDemandPriorities = new Map<number, number>();
   private lastKnownPriorities = new Map<number, number>();
   private readyToInstall = new Map<number, Uint8Array>();
+  private readyDeferCounts = new Map<number, number>();
   private protectedAncestors = new Set<number>();
 
   private totalNetworkBytes = 0;
@@ -149,11 +150,37 @@ export class StreamingManager {
     this.dispatchBatch([pageId]);
   }
 
-  onGpuFeedback(groupRequests: Uint32Array, pageLastUsed: Uint32Array, currentFrame = 0): void {
+  getPendingInstallCount(): number {
+    return this.readyToInstall.size;
+  }
+
+  onGpuFeedback(
+    groupRequests: Uint32Array,
+    pageLastUsed: Uint32Array,
+    currentFrame = 0,
+    reportedRequestedGroups = -1
+  ): void {
     if (this.destroyed) return;
     this.lastFeedbackFrame = Math.max(this.lastFeedbackFrame, currentFrame);
 
     this.pool.updateLastUsedFromGpu(pageLastUsed, currentFrame);
+
+    // Zero-scan fast-path when GPU reported 0 missing groups!
+    if (reportedRequestedGroups === 0) {
+      const emptyProtected = new Set<number>();
+      this.protectedAncestors = emptyProtected;
+      // Always clear slice protection/committed state on SharedGpuPageArena so old stop's ancestors stay evictable!
+      this.pool.filterAdmissibleCandidates([], 0, currentFrame, emptyProtected);
+      if (this.readyToInstall.size > 0 && !this.pool.hasFreeSlots()) {
+        this.readyToInstall.clear();
+        this.readyDeferCounts.clear();
+      }
+      this.lastDemandCount = 0;
+      if (this.pageDemandPriorities.size > 0) {
+        this.pageDemandPriorities.clear();
+      }
+      return;
+    }
 
     // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone (O(V+E) memoized!)
     const visitedGroupPrio = new Map<number, number>();
@@ -194,6 +221,7 @@ export class StreamingManager {
       for (const pid of this.readyToInstall.keys()) {
         if (!rawPageDemand.has(pid)) {
           this.readyToInstall.delete(pid);
+          this.readyDeferCounts.delete(pid);
         }
       }
     }
@@ -275,8 +303,14 @@ export class StreamingManager {
     }
   }
 
-  flushReadyInstalls(currentFrame: number): PoolUploadStats {
+  flushReadyInstalls(currentFrame: number, maxPagesOverride?: number): PoolUploadStats {
     if (this.readyToInstall.size === 0) {
+      this.lastUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0, pagesRejected: 0 };
+      return this.lastUploadStats;
+    }
+
+    const limit = maxPagesOverride ?? this.maxInstallsPerFrame;
+    if (limit <= 0) {
       this.lastUploadStats = { bytesUploaded: 0, pagesInstalled: 0, pagesEvicted: 0, pagesRejected: 0 };
       return this.lastUploadStats;
     }
@@ -286,9 +320,10 @@ export class StreamingManager {
     const toInstall: Array<{ pageId: number; payload: Uint8Array; priority: number }> = [];
 
     for (const pid of candidateIds) {
-      if (toInstall.length >= this.maxInstallsPerFrame) break;
+      if (toInstall.length >= limit) break;
       if (this.pool.isResident(pid)) {
         this.readyToInstall.delete(pid);
+        this.readyDeferCounts.delete(pid);
         continue;
       }
       const payload = this.readyToInstall.get(pid)!;
@@ -301,16 +336,53 @@ export class StreamingManager {
       return this.lastUploadStats;
     }
 
-    const stats = this.pool.installPagesBatch(
-      toInstall,
-      currentFrame,
-      false,
-      this.protectedAncestors
-    );
-    this.droppedPages += stats.pagesRejected ?? 0;
-    for (const item of toInstall) {
-      this.readyToInstall.delete(item.pageId);
+    const hasEpochStamp = 'stampRejectedEpoch' in this.pool;
+    const stats = hasEpochStamp
+      ? (
+          this.pool as IPagePool & {
+            stampRejectedEpoch: (pid: number) => void;
+            installPagesBatch: (
+              batch: Array<{ pageId: number; payload: Uint8Array; priority: number }>,
+              currentFrame: number,
+              pin?: boolean,
+              protectedResidentPages?: Set<number>,
+              stampRejectedEpoch?: boolean
+            ) => PoolUploadStats;
+          }
+        ).installPagesBatch(toInstall, currentFrame, false, this.protectedAncestors, false)
+      : this.pool.installPagesBatch(toInstall, currentFrame, false, this.protectedAncestors);
+
+    if (hasEpochStamp && stats.rejectedPageIds && stats.rejectedPageIds.length > 0) {
+      const rejSet = new Set(stats.rejectedPageIds);
+      const stamper = this.pool as IPagePool & { stampRejectedEpoch: (pid: number) => void };
+      let finalDrops = 0;
+      for (const item of toInstall) {
+        const pid = item.pageId;
+        if (!rejSet.has(pid)) {
+          this.readyToInstall.delete(pid);
+          this.readyDeferCounts.delete(pid);
+          continue;
+        }
+        const defers = this.readyDeferCounts.get(pid) ?? 0;
+        // Defer still-demanded pages briefly when burst flight hits temporary loadAge grace!
+        if (this.pageDemandPriorities.has(pid) && defers < 8) {
+          this.readyDeferCounts.set(pid, defers + 1);
+        } else {
+          this.readyToInstall.delete(pid);
+          this.readyDeferCounts.delete(pid);
+          stamper.stampRejectedEpoch(pid);
+          finalDrops++;
+        }
+      }
+      this.droppedPages += finalDrops;
+    } else {
+      this.droppedPages += stats.pagesRejected ?? 0;
+      for (const item of toInstall) {
+        this.readyToInstall.delete(item.pageId);
+        this.readyDeferCounts.delete(item.pageId);
+      }
     }
+
     this.lastUploadStats = stats;
     if (stats.pagesInstalled > 0) {
       this.lastInstallFrame = currentFrame;
@@ -510,6 +582,7 @@ export class StreamingManager {
     this.pageDemandPriorities.clear();
     this.lastKnownPriorities.clear();
     this.readyToInstall.clear();
+    this.readyDeferCounts.clear();
     this.protectedAncestors.clear();
     this.totalNetworkBytes = this.meta.initialBytesDownloaded;
     this.totalWireBytes = this.meta.initialWireBytes;

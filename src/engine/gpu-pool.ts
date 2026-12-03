@@ -5,6 +5,7 @@ export interface PoolUploadStats {
   pagesInstalled: number;
   pagesEvicted: number;
   pagesRejected?: number;
+  rejectedPageIds?: number[];
 }
 
 export interface IPagePool {

@@ -14,6 +14,13 @@ interface ResidentEntry {
   pinned: boolean;
 }
 
+interface VictimCand {
+  entry: ResidentEntry;
+  stale: boolean;
+  age: number;
+  prio: number;
+}
+
 /**
  * Unified 4 KB-Granular Cross-Asset Virtual Memory GPU Page Arena:
  * Allocates ONE single bounded GPUBuffer (`memoryBudgetMB`) shared dynamically across ALL assets
@@ -48,6 +55,38 @@ export class SharedGpuPageArena {
   lastObservedFrame = 0;
 
   private slices: SharedGpuPagePoolSlice[] = [];
+  private mutationVersion = 1;
+
+  // Coalesced single-IPC staging buffer for multi-page installs (4 MB -> 1 writeBuffer/frame!)
+  private readonly stagingCapacityBytes = 4 * 1024 * 1024;
+  private stagingGpuBuf: GPUBuffer;
+  private stagingCpuU8: Uint8Array;
+  private stagingOffset = 0;
+  private pendingCopies: Array<{ srcOff: number; dstOff: number; size: number }> = [];
+  private inInstallBatch = false;
+
+  // O(1) amortized BatchVictimContext (built ONCE per frame instead of O(B * N log N) per page!)
+  private batchBuilt = false;
+  private evictionsSinceBatchBuild = 0;
+  private batchInstallSettled = false;
+  private victimByEntryId: Array<VictimCand | null> = [];
+  private staleBuckets = new Map<number, VictimCand[]>();
+  private staleBucketCursors = new Map<number, number>();
+  private staleSizesSorted: number[] = [];
+  private staleAll: VictimCand[] = [];
+  private staleAllCursor = 0;
+  private activeBuckets = new Map<number, VictimCand[]>();
+  private activeSizesSorted: number[] = [];
+  private activeAll: VictimCand[] = [];
+
+  // Cached exact-span admission state shared across all slices within the same frame!
+  private staleMark = new Uint8Array(4096);
+  private admitCacheVersion = -1;
+  private admitCacheFrame = -1;
+  private admitCacheSettled = false;
+  private admitBaseSpans: number[] = [];
+  private admitBaseActive: Array<{ blocks: number; prio: number }> = [];
+  private admitWorkSpans: number[] = [];
 
   constructor(device: GPUDevice, totalBudgetBytes: number) {
     this.device = device;
@@ -69,6 +108,66 @@ export class SharedGpuPageArena {
       size: this.budgetBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    this.stagingGpuBuf = device.createBuffer({
+      label: 'vgm-shared-page-staging',
+      size: this.stagingCapacityBytes,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.stagingCpuU8 = new Uint8Array(this.stagingCapacityBytes);
+  }
+
+  isInInstallBatch(): boolean {
+    return this.inInstallBatch;
+  }
+
+  beginInstallBatch(currentFrame: number): void {
+    this.observeFrame(currentFrame);
+    this.inInstallBatch = true;
+    this.batchBuilt = false;
+    this.evictionsSinceBatchBuild = 0;
+    this.stagingOffset = 0;
+    this.pendingCopies.length = 0;
+  }
+
+  stagePageUpload(dstByteOff: number, payload: Uint8Array, alignedBytes: number): void {
+    if (this.inInstallBatch && this.stagingOffset + alignedBytes <= this.stagingCapacityBytes) {
+      const srcOff = this.stagingOffset;
+      this.stagingCpuU8.set(payload, srcOff);
+      for (let pad = payload.byteLength; pad < alignedBytes; pad++) {
+        this.stagingCpuU8[srcOff + pad] = 0;
+      }
+      this.pendingCopies.push({ srcOff, dstOff: dstByteOff, size: alignedBytes });
+      this.stagingOffset += alignedBytes;
+      return;
+    }
+    this.device.queue.writeBuffer(
+      this.sharedPoolBuffer,
+      dstByteOff,
+      payload.buffer as ArrayBuffer,
+      payload.byteOffset,
+      alignedBytes
+    );
+  }
+
+  endInstallBatch(encoder: GPUCommandEncoder): number {
+    this.inInstallBatch = false;
+    this.batchBuilt = false;
+    if (this.pendingCopies.length > 0) {
+      this.device.queue.writeBuffer(
+        this.stagingGpuBuf,
+        0,
+        this.stagingCpuU8.buffer as ArrayBuffer,
+        0,
+        this.stagingOffset
+      );
+      for (let i = 0; i < this.pendingCopies.length; i++) {
+        const c = this.pendingCopies[i];
+        encoder.copyBufferToBuffer(this.stagingGpuBuf, c.srcOff, this.sharedPoolBuffer, c.dstOff, c.size);
+      }
+      this.pendingCopies.length = 0;
+      this.stagingOffset = 0;
+    }
+    return this.flushAllDirtyTables();
   }
 
   createSlice(meta: VgmMetadata): SharedGpuPagePoolSlice {
@@ -172,6 +271,7 @@ export class SharedGpuPageArena {
     this.residentGeometryBytes += byteSize;
     this.residentPages++;
     this.totalInstalls++;
+    this.mutationVersion++;
     return entry;
   }
 
@@ -188,11 +288,287 @@ export class SharedGpuPageArena {
     if (entry.startBlock < this.scanCursor) {
       this.scanCursor = entry.startBlock;
     }
+    this.mutationVersion++;
+  }
+
+  private buildVictimBatch(currentFrame: number): void {
+    this.batchBuilt = true;
+    this.evictionsSinceBatchBuild = 0;
+    this.batchInstallSettled = currentFrame - this.lastCameraChangeFrame > 150;
+
+    const entryLen = this.entries.length;
+    if (this.victimByEntryId.length < entryLen) {
+      this.victimByEntryId.length = entryLen;
+    }
+    this.victimByEntryId.fill(null, 0, entryLen);
+
+    this.staleBuckets.clear();
+    this.staleBucketCursors.clear();
+    this.staleSizesSorted.length = 0;
+    this.staleAll.length = 0;
+    this.staleAllCursor = 0;
+
+    this.activeBuckets.clear();
+    this.activeSizesSorted.length = 0;
+    this.activeAll.length = 0;
+
+    for (let i = 0; i < entryLen; i++) {
+      const e = this.entries[i];
+      if (!e || e.pinned) continue;
+      const s = e.slice;
+      if (s.lastProtectedPages?.has(e.pageId)) continue;
+      if (!s.isPageEvictable(e.pageId)) continue;
+
+      const loadFrame = s.pageLoadFrame[e.pageId];
+      const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
+
+      const refFrame = s.lastFeedbackGpuFrame;
+      const lastUsed = s.pageLastUsedFrame[e.pageId];
+      const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+      const prio = s.pagePriority[e.pageId];
+      const stale = age >= 5;
+
+      if (stale) {
+        if (currentFrame > 16 && loadAge < 8) continue;
+        const vc: VictimCand = { entry: e, stale: true, age, prio };
+        this.victimByEntryId[e.id] = vc;
+        this.staleAll.push(vc);
+        let bucket = this.staleBuckets.get(e.numBlocks);
+        if (!bucket) {
+          bucket = [];
+          this.staleBuckets.set(e.numBlocks, bucket);
+          this.staleBucketCursors.set(e.numBlocks, 0);
+          this.staleSizesSorted.push(e.numBlocks);
+        }
+        bucket.push(vc);
+      } else if (!this.batchInstallSettled && loadAge >= 12) {
+        const vc: VictimCand = { entry: e, stale: false, age, prio };
+        this.victimByEntryId[e.id] = vc;
+        this.activeAll.push(vc);
+        let bucket = this.activeBuckets.get(e.numBlocks);
+        if (!bucket) {
+          bucket = [];
+          this.activeBuckets.set(e.numBlocks, bucket);
+          this.activeSizesSorted.push(e.numBlocks);
+        }
+        bucket.push(vc);
+      }
+    }
+
+    const cmpStale = (a: VictimCand, b: VictimCand): number => {
+      if (b.age !== a.age) return b.age - a.age;
+      return a.prio - b.prio;
+    };
+    const cmpActive = (a: VictimCand, b: VictimCand): number => a.prio - b.prio;
+
+    this.staleSizesSorted.sort((a, b) => a - b);
+    for (const bucket of this.staleBuckets.values()) {
+      bucket.sort(cmpStale);
+    }
+    this.staleAll.sort(cmpStale);
+
+    this.activeSizesSorted.sort((a, b) => a - b);
+    for (const bucket of this.activeBuckets.values()) {
+      bucket.sort(cmpActive);
+    }
+    this.activeAll.sort(cmpActive);
+  }
+
+  private tryEvictFromCandidate(
+    v: VictimCand,
+    slice: SharedGpuPagePoolSlice,
+    pageId: number,
+    needBlocks: number,
+    byteSize: number,
+    incomingPriority: number,
+    pin: boolean,
+    protectedResidentPages?: Set<number>
+  ): { entry: ResidentEntry | null; evictedCount: number } {
+    const owners = this.blockOwner;
+    const total = this.totalBlocks;
+    const vMap = this.victimByEntryId;
+
+    const isEligible = (cand: VictimCand | null | undefined): cand is VictimCand => {
+      if (!cand) return false;
+      const e = cand.entry;
+      if (vMap[e.id] !== cand) return false;
+      if (e.slice === slice && protectedResidentPages?.has(e.pageId)) return false;
+      if (!cand.stale && incomingPriority <= cand.prio * 3.0) return false;
+      return true;
+    };
+
+    if (!isEligible(v)) return { entry: null, evictedCount: 0 };
+
+    let lo = v.entry.startBlock;
+    let hi = v.entry.startBlock + v.entry.numBlocks;
+    while (lo > 0 && owners[lo - 1] === -1) lo--;
+    while (hi < total && owners[hi] === -1) hi++;
+
+    const plan: VictimCand[] = [v];
+    while (hi - lo < needBlocks) {
+      const rightId = hi < total ? owners[hi] : -1;
+      const leftId = lo > 0 ? owners[lo - 1] : -1;
+      const rightRaw = rightId >= 0 ? vMap[rightId] : null;
+      const leftRaw = leftId >= 0 ? vMap[leftId] : null;
+      const rightCand = isEligible(rightRaw) ? rightRaw : null;
+      const leftCand = isEligible(leftRaw) ? leftRaw : null;
+      if (!rightCand && !leftCand) break;
+      const pick =
+        rightCand && leftCand
+          ? rightCand.stale !== leftCand.stale
+            ? rightCand.stale
+              ? rightCand
+              : leftCand
+            : rightCand.prio <= leftCand.prio
+            ? rightCand
+            : leftCand
+          : (rightCand ?? leftCand)!;
+      plan.push(pick);
+      if (pick === rightCand) {
+        hi = pick.entry.startBlock + pick.entry.numBlocks;
+        while (hi < total && owners[hi] === -1) hi++;
+      } else {
+        lo = pick.entry.startBlock;
+        while (lo > 0 && owners[lo - 1] === -1) lo--;
+      }
+    }
+
+    if (hi - lo < needBlocks) {
+      return { entry: null, evictedCount: 0 };
+    }
+
+    let evictedCount = 0;
+    for (let pi = 0; pi < plan.length; pi++) {
+      const e = plan[pi].entry;
+      vMap[e.id] = null;
+      e.slice.onGlobalEvict(e, this.cameraEpoch);
+      this.releaseEntry(e, true);
+      evictedCount++;
+    }
+    this.evictionsSinceBatchBuild += evictedCount;
+
+    let claimStart = lo;
+    if (needBlocks === 4) {
+      const alignedLo = (lo + 3) & ~3;
+      if (alignedLo + 4 <= hi) claimStart = alignedLo;
+    } else {
+      claimStart = hi - needBlocks;
+    }
+    return {
+      entry: this.claimBlocks(slice, pageId, claimStart, needBlocks, byteSize, pin),
+      evictedCount,
+    };
+  }
+
+  private tryAllocateFromVictimBatch(
+    slice: SharedGpuPagePoolSlice,
+    pageId: number,
+    needBlocks: number,
+    byteSize: number,
+    incomingPriority: number,
+    pin: boolean,
+    protectedResidentPages?: Set<number>
+  ): { entry: ResidentEntry | null; evictedCount: number } {
+    const vMap = this.victimByEntryId;
+
+    // 1. Exact size-class STALE victim first (O(1) cursor pop -> 0 crumb waste!)
+    // Advance cursor ONLY past already-evicted entries (never skip over another slice's non-protected entry!)
+    const exactStale = this.staleBuckets.get(needBlocks);
+    if (exactStale) {
+      let c = this.staleBucketCursors.get(needBlocks) ?? 0;
+      while (c < exactStale.length && vMap[exactStale[c].entry.id] !== exactStale[c]) {
+        c++;
+      }
+      this.staleBucketCursors.set(needBlocks, c);
+      for (let i = c; i < exactStale.length; i++) {
+        const v = exactStale[i];
+        if (vMap[v.entry.id] !== v) continue;
+        if (v.entry.slice === slice && protectedResidentPages?.has(v.entry.pageId)) continue;
+        const res = this.tryEvictFromCandidate(v, slice, pageId, needBlocks, byteSize, incomingPriority, pin, protectedResidentPages);
+        if (res.entry) return res;
+      }
+    }
+
+    // 2. For >4-block pages: smallest single STALE victim with nb > needBlocks (no coalescing!)
+    if (needBlocks > 4) {
+      for (let si = 0; si < this.staleSizesSorted.length; si++) {
+        const nb = this.staleSizesSorted[si];
+        if (nb <= needBlocks) continue;
+        const bucket = this.staleBuckets.get(nb)!;
+        let c = this.staleBucketCursors.get(nb) ?? 0;
+        while (c < bucket.length && vMap[bucket[c].entry.id] !== bucket[c]) {
+          c++;
+        }
+        this.staleBucketCursors.set(nb, c);
+        for (let i = c; i < bucket.length; i++) {
+          const v = bucket[i];
+          if (vMap[v.entry.id] !== v) continue;
+          if (v.entry.slice === slice && protectedResidentPages?.has(v.entry.pageId)) continue;
+          const res = this.tryEvictFromCandidate(v, slice, pageId, needBlocks, byteSize, incomingPriority, pin, protectedResidentPages);
+          if (res.entry) return res;
+        }
+      }
+    }
+
+    // 3. Coalescable STALE victims (oldest first across all sizes)
+    while (this.staleAllCursor < this.staleAll.length && vMap[this.staleAll[this.staleAllCursor].entry.id] !== this.staleAll[this.staleAllCursor]) {
+      this.staleAllCursor++;
+    }
+    for (let i = this.staleAllCursor; i < this.staleAll.length; i++) {
+      const v = this.staleAll[i];
+      if (vMap[v.entry.id] !== v) continue;
+      if (v.entry.slice === slice && protectedResidentPages?.has(v.entry.pageId)) continue;
+      const res = this.tryEvictFromCandidate(v, slice, pageId, needBlocks, byteSize, incomingPriority, pin, protectedResidentPages);
+      if (res.entry) return res;
+    }
+
+    // 4. Active priority swap (only when camera recently moved and incomingPriority > 3x victim prio)
+    if (!this.batchInstallSettled && this.activeAll.length > 0) {
+      // 4a. Exact-size active bucket first (sorted ascending by prio -> break immediately once prio * 3 >= incoming!)
+      const exactAct = this.activeBuckets.get(needBlocks);
+      if (exactAct) {
+        for (let i = 0; i < exactAct.length; i++) {
+          const v = exactAct[i];
+          if (incomingPriority <= v.prio * 3.0) break;
+          if (vMap[v.entry.id] !== v) continue;
+          if (v.entry.slice === slice && protectedResidentPages?.has(v.entry.pageId)) continue;
+          const res = this.tryEvictFromCandidate(v, slice, pageId, needBlocks, byteSize, incomingPriority, pin, protectedResidentPages);
+          if (res.entry) return res;
+        }
+      }
+      // 4b. Single larger active victim for >4-block pages
+      if (needBlocks > 4) {
+        for (let si = 0; si < this.activeSizesSorted.length; si++) {
+          const nb = this.activeSizesSorted[si];
+          if (nb <= needBlocks) continue;
+          const bucket = this.activeBuckets.get(nb)!;
+          for (let i = 0; i < bucket.length; i++) {
+            const v = bucket[i];
+            if (incomingPriority <= v.prio * 3.0) break;
+            if (vMap[v.entry.id] !== v) continue;
+            if (v.entry.slice === slice && protectedResidentPages?.has(v.entry.pageId)) continue;
+            const res = this.tryEvictFromCandidate(v, slice, pageId, needBlocks, byteSize, incomingPriority, pin, protectedResidentPages);
+            if (res.entry) return res;
+          }
+        }
+      }
+      // 4c. Coalescable active victims
+      for (let i = 0; i < this.activeAll.length; i++) {
+        const v = this.activeAll[i];
+        if (incomingPriority <= v.prio * 3.0) break;
+        if (vMap[v.entry.id] !== v) continue;
+        if (v.entry.slice === slice && protectedResidentPages?.has(v.entry.pageId)) continue;
+        const res = this.tryEvictFromCandidate(v, slice, pageId, needBlocks, byteSize, incomingPriority, pin, protectedResidentPages);
+        if (res.entry) return res;
+      }
+    }
+
+    return { entry: null, evictedCount: 0 };
   }
 
   /**
    * Allocate `needBlocks` contiguous 4 KB blocks, evicting the globally coldest cross-asset victim(s)
-   * with adjacent-neighbor coalescing if the arena is tight!
+   * with O(1) amortized size-class victim caching and adjacent-neighbor coalescing!
    */
   allocateBlocksFor(
     slice: SharedGpuPagePoolSlice,
@@ -205,11 +581,9 @@ export class SharedGpuPageArena {
   ): { entry: ResidentEntry | null; evictedCount: number } {
     this.observeFrame(currentFrame);
     const rawBlocks = Math.max(1, Math.ceil(byteSize / SHARED_BLOCK_BYTES));
-    // Align standard <=16 KB pages to 4 blocks (16 KB) for zero external fragmentation;
-    // large >16 KB pages (20-52 KB) allocate exact 4 KB blocks from the high end!
     const needBlocks = rawBlocks <= 4 ? 4 : rawBlocks;
 
-    let start = this.findFreeRun(needBlocks);
+    const start = this.findFreeRun(needBlocks);
     if (start >= 0) {
       return {
         entry: this.claimBlocks(slice, pageId, start, needBlocks, byteSize, pin),
@@ -217,151 +591,46 @@ export class SharedGpuPageArena {
       };
     }
 
-    // Pool full or fragmented: collect globally evictable victims across ALL registered slices!
-    // Allow arriving in-flight batches up to 150 frames (~2.5s on 4G) after camera motion to honor
-    // active-priority swaps that were admitted during the 52-frame admission window!
-    // (evictedAtCameraEpoch unconditionally prevents any evicted page from ever re-fetching -> 0 ping-pong!)
-    const installSettled = currentFrame - this.lastCameraChangeFrame > 150;
-    interface VictimCand {
-      entry: ResidentEntry;
-      stale: boolean;
-      age: number;
-      prio: number;
-    }
-    const victims: VictimCand[] = [];
-    const victimByEntryId = new Map<number, VictimCand>();
-
-    for (let i = 0; i < this.entries.length; i++) {
-      const e = this.entries[i];
-      if (!e || e.pinned) continue;
-      const s = e.slice;
-      if (s === slice && protectedResidentPages?.has(e.pageId)) continue;
-      if (s.lastProtectedPages?.has(e.pageId)) continue;
-      if (!s.isPageEvictable(e.pageId)) continue;
-
-      const loadFrame = s.pageLoadFrame[e.pageId];
-      const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
-      if (currentFrame > 16 && loadAge < 8) continue;
-
-      const refFrame = s.lastFeedbackGpuFrame;
-      const lastUsed = s.pageLastUsedFrame[e.pageId];
-      const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      const prio = s.pagePriority[e.pageId];
-      const stale = age >= 5;
-
-      if (stale) {
-        const vc: VictimCand = { entry: e, stale: true, age, prio };
-        victims.push(vc);
-        victimByEntryId.set(e.id, vc);
-      } else if (!installSettled && loadAge >= 12 && incomingPriority > prio * 3.0) {
-        const vc: VictimCand = { entry: e, stale: false, age, prio };
-        victims.push(vc);
-        victimByEntryId.set(e.id, vc);
-      }
+    if (protectedResidentPages) {
+      slice.lastProtectedPages = protectedResidentPages;
     }
 
-    if (victims.length === 0) {
-      return { entry: null, evictedCount: 0 };
+    if (!this.batchBuilt) {
+      this.buildVictimBatch(currentFrame);
     }
 
-    // Size-class-aware LRU victim ordering:
-    //   1. Stale (off-screen) ALWAYS before active!
-    //   2. Exact size-class match (or smallest >= needBlocks) FIRST so 4-block and 5..7-block zones
-    //      NEVER cannibalize each other into 1-3 block dead crumbs!
-    //   3. Within the same size tier, globally oldest / lowest-priority victim first!
-    const sizeFitRank = (nb: number): number => {
-      if (nb === needBlocks) return 0; // exact fit -> 0 crumb waste!
-      if (needBlocks > 4 && nb > needBlocks) return 1; // single large victim -> no coalescing needed!
-      return 2;
-    };
-    victims.sort((a, b) => {
-      if (a.stale !== b.stale) return a.stale ? -1 : 1;
-      const ra = sizeFitRank(a.entry.numBlocks);
-      const rb = sizeFitRank(b.entry.numBlocks);
-      if (ra !== rb) return ra - rb;
-      if (ra === 1 && a.entry.numBlocks !== b.entry.numBlocks) {
-        return a.entry.numBlocks - b.entry.numBlocks;
-      }
-      if (a.stale) {
-        if (b.age !== a.age) return b.age - a.age;
-        return a.prio - b.prio;
-      }
-      return a.prio - b.prio;
-    });
+    let res = this.tryAllocateFromVictimBatch(
+      slice,
+      pageId,
+      needBlocks,
+      byteSize,
+      incomingPriority,
+      pin,
+      protectedResidentPages
+    );
 
-    const owners = this.blockOwner;
-    const total = this.totalBlocks;
-    let evictedCount = 0;
-
-    const doEvict = (v: VictimCand): void => {
-      const e = v.entry;
-      victimByEntryId.delete(e.id);
-      e.slice.onGlobalEvict(e, this.cameraEpoch);
-      this.releaseEntry(e, true);
-      evictedCount++;
-    };
-
-    for (let vi = 0; vi < victims.length; vi++) {
-      const v = victims[vi];
-      if (!victimByEntryId.has(v.entry.id)) continue; // already coalesced earlier
-
-      // Speculatively expand a contiguous span across free blocks + evictable neighbors
-      // WITHOUT evicting anything yet! Never evict isolated victims that cannot reach needBlocks.
-      let lo = v.entry.startBlock;
-      let hi = v.entry.startBlock + v.entry.numBlocks;
-      while (lo > 0 && owners[lo - 1] === -1) lo--;
-      while (hi < total && owners[hi] === -1) hi++;
-
-      const plan: VictimCand[] = [v];
-      while (hi - lo < needBlocks) {
-        const rightId = hi < total ? owners[hi] : -1;
-        const leftId = lo > 0 ? owners[lo - 1] : -1;
-        const rightCand = rightId >= 0 ? victimByEntryId.get(rightId) : undefined;
-        const leftCand = leftId >= 0 ? victimByEntryId.get(leftId) : undefined;
-        if (!rightCand && !leftCand) break;
-        const pick =
-          rightCand && leftCand
-            ? rightCand.stale !== leftCand.stale
-              ? rightCand.stale
-                ? rightCand
-                : leftCand
-              : rightCand.prio <= leftCand.prio
-              ? rightCand
-              : leftCand
-            : (rightCand ?? leftCand)!;
-        plan.push(pick);
-        if (pick === rightCand) {
-          hi = pick.entry.startBlock + pick.entry.numBlocks;
-          while (hi < total && owners[hi] === -1) hi++;
-        } else {
-          lo = pick.entry.startBlock;
-          while (lo > 0 && owners[lo - 1] === -1) lo--;
-        }
-      }
-
-      if (hi - lo < needBlocks) {
-        continue; // Zero collateral evictions when isolated victim cannot coalesce to needBlocks!
-      }
-
-      for (let pi = 0; pi < plan.length; pi++) {
-        doEvict(plan[pi]);
-      }
-
-      // Keep 16 KB pages 4-block aligned at low end; pack >16 KB pages tightly at high end!
-      let claimStart = lo;
-      if (needBlocks === 4) {
-        const alignedLo = (lo + 3) & ~3;
-        if (alignedLo + 4 <= hi) claimStart = alignedLo;
-      } else {
-        claimStart = hi - needBlocks;
-      }
-      return {
-        entry: this.claimBlocks(slice, pageId, claimStart, needBlocks, byteSize, pin),
-        evictedCount,
-      };
+    // If earlier evictions in this frame freed any parent's child count to 0, refresh once and retry!
+    if (!res.entry && this.inInstallBatch && this.evictionsSinceBatchBuild > 0) {
+      this.buildVictimBatch(currentFrame);
+      res = this.tryAllocateFromVictimBatch(
+        slice,
+        pageId,
+        needBlocks,
+        byteSize,
+        incomingPriority,
+        pin,
+        protectedResidentPages
+      );
     }
 
-    return { entry: null, evictedCount };
+    if (!this.inInstallBatch) {
+      this.batchBuilt = false;
+    }
+    return res;
+  }
+
+  invalidateAdmissionCache(): void {
+    this.admitCacheVersion = -1;
   }
 
   /**
@@ -394,48 +663,100 @@ export class SharedGpuPageArena {
       globalCommittedBlocks += liveCommitted * s.avgBlocksPerPage;
     }
 
-    // Collect exact evictable stale entry IDs + low-priority active victims across ALL slices
-    const staleEntryIds = new Set<number>();
-    const activeVictims: Array<{ blocks: number; prio: number; used: boolean }> = [];
-
-    for (let i = 0; i < this.entries.length; i++) {
-      const e = this.entries[i];
-      if (!e || e.pinned) continue;
-      const s = e.slice;
-      if (s === slice && protectedResidentPages?.has(e.pageId)) continue;
-      if (s.lastProtectedPages?.has(e.pageId)) continue;
-      if (!s.isPageEvictable(e.pageId)) continue;
-
-      const loadFrame = s.pageLoadFrame[e.pageId];
-      const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
-      if (currentFrame > 16 && loadAge < 8) continue;
-
-      const refFrame = s.lastFeedbackGpuFrame;
-      const lastUsed = s.pageLastUsedFrame[e.pageId];
-      const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      if (age >= 5) {
-        staleEntryIds.add(e.id);
-      } else if (!admitSettled && loadAge >= 12) {
-        activeVictims.push({ blocks: e.numBlocks, prio: s.pagePriority[e.pageId], used: false });
+    // Fast-path ONLY before first eviction (100% contiguous virgin arena -> zero entries/blockOwner scan!)
+    // Once evictions occur, ALWAYS run exact contiguous span admission so 1-3 block crumbs are never over-admitted!
+    if (this.totalEvictions === 0) {
+      let totalCandBlocks = 0;
+      for (let i = 0; i < candidates.length; i++) {
+        const rawB = Math.max(1, Math.ceil(slice.meta.pages[candidates[i].pageId].decodedByteSize / SHARED_BLOCK_BYTES));
+        totalCandBlocks += rawB <= 4 ? 4 : rawB;
+      }
+      if (this.freeBlocks >= Math.round(globalCommittedBlocks) + totalCandBlocks + 512) {
+        for (let i = 0; i < candidates.length; i++) {
+          const pid = candidates[i].pageId;
+          if (slice.evictedAtCameraEpoch[pid] !== this.cameraEpoch) {
+            allowed.add(pid);
+          }
+        }
+        return allowed;
       }
     }
 
-    // Exact Contiguous Span Admission: merge adjacent free + stale-evictable blocks into exact usable runs!
-    // Guarantees a 5..7-block page is NEVER admitted against isolated non-adjacent 4-block stale pages!
-    const spans: number[] = [];
-    const owners = this.blockOwner;
-    const total = this.totalBlocks;
-    let run = 0;
-    for (let i = 0; i < total; i++) {
-      const o = owners[i];
-      if (o === -1 || staleEntryIds.has(o)) {
-        run++;
-      } else if (run > 0) {
-        if (run >= 4) spans.push(run);
-        run = 0;
+    // Check if cached base spans & active victims from an earlier slice in this exact frame are still valid!
+    let cacheValid =
+      this.admitCacheVersion === this.mutationVersion &&
+      this.admitCacheFrame === currentFrame &&
+      this.admitCacheSettled === admitSettled;
+    if (cacheValid && protectedResidentPages && protectedResidentPages.size > 0) {
+      for (const pid of protectedResidentPages) {
+        const e = slice.pageToEntry[pid];
+        if (e && e.id < this.staleMark.length && this.staleMark[e.id] !== 0) {
+          cacheValid = false;
+          break;
+        }
       }
     }
-    if (run >= 4) spans.push(run);
+
+    if (!cacheValid) {
+      const entryLen = this.entries.length;
+      if (this.staleMark.length < entryLen) {
+        this.staleMark = new Uint8Array(Math.max(entryLen * 2, 4096));
+      } else {
+        this.staleMark.fill(0, 0, entryLen);
+      }
+
+      this.admitBaseSpans.length = 0;
+      this.admitBaseActive.length = 0;
+
+      for (let i = 0; i < entryLen; i++) {
+        const e = this.entries[i];
+        if (!e || e.pinned) continue;
+        const s = e.slice;
+        if (s.lastProtectedPages?.has(e.pageId)) continue;
+        if (!s.isPageEvictable(e.pageId)) continue;
+
+        const loadFrame = s.pageLoadFrame[e.pageId];
+        const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
+
+        const refFrame = s.lastFeedbackGpuFrame;
+        const lastUsed = s.pageLastUsedFrame[e.pageId];
+        const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+        if (age >= 5) {
+          if (currentFrame > 16 && loadAge < 8) continue;
+          this.staleMark[e.id] = 1;
+        } else if (!admitSettled && loadAge >= 12) {
+          this.admitBaseActive.push({ blocks: e.numBlocks, prio: s.pagePriority[e.pageId] });
+        }
+      }
+
+      // Exact Contiguous Span Admission with flat Uint8Array lookup (10x faster than JS Set!)
+      const owners = this.blockOwner;
+      const total = this.totalBlocks;
+      const mark = this.staleMark;
+      let run = 0;
+      for (let i = 0; i < total; i++) {
+        const o = owners[i];
+        if (o === -1 || mark[o] !== 0) {
+          run++;
+        } else if (run > 0) {
+          if (run >= 4) this.admitBaseSpans.push(run);
+          run = 0;
+        }
+      }
+      if (run >= 4) this.admitBaseSpans.push(run);
+      this.admitBaseActive.sort((a, b) => a.prio - b.prio);
+
+      this.admitCacheVersion = this.mutationVersion;
+      this.admitCacheFrame = currentFrame;
+      this.admitCacheSettled = admitSettled;
+    }
+
+    // Copy cached spans into reusable scratch array
+    const spans = this.admitWorkSpans;
+    spans.length = this.admitBaseSpans.length;
+    for (let i = 0; i < this.admitBaseSpans.length; i++) {
+      spans[i] = this.admitBaseSpans[i];
+    }
 
     // Reserve blocks already committed across ALL slices (plus 8-block safety margin)
     let remCommit = Math.round(globalCommittedBlocks) + 8;
@@ -446,12 +767,15 @@ export class SharedGpuPageArena {
       if (spans[i] < 4) spans[i] = 0;
     }
 
-    activeVictims.sort((a, b) => a.prio - b.prio);
+    const activeVictims = this.admitBaseActive;
     let activeStart = 0;
     while (remCommit > 0 && activeStart < activeVictims.length) {
       remCommit -= activeVictims[activeStart].blocks;
-      activeVictims[activeStart].used = true;
       activeStart++;
+    }
+    let activeUsedBits: Uint8Array | null = null;
+    if (!admitSettled && activeStart < activeVictims.length) {
+      activeUsedBits = new Uint8Array(activeVictims.length);
     }
 
     const takeSpan = (needB: number): boolean => {
@@ -473,7 +797,6 @@ export class SharedGpuPageArena {
 
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i];
-      // Unconditional stationary-camera anti-ping-pong guard: never re-fetch a page evicted in this epoch!
       if (slice.evictedAtCameraEpoch[c.pageId] === this.cameraEpoch) {
         continue;
       }
@@ -481,14 +804,13 @@ export class SharedGpuPageArena {
       const needB = rawB <= 4 ? 4 : rawB;
       if (takeSpan(needB)) {
         allowed.add(c.pageId);
-      } else if (!admitSettled) {
-        // Require a single active victim of >= needB blocks with < c.prio / 3.0 (no speculative non-adjacent coalescing!)
+      } else if (activeUsedBits) {
         for (let k = activeStart; k < activeVictims.length; k++) {
+          if (activeUsedBits[k]) continue;
           const av = activeVictims[k];
-          if (av.used) continue;
-          if (c.prio <= av.prio * 3.0) break; // sorted ascending by prio!
+          if (c.prio <= av.prio * 3.0) break;
           if (av.blocks >= needB) {
-            av.used = true;
+            activeUsedBits[k] = 1;
             allowed.add(c.pageId);
             break;
           }
@@ -529,6 +851,7 @@ export class SharedGpuPageArena {
     this.cameraEpoch++;
     this.lastCameraChangeFrame = 0;
     this.lastObservedFrame = 0;
+    this.mutationVersion++;
     for (let i = 0; i < this.slices.length; i++) {
       this.slices[i].resetToRootOnly();
     }
@@ -554,6 +877,7 @@ export class SharedGpuPageArena {
     }
     this.slices.length = 0;
     this.sharedPoolBuffer.destroy();
+    this.stagingGpuBuf.destroy();
   }
 }
 
@@ -602,7 +926,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   private dirtyPageMark: Uint8Array;
   private dirtyBitWordIds: number[] = [];
   private dirtyBitWordMark: Uint8Array;
-  private scratchU32 = new Uint32Array(1);
+  private runScratch = new Uint32Array(256);
 
   constructor(arena: SharedGpuPageArena, meta: VgmMetadata) {
     this.arena = arena;
@@ -781,13 +1105,18 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   }
 
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void {
+    let changed = feedbackFrame > this.lastFeedbackGpuFrame;
     this.lastFeedbackGpuFrame = Math.max(this.lastFeedbackGpuFrame, feedbackFrame);
     const n = Math.min(gpuLastUsed.length, this.pageLastUsedFrame.length);
     for (let i = 0; i < n; i++) {
       const f = gpuLastUsed[i];
       if (f > this.pageLastUsedFrame[i]) {
         this.pageLastUsedFrame[i] = f;
+        changed = true;
       }
+    }
+    if (changed) {
+      this.arena.invalidateAdmissionCache();
     }
   }
 
@@ -814,11 +1143,18 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     );
   }
 
+  stampRejectedEpoch(pageId: number): void {
+    if (pageId >= 0 && pageId < this.evictedAtCameraEpoch.length) {
+      this.evictedAtCameraEpoch[pageId] = this.arena.cameraEpoch;
+    }
+  }
+
   installPagesBatch(
     batch: Array<{ pageId: number; payload: Uint8Array; priority: number }>,
     currentFrame: number,
     pin = false,
-    protectedResidentPages?: Set<number>
+    protectedResidentPages?: Set<number>,
+    stampRejectedEpoch = true
   ): PoolUploadStats {
     this.arena.observeFrame(currentFrame);
     this.lastProtectedPages = protectedResidentPages;
@@ -830,7 +1166,10 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     let pagesInstalled = 0;
     let pagesEvicted = 0;
     let pagesRejected = 0;
+    let rejectedPageIds: number[] | undefined;
     const newlyResidentGroupSeeds: number[] = [];
+    // Exact per-block-size failure memo so a failed 5-block alloc NEVER falsely rejects a 4-block page!
+    let failedPrioByBlocks: Map<number, number> | null = null;
 
     for (let i = 0; i < batch.length; i++) {
       const item = batch[i];
@@ -845,21 +1184,36 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       }
 
       const byteLen = item.payload.byteLength;
-      const alloc = this.arena.allocateBlocksFor(
-        this,
-        pid,
-        byteLen,
-        item.priority,
-        currentFrame,
-        pin,
-        protectedResidentPages
-      );
+      const rawBlocks = Math.max(1, Math.ceil(byteLen / SHARED_BLOCK_BYTES));
+      const needBlocks = rawBlocks <= 4 ? 4 : rawBlocks;
+
+      let alloc: { entry: ResidentEntry | null; evictedCount: number };
+      const prevFailPrio = failedPrioByBlocks?.get(needBlocks) ?? -1;
+      if (prevFailPrio >= 0 && item.priority <= prevFailPrio) {
+        alloc = { entry: null, evictedCount: 0 };
+      } else {
+        alloc = this.arena.allocateBlocksFor(
+          this,
+          pid,
+          byteLen,
+          item.priority,
+          currentFrame,
+          pin,
+          protectedResidentPages
+        );
+      }
       pagesEvicted += alloc.evictedCount;
 
       if (!alloc.entry) {
-        // Prevent tight-loop refetching of a page that could not fit during this stationary camera epoch!
-        this.evictedAtCameraEpoch[pid] = this.arena.cameraEpoch;
+        if (!failedPrioByBlocks) failedPrioByBlocks = new Map();
+        const curMax = failedPrioByBlocks.get(needBlocks) ?? 0;
+        if (item.priority > curMax) failedPrioByBlocks.set(needBlocks, item.priority);
+        if (stampRejectedEpoch) {
+          this.evictedAtCameraEpoch[pid] = this.arena.cameraEpoch;
+        }
         pagesRejected++;
+        if (!rejectedPageIds) rejectedPageIds = [];
+        rejectedPageIds.push(pid);
         continue;
       }
 
@@ -874,21 +1228,11 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.totalInstalls++;
       this.markPageDirty(pid);
 
-      // Upload geometry payload directly into unified shared GPU page arena at exact 4 KB block offset!
+      // Coalesced staging upload (1 writeBuffer/frame via arena.endInstallBatch!)
       const dstByteOff = entry.startBlock * SHARED_BLOCK_BYTES;
       const alignedBytes = (byteLen + 3) & ~3;
-      this.device.queue.writeBuffer(
-        this.pagePoolBuffer,
-        dstByteOff,
-        item.payload.buffer as ArrayBuffer,
-        item.payload.byteOffset,
-        alignedBytes
-      );
+      this.arena.stagePageUpload(dstByteOff, item.payload, alignedBytes);
       bytesUploaded += alignedBytes;
-
-      this.scratchU32[0] = currentFrame;
-      this.device.queue.writeBuffer(this.pageLoadFramesBuffer, pid * 4, this.scratchU32);
-      bytesUploaded += 4;
       pagesInstalled++;
 
       const grps = this.meta.pages[pid].groups;
@@ -902,10 +1246,12 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.tryActivateGroupsFrom(newlyResidentGroupSeeds);
     }
 
-    // Flush dirty tables for this slice AND any sibling slice that donated evicted blocks!
-    bytesUploaded += this.arena.flushAllDirtyTables();
+    // When inside a multi-asset frame batch, defer dirty table flushing to ONE endInstallBatch() call!
+    if (!this.arena.isInInstallBatch()) {
+      bytesUploaded += this.arena.flushAllDirtyTables();
+    }
 
-    return { bytesUploaded, pagesInstalled, pagesEvicted, pagesRejected };
+    return { bytesUploaded, pagesInstalled, pagesEvicted, pagesRejected, rejectedPageIds };
   }
 
   flushDirtyTables(): number {
@@ -921,13 +1267,29 @@ export class SharedGpuPagePoolSlice implements IPagePool {
           endP = this.dirtyPageIds[i];
         }
         const count = endP - startP + 1;
-        const run = new Uint32Array(count);
+        if (this.runScratch.length < count) {
+          this.runScratch = new Uint32Array(Math.max(count * 2, 256));
+        }
         for (let k = 0; k < count; k++) {
           const e = this.pageToEntry[startP + k];
-          run[k] = e ? e.startBlock : PAGE_NOT_RESIDENT;
+          this.runScratch[k] = e ? e.startBlock : PAGE_NOT_RESIDENT;
         }
-        this.device.queue.writeBuffer(this.pageTableBuffer, startP * 4, run);
-        bytesUploaded += count * 4;
+        this.device.queue.writeBuffer(
+          this.pageTableBuffer,
+          startP * 4,
+          this.runScratch.buffer as ArrayBuffer,
+          0,
+          count * 4
+        );
+        // Coalesce pageLoadFramesBuffer in the exact same contiguous run (zero per-page 4B IPC calls!)
+        this.device.queue.writeBuffer(
+          this.pageLoadFramesBuffer,
+          startP * 4,
+          this.pageLoadFrame.buffer as ArrayBuffer,
+          startP * 4,
+          count * 4
+        );
+        bytesUploaded += count * 8;
         i++;
       }
       for (let i2 = 0; i2 < this.dirtyPageIds.length; i2++) {
