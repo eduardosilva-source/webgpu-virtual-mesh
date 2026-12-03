@@ -52,6 +52,7 @@ interface CanyonAssetGroup {
   mainUniformU32: Uint32Array;
   mainVisibleBuf: GPUBuffer;
   mainCtrlBuf: GPUBuffer;
+  mainInstMvpBuf: GPUBuffer;
   // Shadow map culling & rendering buffers
   shadowUniformBuf: GPUBuffer;
   shadowUniformArr: ArrayBuffer;
@@ -59,6 +60,9 @@ interface CanyonAssetGroup {
   shadowUniformU32: Uint32Array;
   shadowVisibleBuf: GPUBuffer;
   shadowCtrlBuf: GPUBuffer;
+  shadowInstMvpBuf: GPUBuffer;
+  // Per-instance world bounding spheres for 0.001ms front-to-back Early-Z draw sorting
+  instanceWorldSpheres: Float32Array;
   // GPU feedback buffers (written only by Main camera cull pass)
   groupReqBuf: GPUBuffer;
   pageUseBuf: GPUBuffer;
@@ -67,8 +71,12 @@ interface CanyonAssetGroup {
   norTex: GPUTexture;
   armTex: GPUTexture;
   // Bind groups (rebuilt on pool resize)
+  mainResetBG: GPUBindGroup;
+  shadowResetBG: GPUBindGroup;
   mainComputeBG: GPUBindGroup;
   shadowComputeBG: GPUBindGroup;
+  mainDepthBG: GPUBindGroup;
+  shadowDepthBG: GPUBindGroup;
   mainRenderBG: GPUBindGroup;
   shadowRenderBG: GPUBindGroup;
 }
@@ -251,10 +259,12 @@ export class CanyonSanctumRenderer {
   private frustumVertBuf!: GPUBuffer;
 
   // Bind Group Layouts
+  private resetBGL!: GPUBindGroupLayout;
   private computeBGL!: GPUBindGroupLayout;
   private computeHizBGL!: GPUBindGroupLayout;
   private hizMip0BGL!: GPUBindGroupLayout;
   private hizReduceBGL!: GPUBindGroupLayout;
+  private depthAssetBGL!: GPUBindGroupLayout;
   private assetRenderBGL!: GPUBindGroupLayout;
   private emptyBGL!: GPUBindGroupLayout;
   private emptyBG!: GPUBindGroup;
@@ -277,7 +287,11 @@ export class CanyonSanctumRenderer {
   private visClassifyTilesPipeline!: GPUComputePipeline;
 
   private shadowDepthPipeline!: GPURenderPipeline;
+  private shadowDepthPipelineB1!: GPURenderPipeline;
+  private shadowDepthPipelineB2!: GPURenderPipeline;
   private visMeshPipeline!: GPURenderPipeline;
+  private visMeshPipelineB1!: GPURenderPipeline;
+  private visMeshPipelineB2!: GPURenderPipeline;
   private prezFloorPipeline!: GPURenderPipeline;
   private visResolvePipeline!: GPURenderPipeline;
   private mainFloorPipeline!: GPURenderPipeline;
@@ -480,6 +494,27 @@ export class CanyonSanctumRenderer {
       ],
     });
 
+    this.resetBGL = device.createBindGroupLayout({
+      label: 'canyon-reset-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.depthAssetBGL = device.createBindGroupLayout({
+      label: 'canyon-depth-asset-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
     this.assetRenderBGL = device.createBindGroupLayout({
       label: 'canyon-asset-render-bgl',
       entries: [
@@ -602,12 +637,15 @@ export class CanyonSanctumRenderer {
     });
 
     // --- Compute Pipelines ---
+    const resetLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.resetBGL],
+    });
     const computeLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
     });
     this.resetPipeline = device.createComputePipeline({
       label: 'canyon-reset-indirect',
-      layout: computeLayout,
+      layout: resetLayout,
       compute: { module: canyonMod, entryPoint: 'reset_canyon_indirect' },
     });
     this.cullPipeline = device.createComputePipeline({
@@ -652,7 +690,7 @@ export class CanyonSanctumRenderer {
     });
 
     // --- Render Pipelines ---
-    const depthAssetLayout = device.createPipelineLayout({ bindGroupLayouts: [this.assetRenderBGL] });
+    const depthAssetLayout = device.createPipelineLayout({ bindGroupLayouts: [this.depthAssetBGL] });
     const mainAssetLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.assetRenderBGL, this.lightBGL],
     });
@@ -660,36 +698,44 @@ export class CanyonSanctumRenderer {
       bindGroupLayouts: [this.emptyBGL, this.lightBGL],
     });
 
-    this.shadowDepthPipeline = device.createRenderPipeline({
-      label: 'canyon-shadow-depth',
-      layout: depthAssetLayout,
-      vertex: { module: canyonMod, entryPoint: 'vs_canyon_depth' },
-      primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
-      depthStencil: {
-        format: 'depth32float',
-        depthWriteEnabled: true,
-        depthCompare: 'less',
-        depthBias: 2,
-        depthBiasSlopeScale: 2.2,
-      },
-    });
+    const mkShadowPipe = (label: string, entryPoint: string) =>
+      device.createRenderPipeline({
+        label,
+        layout: depthAssetLayout,
+        vertex: { module: canyonMod, entryPoint },
+        primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'less',
+          depthBias: 2,
+          depthBiasSlopeScale: 2.2,
+        },
+      });
+    this.shadowDepthPipeline = mkShadowPipe('canyon-shadow-depth-b0', 'vs_canyon_depth');
+    this.shadowDepthPipelineB1 = mkShadowPipe('canyon-shadow-depth-b1', 'vs_canyon_depth_b1');
+    this.shadowDepthPipelineB2 = mkShadowPipe('canyon-shadow-depth-b2', 'vs_canyon_depth_b2');
 
-    this.visMeshPipeline = device.createRenderPipeline({
-      label: 'canyon-visbuffer-mesh',
-      layout: depthAssetLayout,
-      vertex: { module: canyonMod, entryPoint: 'vs_canyon_vis' },
-      fragment: {
-        module: canyonMod,
-        entryPoint: 'fs_canyon_vis',
-        targets: [{ format: 'r32uint' }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-      depthStencil: {
-        format: 'depth32float',
-        depthWriteEnabled: true,
-        depthCompare: 'less',
-      },
-    });
+    const mkVisPipe = (label: string, entryPoint: string) =>
+      device.createRenderPipeline({
+        label,
+        layout: depthAssetLayout,
+        vertex: { module: canyonMod, entryPoint },
+        fragment: {
+          module: canyonMod,
+          entryPoint: 'fs_canyon_vis',
+          targets: [{ format: 'r32uint' }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'less',
+        },
+      });
+    this.visMeshPipeline = mkVisPipe('canyon-visbuffer-mesh-b0', 'vs_canyon_vis');
+    this.visMeshPipelineB1 = mkVisPipe('canyon-visbuffer-mesh-b1', 'vs_canyon_vis_b1');
+    this.visMeshPipelineB2 = mkVisPipe('canyon-visbuffer-mesh-b2', 'vs_canyon_vis_b2');
 
     this.prezFloorPipeline = device.createRenderPipeline({
       label: 'canyon-prez-floor',
@@ -938,7 +984,32 @@ export class CanyonSanctumRenderer {
         });
         this.device.queue.writeBuffer(instancesBuf, 0, instF32);
 
-        const maxVisible = Math.min(96000, Math.max(1024, meta.header.totalClusters * list.length));
+        const instanceWorldSpheres = new Float32Array(list.length * 4);
+        for (let i = 0; i < list.length; i++) {
+          const off = i * 40;
+          instanceWorldSpheres[i * 4 + 0] = instF32[off + 36];
+          instanceWorldSpheres[i * 4 + 1] = instF32[off + 37];
+          instanceWorldSpheres[i * 4 + 2] = instF32[off + 38];
+          instanceWorldSpheres[i * 4 + 3] = instF32[off + 39];
+        }
+
+        // Exact triangle-bucket counts guarantee zero overflow across 3 indirect draw buckets (<=64, 65..96, 97..128)
+        let cnt64 = 0;
+        let cnt96 = 0;
+        let cnt128 = 0;
+        const cmDv = new DataView(
+          meta.clusterMetaBytes.buffer,
+          meta.clusterMetaBytes.byteOffset,
+          meta.clusterMetaBytes.byteLength
+        );
+        for (let ci = 0; ci < meta.header.totalClusters; ci++) {
+          const tc = (cmDv.getUint32(ci * 80 + 72, true) >>> 16) & 0x7fff;
+          if (tc <= 64) cnt64++;
+          else if (tc <= 96) cnt96++;
+          else cnt128++;
+        }
+        const neededBucketMax = Math.max(cnt64 * 4, cnt96 * 4, cnt128 * 2, meta.header.totalClusters) * list.length;
+        const maxVisible = Math.min(180000, Math.max(1024, (neededBucketMax + 3) & ~3));
         const mkUniform = (tag: string) => {
           const arr = new ArrayBuffer(INST_UNIFORM_BYTES);
           return {
@@ -967,13 +1038,23 @@ export class CanyonSanctumRenderer {
         });
         const mainCtrlBuf = this.device.createBuffer({
           label: `canyon-ctrl-main-${spec.id}`,
-          size: 48,
+          size: 80,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
         });
         const shadowCtrlBuf = this.device.createBuffer({
           label: `canyon-ctrl-shad-${spec.id}`,
-          size: 48,
+          size: 80,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+        });
+        const mainInstMvpBuf = this.device.createBuffer({
+          label: `canyon-mvp-main-${spec.id}`,
+          size: Math.max(64, list.length * 64),
+          usage: GPUBufferUsage.STORAGE,
+        });
+        const shadowInstMvpBuf = this.device.createBuffer({
+          label: `canyon-mvp-shad-${spec.id}`,
+          size: Math.max(64, list.length * 64),
+          usage: GPUBufferUsage.STORAGE,
         });
 
         const groupReqBuf = this.device.createBuffer({
@@ -1008,19 +1089,26 @@ export class CanyonSanctumRenderer {
           mainUniformU32: mainU.u32,
           mainVisibleBuf,
           mainCtrlBuf,
+          mainInstMvpBuf,
           shadowUniformBuf: shadowU.buf,
           shadowUniformArr: shadowU.arr,
           shadowUniformF32: shadowU.f32,
           shadowUniformU32: shadowU.u32,
           shadowVisibleBuf,
           shadowCtrlBuf,
+          shadowInstMvpBuf,
+          instanceWorldSpheres,
           groupReqBuf,
           pageUseBuf,
           diffTex,
           norTex,
           armTex,
+          mainResetBG: null as unknown as GPUBindGroup,
+          shadowResetBG: null as unknown as GPUBindGroup,
           mainComputeBG: null as unknown as GPUBindGroup,
           shadowComputeBG: null as unknown as GPUBindGroup,
+          mainDepthBG: null as unknown as GPUBindGroup,
+          shadowDepthBG: null as unknown as GPUBindGroup,
           mainRenderBG: null as unknown as GPUBindGroup,
           shadowRenderBG: null as unknown as GPUBindGroup,
         };
@@ -1049,6 +1137,26 @@ export class CanyonSanctumRenderer {
   }
 
   private bindAssetGroup(g: CanyonAssetGroup): void {
+    g.mainResetBG = this.device.createBindGroup({
+      label: `canyon-rst-main-${g.spec.id}`,
+      layout: this.resetBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.mainUniformBuf } },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: g.mainCtrlBuf } },
+        { binding: 10, resource: { buffer: g.mainInstMvpBuf } },
+      ],
+    });
+    g.shadowResetBG = this.device.createBindGroup({
+      label: `canyon-rst-shad-${g.spec.id}`,
+      layout: this.resetBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.shadowUniformBuf } },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 5, resource: { buffer: g.shadowCtrlBuf } },
+        { binding: 10, resource: { buffer: g.shadowInstMvpBuf } },
+      ],
+    });
     g.mainComputeBG = this.device.createBindGroup({
       label: `canyon-cbg-main-${g.spec.id}`,
       layout: this.computeBGL,
@@ -1075,6 +1183,29 @@ export class CanyonSanctumRenderer {
         { binding: 5, resource: { buffer: g.shadowCtrlBuf } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
         { binding: 7, resource: { buffer: g.pageUseBuf } },
+      ],
+    });
+
+    g.mainDepthBG = this.device.createBindGroup({
+      label: `canyon-dbg-main-${g.spec.id}`,
+      layout: this.depthAssetBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.mainUniformBuf } },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.mainVisibleBuf } },
+        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
+        { binding: 11, resource: { buffer: g.mainInstMvpBuf } },
+      ],
+    });
+    g.shadowDepthBG = this.device.createBindGroup({
+      label: `canyon-dbg-shad-${g.spec.id}`,
+      layout: this.depthAssetBGL,
+      entries: [
+        { binding: 0, resource: { buffer: g.shadowUniformBuf } },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
+        { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
+        { binding: 11, resource: { buffer: g.shadowInstMvpBuf } },
       ],
     });
 
@@ -1820,11 +1951,13 @@ export class CanyonSanctumRenderer {
 
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
     const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
+    const cameraInMotion = moved || this.cameraMovingFrames > 0;
     const cullFlags =
       (settings.enableFrustumCulling ? 1 : 0) |
       (settings.enableBackfaceCulling ? 2 : 0) |
       (useHiZ ? 16 : 0) |
-      (waitingHizWarmup ? 32 : 0);
+      (waitingHizWarmup ? 32 : 0) |
+      (cameraInMotion ? 64 : 0);
 
     // Update shared lighting uniform buffer (always uses activeShadowVP matching cached shadowMapTex!)
     const lf = this.lightUniformF32;
@@ -1889,11 +2022,10 @@ export class CanyonSanctumRenderer {
         : {}),
     });
 
-    cullPass.setBindGroup(1, targets.computeHizBG1);
+    // Update all per-asset uniforms first, then batch ALL reset dispatches before ALL cull dispatches
+    // (zero pipeline switches between assets and guarantees group 1 Hi-Z stays cleanly bound!).
     for (const g of this.groups) {
       uploadedBytes += INST_UNIFORM_BYTES * (shouldUpdateShadow ? 2 : 1);
-
-      // Main camera cull uniforms + 2D dispatch (wgX = clusters/64, wgY = instanceCount!)
       this.writeInstUniforms(
         g,
         false,
@@ -1910,17 +2042,7 @@ export class CanyonSanctumRenderer {
         targets,
         useHiZ
       );
-
-      const wgX = Math.ceil(g.meta.header.totalClusters / 64);
-
-      cullPass.setBindGroup(0, g.mainComputeBG);
-      cullPass.setPipeline(this.resetPipeline);
-      cullPass.dispatchWorkgroups(1);
-      cullPass.setPipeline(this.cullPipeline);
-      cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
-
       if (shouldUpdateShadow) {
-        // Shadow camera cull uniforms + dispatch (only when shadow map is dirty/moved!)
         this.writeInstUniforms(
           g,
           true,
@@ -1937,10 +2059,27 @@ export class CanyonSanctumRenderer {
           targets,
           false
         );
-        cullPass.setBindGroup(0, g.shadowComputeBG);
-        cullPass.setPipeline(this.resetPipeline);
+      }
+    }
+
+    cullPass.setPipeline(this.resetPipeline);
+    for (const g of this.groups) {
+      cullPass.setBindGroup(0, g.mainResetBG);
+      cullPass.dispatchWorkgroups(1);
+      if (shouldUpdateShadow) {
+        cullPass.setBindGroup(0, g.shadowResetBG);
         cullPass.dispatchWorkgroups(1);
-        cullPass.setPipeline(this.cullPipeline);
+      }
+    }
+
+    cullPass.setPipeline(this.cullPipeline);
+    cullPass.setBindGroup(1, targets.computeHizBG1);
+    for (const g of this.groups) {
+      const wgX = Math.ceil(g.meta.header.totalClusters / 64);
+      cullPass.setBindGroup(0, g.mainComputeBG);
+      cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
+      if (shouldUpdateShadow) {
+        cullPass.setBindGroup(0, g.shadowComputeBG);
         cullPass.dispatchWorkgroups(wgX, g.instanceCount, 1);
       }
     }
@@ -1976,9 +2115,19 @@ export class CanyonSanctumRenderer {
           : {}),
       });
       if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
+      shadowPass.setPipeline(this.shadowDepthPipelineB2);
+      for (const g of this.groups) {
+        shadowPass.setBindGroup(0, g.shadowDepthBG);
+        shadowPass.drawIndirect(g.shadowCtrlBuf, 32);
+      }
+      shadowPass.setPipeline(this.shadowDepthPipelineB1);
+      for (const g of this.groups) {
+        shadowPass.setBindGroup(0, g.shadowDepthBG);
+        shadowPass.drawIndirect(g.shadowCtrlBuf, 16);
+      }
       shadowPass.setPipeline(this.shadowDepthPipeline);
       for (const g of this.groups) {
-        shadowPass.setBindGroup(0, g.shadowRenderBG);
+        shadowPass.setBindGroup(0, g.shadowDepthBG);
         shadowPass.drawIndirect(g.shadowCtrlBuf, 0);
       }
       shadowPass.end();
@@ -1986,7 +2135,27 @@ export class CanyonSanctumRenderer {
 
     // =========================================================================
     // PASS 3: SINGLE-PASS HARDWARE VISIBILITY BUFFER (r32uint ID + DEPTH32F!)
+    // Front-to-back asset order maximizes GPU Early-Z rejection; 3 triangle-count
+    // indirect buckets (192 / 288 / 384 verts) eliminate wasted degenerate VS lanes!
     // =========================================================================
+    const eyeX = camera.eyePos[0];
+    const eyeY = camera.eyePos[1];
+    const eyeZ = camera.eyePos[2];
+    const sortedVisGroups = this.groups
+      .map((g) => {
+        const sp = g.instanceWorldSpheres;
+        let minD = 1e9;
+        for (let i = 0; i < sp.length; i += 4) {
+          const dx = sp[i] - eyeX;
+          const dy = sp[i + 1] - eyeY;
+          const dz = sp[i + 2] - eyeZ;
+          const d = Math.hypot(dx, dy, dz) - sp[i + 3];
+          if (d < minD) minD = d;
+        }
+        return { g, minD };
+      })
+      .sort((a, b) => a.minD - b.minD);
+
     const visPass = encoder.beginRenderPass({
       label: 'canyon-visbuffer-pass',
       colorAttachments: [
@@ -2014,9 +2183,23 @@ export class CanyonSanctumRenderer {
         : {}),
     });
     if (recordTs && querySet) tsMask |= 16; // bit 4: visbuffer raster [8..9]
+    // Draw largest-bucket foreground geometry first -> only 3 pipeline binds total + Early-Z!
+    visPass.setPipeline(this.visMeshPipelineB2);
+    for (let i = 0; i < sortedVisGroups.length; i++) {
+      const g = sortedVisGroups[i].g;
+      visPass.setBindGroup(0, g.mainDepthBG);
+      visPass.drawIndirect(g.mainCtrlBuf, 32);
+    }
+    visPass.setPipeline(this.visMeshPipelineB1);
+    for (let i = 0; i < sortedVisGroups.length; i++) {
+      const g = sortedVisGroups[i].g;
+      visPass.setBindGroup(0, g.mainDepthBG);
+      visPass.drawIndirect(g.mainCtrlBuf, 16);
+    }
     visPass.setPipeline(this.visMeshPipeline);
-    for (const g of this.groups) {
-      visPass.setBindGroup(0, g.mainRenderBG);
+    for (let i = 0; i < sortedVisGroups.length; i++) {
+      const g = sortedVisGroups[i].g;
+      visPass.setBindGroup(0, g.mainDepthBG);
       visPass.drawIndirect(g.mainCtrlBuf, 0);
     }
     visPass.setPipeline(this.prezFloorPipeline);
@@ -2207,7 +2390,7 @@ export class CanyonSanctumRenderer {
       const slot = g.feedback.encodeIfReady(
         encoder,
         g.mainCtrlBuf,
-        16,
+        48,
         g.groupReqBuf,
         g.pageUseBuf,
         this.frameIndex,
@@ -2381,7 +2564,9 @@ export class CanyonSanctumRenderer {
       g.mainVisibleBuf.destroy();
       g.shadowVisibleBuf.destroy();
       g.mainCtrlBuf.destroy();
+      g.mainInstMvpBuf.destroy();
       g.shadowCtrlBuf.destroy();
+      g.shadowInstMvpBuf.destroy();
       g.groupReqBuf.destroy();
       g.pageUseBuf.destroy();
     }

@@ -738,5 +738,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "cycle22-visraster-opt",
+    "timestamp": "2026-12-03T12:01:05.718Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 39.07,
+      "avgPsnrMasked": 36.21,
+      "avgSsim": 0.98836,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 17,
+      "avgResidentMB": 17.03,
+      "avgWireStreamedMB": 11.1,
+      "avgGpuTotalMs": 0.566,
+      "avgRefGpuTotalMs": 2.465,
+      "gpuSpeedupVsRef": 4.35,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 656,
+      "avgConvergeMs": 257.6,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.52,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 119,
+      "midFlightFallbackClusters": 1348,
+      "midFlightInteriorCrackPx": 15,
+      "midFlightPsnr": 20.18,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

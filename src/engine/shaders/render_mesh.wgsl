@@ -145,32 +145,40 @@ fn vs_main(
   let cavBits = (h2 >> 12u) & 15u;
   let triBitOff = h2 >> 16u;
 
-  // O(1) bit-packed min-rotated CCW delta triangle index decode
+  // O(1) single-read bit-packed min-rotated CCW delta triangle index decode (0 branches!)
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
-  let v0 = readPoolBits(dataBaseWord, tBitPos, idxBits);
-  var localVert = v0;
-  if (corner == 1u) {
-    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits, triDeltaBits);
-  } else if (corner == 2u) {
-    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits + triDeltaBits, triDeltaBits);
-  }
+  let tRaw = readPoolBits(dataBaseWord, tBitPos, triBits);
+  let v0 = tRaw & ((1u << idxBits) - 1u);
+  let dShift = select(idxBits, idxBits + triDeltaBits, corner == 2u);
+  let dMask = (1u << triDeltaBits) - 1u;
+  let localVert = v0 + select(0u, (tRaw >> dShift) & dMask, corner != 0u);
 
-  // O(1) per-cluster variable-bitwidth vertex decode on exact 16-bit global lattice
-  let vertBits = bx + by + bz + 2u * norBits + cavBits;
+  // O(1) per-cluster variable-bitwidth vertex decode on exact global lattice (combined single reads!)
+  let posBits = bx + by + bz;
+  let ncBits = 2u * norBits + cavBits;
+  let vertBits = posBits + ncBits;
   var vBitPos = localVert * vertBits;
 
-  let gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
-  vBitPos += bx;
-  let gy = minY + readPoolBits(dataBaseWord, vBitPos, by);
-  vBitPos += by;
-  let gz = minZ + readPoolBits(dataBaseWord, vBitPos, bz);
-  vBitPos += bz;
+  var gx: u32;
+  var gy: u32;
+  var gz: u32;
+  if (posBits <= 31u) {
+    let pRaw = readPoolBits(dataBaseWord, vBitPos, posBits);
+    gx = minX + (pRaw & ((1u << bx) - 1u));
+    gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
+    gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
+  } else {
+    gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
+    gy = minY + readPoolBits(dataBaseWord, vBitPos + bx, by);
+    gz = minZ + readPoolBits(dataBaseWord, vBitPos + bx + by, bz);
+  }
+  vBitPos += posBits;
 
-  let nxQ = readPoolBits(dataBaseWord, vBitPos, norBits);
-  vBitPos += norBits;
-  let nyQ = readPoolBits(dataBaseWord, vBitPos, norBits);
-  vBitPos += norBits;
+  let ncRaw = readPoolBits(dataBaseWord, vBitPos, ncBits);
+  let nMask = (1u << norBits) - 1u;
+  let nxQ = ncRaw & nMask;
+  let nyQ = (ncRaw >> norBits) & nMask;
   let nBias = f32(1u << (norBits - 1u));
   let nScale = nBias - 1.0;
   let ox = (f32(nxQ) - nBias) / nScale;
@@ -180,7 +188,7 @@ fn vs_main(
   var cavity = 1.0;
   if (cavBits > 0u) {
     let cavMax = f32((1u << cavBits) - 1u);
-    cavity = f32(readPoolBits(dataBaseWord, vBitPos, cavBits)) / cavMax;
+    cavity = f32((ncRaw >> (2u * norBits)) & ((1u << cavBits) - 1u)) / cavMax;
   }
 
   let invMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);

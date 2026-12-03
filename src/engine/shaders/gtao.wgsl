@@ -14,9 +14,18 @@ struct GtaoParams {
 @group(0) @binding(3) var aoInTex: texture_2d<f32>;
 
 fn reconstructViewPos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
-  let vp = params.invProj * ndc;
-  return vp.xyz / max(vp.w, 1e-6);
+  // Fast exact 4-scalar perspective unprojection (replaces 16-FMA mat4*vec4 across 29 taps/px!)
+  let invW = 1.0 / max(params.invProj[2][3] * depth + params.invProj[3][3], 1e-6);
+  return vec3<f32>(
+    (uv.x * 2.0 - 1.0) * params.invProj[0][0] * invW,
+    (1.0 - uv.y * 2.0) * params.invProj[1][1] * invW,
+    (params.invProj[2][2] * depth + params.invProj[3][2]) * invW
+  );
+}
+
+fn reconstructLinearZ(depth: f32) -> f32 {
+  let invW = 1.0 / max(params.invProj[2][3] * depth + params.invProj[3][3], 1e-6);
+  return -(params.invProj[2][2] * depth + params.invProj[3][2]) * invW;
 }
 
 fn loadDepthClamped(coord: vec2<i32>, fullSize: vec2<i32>) -> f32 {
@@ -114,7 +123,7 @@ fn blur_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let uv0 = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(aoSize);
   let fc0 = vec2<i32>(uv0 * vec2<f32>(fullSize));
   let d0 = loadDepthClamped(fc0, fullSize);
-  let z0 = -reconstructViewPos(uv0, d0).z;
+  let z0 = reconstructLinearZ(d0);
 
   let dir = vec2<i32>(i32(params.aoConfig.z), i32(params.aoConfig.w));
   let weights = array<f32, 4>(0.34, 0.25, 0.14, 0.06);
@@ -128,7 +137,7 @@ fn blur_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
       let suv = (vec2<f32>(sc) + 0.5) / vec2<f32>(aoSize);
       let sfc = vec2<i32>(suv * vec2<f32>(fullSize));
       let sd = loadDepthClamped(sfc, fullSize);
-      let zs = -reconstructViewPos(suv, sd).z;
+      let zs = reconstructLinearZ(sd);
       let dz = abs(zs - z0) / max(z0 * 0.08, 0.25);
       let dw = exp(-dz * dz * 2.5) * weights[k];
       acc += textureLoad(aoInTex, sc, 0).r * dw;

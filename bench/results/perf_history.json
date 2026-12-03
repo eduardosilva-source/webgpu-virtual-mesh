@@ -238,5 +238,35 @@
     "flightTotalDrops": 39,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "cycle22-visraster-opt-v2",
+    "timestamp": "2026-12-03T11:59:46.278Z",
+    "steadyAvgGpuMs": 3.521,
+    "steadyAvgFps": 284,
+    "steadyPassAvg": {
+      "cullMs": 0.358,
+      "shadowMs": 0,
+      "prezMs": 2.214,
+      "gtaoMs": 0.243,
+      "mainMs": 0.514,
+      "volMs": 0.111,
+      "postMs": 0.076
+    },
+    "flightAvgGpuP50Ms": 4.18,
+    "flightAvgGpuP95Ms": 5.36,
+    "flightAvgGpuFps": 253.2,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 34.17,
+    "flightMaxRafMs": 35.3,
+    "flightAvgCpuP50Ms": 1.37,
+    "flightAvgCpuP95Ms": 2.77,
+    "flightMaxCpuMs": 4.5,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 116.54,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

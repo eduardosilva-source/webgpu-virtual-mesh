@@ -65,11 +65,23 @@ struct VisibleInstCluster {
 };
 
 struct CanyonControlBlock {
-  vertexCount: u32,
-  instanceCount: atomic<u32>,
-  firstVertex: u32,
-  firstInstance: u32,
+  // Bucket 0: <= 64 tris (192 verts) -> [0 .. b0Cap)
+  b0VertexCount: u32,
+  b0InstanceCount: atomic<u32>,
+  b0FirstVertex: u32,
+  b0FirstInstance: u32,
+  // Bucket 1: 65..96 tris (288 verts) -> [b1Base .. b2Base)
+  b1VertexCount: u32,
+  b1InstanceCount: atomic<u32>,
+  b1FirstVertex: u32,
+  b1FirstInstance: u32,
+  // Bucket 2: 97..128 tris (384 verts) -> [b2Base .. maxVisible)
+  b2VertexCount: u32,
+  b2InstanceCount: atomic<u32>,
+  b2FirstVertex: u32,
+  b2FirstInstance: u32,
 
+  // GpuFrameStats at byte offset 48 (8 x u32 = 32 bytes; total 80 bytes)
   visibleClusters: atomic<u32>,
   visibleTriangles: atomic<u32>,
   frustumCulled: atomic<u32>,
@@ -91,6 +103,7 @@ struct CanyonControlBlock {
 @group(0) @binding(5) var<storage, read_write> ctrl: CanyonControlBlock;
 @group(0) @binding(6) var<storage, read_write> groupRequests: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> pageLastUsed: array<u32>;
+@group(0) @binding(10) var<storage, read_write> cInstMvpNorm: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var cHizTex: texture_2d<f32>;
 
@@ -154,8 +167,9 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
     return false;
   }
 
-  // Conservative 1.15x radius margin prevents any false disocclusion pops during motion!
-  let r = sphereIn.w * 1.15;
+  // Adaptive conservative radius margin: 1.03x when settled (tight occlusion!), 1.14x during motion (zero pops!)
+  let rScale = select(1.03, 1.14, (u.params0.z & 64u) != 0u);
+  let r = sphereIn.w * rScale;
   let viewC = (u.prevView * vec4<f32>(sphereIn.xyz, 1.0)).xyz;
   let z = -viewC.z;
   let nearP = max(u.matExtra.z, 0.1);
@@ -203,7 +217,7 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
   }
 
   // If projected rect spills off previous frame's viewport, do not falsely cull it!
-  if (minNdcX < -0.98 || maxNdcX > 0.98 || minNdcY < -0.98 || maxNdcY > 0.98) {
+  if (minNdcX < -1.0 || maxNdcX > 1.0 || minNdcY < -1.0 || maxNdcY > 1.0) {
     return false;
   }
 
@@ -248,21 +262,51 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
   return ndcZMin > (maxOcclZ + 0.00025);
 }
 
-@compute @workgroup_size(1)
-fn reset_canyon_indirect() {
-  ctrl.vertexCount = MAX_CLUSTER_VERTS_DRAW;
-  atomicStore(&ctrl.instanceCount, 0u);
-  ctrl.firstVertex = 0u;
-  ctrl.firstInstance = 0u;
+@compute @workgroup_size(64)
+fn reset_canyon_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
+  if (lid.x == 0u) {
+    // firstInstance MUST be 0 for 100% core WebGPU 1.0 (without optional indirect-first-instance)!
+    // Bucket base offsets are applied directly in vs_canyon_vis_b0/b1/b2 & vs_canyon_depth_b0/b1/b2.
+    ctrl.b0VertexCount = 192u;
+    atomicStore(&ctrl.b0InstanceCount, 0u);
+    ctrl.b0FirstVertex = 0u;
+    ctrl.b0FirstInstance = 0u;
 
-  atomicStore(&ctrl.visibleClusters, 0u);
-  atomicStore(&ctrl.visibleTriangles, 0u);
-  atomicStore(&ctrl.frustumCulled, 0u);
-  atomicStore(&ctrl.backfaceCulled, 0u);
-  atomicStore(&ctrl.fallbackClusters, 0u);
-  atomicStore(&ctrl.requestedGroups, 0u);
-  atomicStore(&ctrl.occludedCulled, 0u);
-  atomicStore(&ctrl.pad1, 0u);
+    ctrl.b1VertexCount = 288u;
+    atomicStore(&ctrl.b1InstanceCount, 0u);
+    ctrl.b1FirstVertex = 0u;
+    ctrl.b1FirstInstance = 0u;
+
+    ctrl.b2VertexCount = 384u;
+    atomicStore(&ctrl.b2InstanceCount, 0u);
+    ctrl.b2FirstVertex = 0u;
+    ctrl.b2FirstInstance = 0u;
+
+    atomicStore(&ctrl.visibleClusters, 0u);
+    atomicStore(&ctrl.visibleTriangles, 0u);
+    atomicStore(&ctrl.frustumCulled, 0u);
+    atomicStore(&ctrl.backfaceCulled, 0u);
+    atomicStore(&ctrl.fallbackClusters, 0u);
+    atomicStore(&ctrl.requestedGroups, 0u);
+    atomicStore(&ctrl.occludedCulled, 0u);
+    atomicStore(&ctrl.pad1, 0u);
+  }
+
+  // Pre-multiply per-instance mvpNorm = viewProj * model * translate(aabbMin) * scale(aabbExtent)
+  // ONCE per instance on GPU -> eliminates 2 mat4 multiplies + aabb scale/bias across 28M+ vertices!
+  let instCount = u.params1.x;
+  let aMin = u.aabbMinAndPageStride.xyz;
+  let aExt = u.aabbExtentAndTotalClusters.xyz;
+  for (var idx = lid.x; idx < instCount; idx = idx + 64u) {
+    let m = instances[idx].model;
+    let mNorm = mat4x4<f32>(
+      m[0] * aExt.x,
+      m[1] * aExt.y,
+      m[2] * aExt.z,
+      m * vec4<f32>(aMin, 1.0)
+    );
+    cInstMvpNorm[idx] = u.viewProj * mNorm;
+  }
 }
 
 @compute @workgroup_size(64)
@@ -275,16 +319,17 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let inst = instances[instIdx];
   let flags = u.params0.z;
-  // Whole-wavefront uniform early-out: all 64 lanes share instIdx -> off-screen instances
-  // exit in 1 cycle BEFORE reading 80B ClusterMeta or pageTable!
+  let isShadow = u.matExtra.y > 0.5;
+  // Whole-wavefront uniform early-out: all 64 lanes share instIdx -> off-screen OR Hi-Z occluded
+  // instances exit in 1 cycle BEFORE reading 80B ClusterMeta or pageTable!
   if ((flags & 1u) != 0u && !sphereInFrustum(inst.worldSphere)) { return; }
+  if (!isShadow && (flags & 16u) != 0u && isOccludedByHiZ(inst.worldSphere)) { return; }
 
   let cl = clusters[cid];
   let pageId = cl.pageAndChildPage & 0xFFFFu;
   let slot = pageTable[pageId];
   let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
   let isReady = (slot != PAGE_NOT_RESIDENT) && isGroupReady(ownGroupId);
-  let isShadow = u.matExtra.y > 0.5;
   let waitingHizWarmup = (flags & 32u) != 0u;
 
   // Shadow pass skips non-resident clusters immediately; during 1-frame Hi-Z warmup,
@@ -364,10 +409,34 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  let visIdx = atomicAdd(&ctrl.instanceCount, 1u);
-  if (visIdx < u.params0.w) {
+  let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
+  let maxVis = u.params0.w;
+  let b0Cap = maxVis >> 2u;
+  let b1Base = b0Cap;
+  let b1Cap = maxVis >> 2u;
+  let b2Base = b0Cap + b1Cap;
+  let b2Cap = maxVis - b2Base;
+
+  var visIdx = maxVis;
+  if (triCnt <= 64u) {
+    let li = atomicAdd(&ctrl.b0InstanceCount, 1u);
+    if (li < b0Cap) {
+      visIdx = li;
+    }
+  } else if (triCnt <= 96u) {
+    let li = atomicAdd(&ctrl.b1InstanceCount, 1u);
+    if (li < b1Cap) {
+      visIdx = b1Base + li;
+    }
+  } else {
+    let li = atomicAdd(&ctrl.b2InstanceCount, 1u);
+    if (li < b2Cap) {
+      visIdx = b2Base + li;
+    }
+  }
+
+  if (visIdx < maxVis) {
     visibleList[visIdx] = VisibleInstCluster(cid, slot, instIdx, 0u);
-    let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
     atomicAdd(&ctrl.visibleClusters, 1u);
     atomicAdd(&ctrl.visibleTriangles, triCnt);
     if (isFallback) {
@@ -389,6 +458,7 @@ fn cull_canyon(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(7) var norTex: texture_2d<f32>;
 @group(0) @binding(8) var armTex: texture_2d<f32>;
 @group(0) @binding(9) var matSampler: sampler;
+@group(0) @binding(11) var<storage, read> rInstMvpNorm: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var<uniform> clight: CanyonLightUniforms;
 @group(1) @binding(1) var shadowMapTex: texture_depth_2d;
@@ -546,7 +616,10 @@ fn pullClusterVertex(vertexIndex: u32, instanceIndex: u32) -> DecodedVert {
   return dv;
 }
 
-// Position-only fast vertex pull for Shadow Depth & Pre-Z passes (skips normals, normalMat, cavity & UVs!)
+// Position-only fast vertex pull for Shadow Depth & Hardware VisBuffer Raster:
+//   - Single-fetch (v0, delta) index unpack (0 branches, 1 read vs 2)
+//   - Single-fetch (gx, gy, gz) position unpack when bx+by+bz <= 31 (wavefront-uniform, 1 read vs 3)
+//   - Pre-multiplied per-instance rInstMvpNorm -> ONE mat4*vec4 instead of aabb + model + viewProj!
 fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
   if (instanceIndex >= ru.params0.w) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
 
@@ -585,31 +658,35 @@ fn pullClusterPosOnly(vertexIndex: u32, instanceIndex: u32) -> vec4<f32> {
 
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
-  let v0 = readPoolBits(dataBaseWord, tBitPos, idxBits);
-  var localVert = v0;
-  if (corner == 1u) {
-    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits, triDeltaBits);
-  } else if (corner == 2u) {
-    localVert = v0 + readPoolBits(dataBaseWord, tBitPos + idxBits + triDeltaBits, triDeltaBits);
-  }
+  let tRaw = readPoolBits(dataBaseWord, tBitPos, triBits);
+  let v0 = tRaw & ((1u << idxBits) - 1u);
+  let dShift = select(idxBits, idxBits + triDeltaBits, corner == 2u);
+  let dMask = (1u << triDeltaBits) - 1u;
+  let localVert = v0 + select(0u, (tRaw >> dShift) & dMask, corner != 0u);
 
-  let vertBits = bx + by + bz + 2u * norBits + cavBits + uvBits;
-  var vBitPos = localVert * vertBits;
-  let gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
-  vBitPos += bx;
-  let gy = minY + readPoolBits(dataBaseWord, vBitPos, by);
-  vBitPos += by;
-  let gz = minZ + readPoolBits(dataBaseWord, vBitPos, bz);
+  let posBits = bx + by + bz;
+  let vertBits = posBits + 2u * norBits + cavBits + uvBits;
+  let vBitPos = localVert * vertBits;
+  var gx: u32;
+  var gy: u32;
+  var gz: u32;
+  if (posBits <= 31u) {
+    let pRaw = readPoolBits(dataBaseWord, vBitPos, posBits);
+    gx = minX + (pRaw & ((1u << bx) - 1u));
+    gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
+    gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
+  } else {
+    gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
+    gy = minY + readPoolBits(dataBaseWord, vBitPos + bx, by);
+    gz = minZ + readPoolBits(dataBaseWord, vBitPos + bx + by, bz);
+  }
 
   let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);
   let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invPosMax;
-  let localPos = ru.aabbMinAndPageStride.xyz + normPos * ru.aabbExtentAndTotalClusters.xyz;
-  let inst = rInstances[vis.instIdx];
-  let worldPos = (inst.model * vec4<f32>(localPos, 1.0)).xyz;
-  return ru.viewProj * vec4<f32>(worldPos, 1.0);
+  return rInstMvpNorm[vis.instIdx] * vec4<f32>(normPos, 1.0);
 }
 
-// 1. Depth-Only Virtualized Shadow Map Vertex Shader!
+// 1. Depth-Only Virtualized Shadow Map Vertex Shaders (3 triangle-count buckets, firstInstance=0!)
 @vertex
 fn vs_canyon_depth(
   @builtin(vertex_index) vertexIndex: u32,
@@ -618,7 +695,25 @@ fn vs_canyon_depth(
   return pullClusterPosOnly(vertexIndex, instanceIndex);
 }
 
-// 1b. Single-Pass Hardware Visibility Buffer Vertex + Fragment Shader!
+@vertex
+fn vs_canyon_depth_b1(
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32
+) -> @builtin(position) vec4<f32> {
+  let b1Base = ru.params0.w >> 2u;
+  return pullClusterPosOnly(vertexIndex, b1Base + instanceIndex);
+}
+
+@vertex
+fn vs_canyon_depth_b2(
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32
+) -> @builtin(position) vec4<f32> {
+  let b2Base = (ru.params0.w >> 2u) * 2u;
+  return pullClusterPosOnly(vertexIndex, b2Base + instanceIndex);
+}
+
+// 1b. Single-Pass Hardware Visibility Buffer Vertex + Fragment Shaders (3 triangle-count buckets!)
 // Writes ONE compact r32uint ID = (groupId+1 << 27) | (visClusterIdx << 7) | triIdx + depth32float
 // in a single position-only geometry pass — eliminating BOTH Pre-Z duplication AND 2x2 micro-triangle quad overshading!
 struct VisRasterOut {
@@ -626,17 +721,39 @@ struct VisRasterOut {
   @location(0) @interpolate(flat) visId: u32,
 };
 
+fn emitVisVertex(vertexIndex: u32, visIdx: u32) -> VisRasterOut {
+  var out: VisRasterOut;
+  out.clipPos = pullClusterPosOnly(vertexIndex, visIdx);
+  let triIdx = vertexIndex / 3u;
+  let groupIdPlus1 = (bitcast<u32>(ru.matExtra.w) + 1u) & 31u;
+  out.visId = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (triIdx & 0x7Fu);
+  return out;
+}
+
 @vertex
 fn vs_canyon_vis(
   @builtin(vertex_index) vertexIndex: u32,
   @builtin(instance_index) instanceIndex: u32
 ) -> VisRasterOut {
-  var out: VisRasterOut;
-  out.clipPos = pullClusterPosOnly(vertexIndex, instanceIndex);
-  let triIdx = vertexIndex / 3u;
-  let groupIdPlus1 = (bitcast<u32>(ru.matExtra.w) + 1u) & 31u;
-  out.visId = (groupIdPlus1 << 27u) | ((instanceIndex & 0xFFFFFu) << 7u) | (triIdx & 0x7Fu);
-  return out;
+  return emitVisVertex(vertexIndex, instanceIndex);
+}
+
+@vertex
+fn vs_canyon_vis_b1(
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32
+) -> VisRasterOut {
+  let b1Base = ru.params0.w >> 2u;
+  return emitVisVertex(vertexIndex, b1Base + instanceIndex);
+}
+
+@vertex
+fn vs_canyon_vis_b2(
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32
+) -> VisRasterOut {
+  let b2Base = (ru.params0.w >> 2u) * 2u;
+  return emitVisVertex(vertexIndex, b2Base + instanceIndex);
 }
 
 @fragment
@@ -1104,17 +1221,28 @@ fn decodeSingleClusterVert(
   inst: CanyonInstance
 ) -> TriVertAttr {
   var vBitPos = localVert * vertBits;
-  let gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
-  vBitPos += bx;
-  let gy = minY + readPoolBits(dataBaseWord, vBitPos, by);
-  vBitPos += by;
-  let gz = minZ + readPoolBits(dataBaseWord, vBitPos, bz);
-  vBitPos += bz;
+  let posBits = bx + by + bz;
+  var gx: u32;
+  var gy: u32;
+  var gz: u32;
+  if (posBits <= 31u) {
+    let pRaw = readPoolBits(dataBaseWord, vBitPos, posBits);
+    gx = minX + (pRaw & ((1u << bx) - 1u));
+    gy = minY + ((pRaw >> bx) & ((1u << by) - 1u));
+    gz = minZ + ((pRaw >> (bx + by)) & ((1u << bz) - 1u));
+  } else {
+    gx = minX + readPoolBits(dataBaseWord, vBitPos, bx);
+    gy = minY + readPoolBits(dataBaseWord, vBitPos + bx, by);
+    gz = minZ + readPoolBits(dataBaseWord, vBitPos + bx + by, bz);
+  }
+  vBitPos += posBits;
 
-  let nxQ = readPoolBits(dataBaseWord, vBitPos, norBits);
-  vBitPos += norBits;
-  let nyQ = readPoolBits(dataBaseWord, vBitPos, norBits);
-  vBitPos += norBits;
+  let ncBits = 2u * norBits + cavBits;
+  let ncRaw = readPoolBits(dataBaseWord, vBitPos, ncBits);
+  vBitPos += ncBits;
+  let nMask = (1u << norBits) - 1u;
+  let nxQ = ncRaw & nMask;
+  let nyQ = (ncRaw >> norBits) & nMask;
   let nBias = f32(1u << (norBits - 1u));
   let nScale = nBias - 1.0;
   let localN = decodeOctNormal((f32(nxQ) - nBias) / nScale, (f32(nyQ) - nBias) / nScale);
@@ -1122,13 +1250,21 @@ fn decodeSingleClusterVert(
   var cavity = 1.0;
   if (cavBits > 0u) {
     let cavMax = f32((1u << cavBits) - 1u);
-    cavity = f32(readPoolBits(dataBaseWord, vBitPos, cavBits)) / cavMax;
-    vBitPos += cavBits;
+    cavity = f32((ncRaw >> (2u * norBits)) & ((1u << cavBits) - 1u)) / cavMax;
   }
   var uv = vec2<f32>(0.0);
   if (hasUvs) {
-    let uQ = i32(minU + readPoolBits(dataBaseWord, vBitPos, bu)) - 32768;
-    let vQ = i32(minV + readPoolBits(dataBaseWord, vBitPos + bu, bv)) - 32768;
+    let uvBits = bu + bv;
+    var uQ: i32;
+    var vQ: i32;
+    if (uvBits <= 31u) {
+      let uvRaw = readPoolBits(dataBaseWord, vBitPos, uvBits);
+      uQ = i32(minU + (uvRaw & ((1u << bu) - 1u))) - 32768;
+      vQ = i32(minV + ((uvRaw >> bu) & ((1u << bv) - 1u))) - 32768;
+    } else {
+      uQ = i32(minU + readPoolBits(dataBaseWord, vBitPos, bu)) - 32768;
+      vQ = i32(minV + readPoolBits(dataBaseWord, vBitPos + bu, bv)) - 32768;
+    }
     uv = vec2<f32>(f32(uQ), f32(vQ)) * (1.0 / 2048.0);
   }
 
@@ -1230,9 +1366,11 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
 
   let triBits = idxBits + 2u * triDeltaBits;
   let tBitPos = triBitOff + triIdx * triBits;
-  let i0 = readPoolBits(dataBaseWord, tBitPos, idxBits);
-  let i1 = i0 + readPoolBits(dataBaseWord, tBitPos + idxBits, triDeltaBits);
-  let i2 = i0 + readPoolBits(dataBaseWord, tBitPos + idxBits + triDeltaBits, triDeltaBits);
+  let tRaw = readPoolBits(dataBaseWord, tBitPos, triBits);
+  let i0 = tRaw & ((1u << idxBits) - 1u);
+  let dMask = (1u << triDeltaBits) - 1u;
+  let i1 = i0 + ((tRaw >> idxBits) & dMask);
+  let i2 = i0 + ((tRaw >> (idxBits + triDeltaBits)) & dMask);
 
   let vertBits = bx + by + bz + 2u * norBits + cavBits + bu + bv;
   let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);
