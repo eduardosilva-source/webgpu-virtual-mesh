@@ -2477,5 +2477,79 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "c49-studio",
+    "timestamp": "2026-12-03T21:42:01.623Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 14.9,
+      "avgResidentMB": 13.41,
+      "avgWireStreamedMB": 8.5,
+      "avgGpuTotalMs": 0.409,
+      "avgRefGpuTotalMs": 1.534,
+      "gpuSpeedupVsRef": 3.75,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 560,
+      "avgConvergeMs": 184.9,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 90,
+      "midFlightFallbackClusters": 1302,
+      "midFlightInteriorCrackPx": 11,
+      "midFlightPsnr": 20.27,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
+  },
+  {
+    "label": "c49-final",
+    "timestamp": "2026-12-03T21:46:53.025Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 40.44,
+      "avgPsnrMasked": 37.58,
+      "avgSsim": 0.98965,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 14.9,
+      "avgResidentMB": 13.58,
+      "avgWireStreamedMB": 8.6,
+      "avgGpuTotalMs": 0.389,
+      "avgRefGpuTotalMs": 1.731,
+      "gpuSpeedupVsRef": 4.45,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 560,
+      "avgConvergeMs": 185.7,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.46,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 98,
+      "midFlightFallbackClusters": 1290,
+      "midFlightInteriorCrackPx": 11,
+      "midFlightPsnr": 20.26,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

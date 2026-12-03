@@ -67,9 +67,7 @@ struct DispatchIndirectArgs {
 // When clip.w > 1e-4, stores vec4(ndc.xyz, clip.w); otherwise stores raw clip with w <= 1e-4.
 var<workgroup> smPos: array<vec4<f32>, 256>;
 var<workgroup> smTotalCl: u32;
-var<workgroup> smSurvCount: atomic<u32>;
-var<workgroup> smLocalTris: array<u32, 128>;
-var<workgroup> smLocalIdx: array<u32, 128>;
+var<workgroup> smMask: array<atomic<u32>, 4>;
 var<workgroup> smGlobalBase: u32;
 
 fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
@@ -95,6 +93,12 @@ fn prepare_tri_cull() {
   atomicStore(&tGlobalCtrl.totalSurvTris, 0u);
 }
 
+@compute @workgroup_size(1)
+fn finalize_tri_cull() {
+  let surv = min(atomicLoad(&tGlobalCtrl.totalSurvTris), tc.maxGlobalSurvTris);
+  atomicStore(&tGlobalCtrl.visVertexCount, surv * 3u);
+}
+
 @compute @workgroup_size(128)
 fn tri_cull_scene(
   @builtin(workgroup_id) wid: vec3<u32>,
@@ -115,8 +119,8 @@ fn tri_cull_scene(
   for (var visIdx = wid.x; visIdx < totalCl; visIdx = visIdx + 65535u) {
     // Direct workgroup-uniform scalar load into SGPRs -> saves 1 workgroupBarrier() + 24 VGPRs!
     let vis = tVisible[visIdx];
-    if (lid.x == 0u) {
-      atomicStore(&smSurvCount, 0u);
+    if (lid.x < 4u) {
+      atomicStore(&smMask[lid.x], 0u);
     }
     let globalInstIdx = vis.globalInstAndVert & 0xFFFFu;
     let vertCount = min(256u, vis.globalInstAndVert >> 16u);
@@ -172,6 +176,9 @@ fn tri_cull_scene(
     }
     workgroupBarrier();
 
+    var keep = false;
+    var packedVis = 0u;
+    var packedIdx = 0u;
     if (lid.x < triCount) {
       let triBits = idxBits + 2u * triDeltaBits;
       let tBitPos = triBitOff + lid.x * triBits;
@@ -181,7 +188,7 @@ fn tri_cull_scene(
       let i1 = i0 + ((tRaw >> idxBits) & dMask);
       let i2 = i0 + ((tRaw >> (idxBits + triDeltaBits)) & dMask);
 
-      var keep = true;
+      keep = true;
       if (i0 < 256u && i1 < 256u && i2 < 256u) {
         let p0 = smPos[i0];
         let p1 = smPos[i1];
@@ -240,28 +247,45 @@ fn tri_cull_scene(
         }
       }
       if (keep) {
-        let ls = atomicAdd(&smSurvCount, 1u);
-        smLocalTris[ls] = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (lid.x & 0x7Fu);
-        smLocalIdx[ls] = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10u) | ((i2 & 0x3FFu) << 20u);
+        packedVis = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (lid.x & 0x7Fu);
+        packedIdx = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10u) | ((i2 & 0x3FFu) << 20u);
+        atomicOr(&smMask[lid.x >> 5u], 1u << (lid.x & 31u));
       }
     }
     workgroupBarrier();
 
-    let cnt = atomicLoad(&smSurvCount);
+    let m0 = atomicLoad(&smMask[0u]);
+    let m1 = atomicLoad(&smMask[1u]);
+    let m2 = atomicLoad(&smMask[2u]);
+    let m3 = atomicLoad(&smMask[3u]);
+    let c0 = countOneBits(m0);
+    let c1 = countOneBits(m1);
+    let c2 = countOneBits(m2);
+    let cnt = c0 + c1 + c2 + countOneBits(m3);
     if (lid.x == 0u && cnt > 0u) {
-      let base = atomicAdd(&tGlobalCtrl.totalSurvTris, cnt);
-      smGlobalBase = base;
-      let clamped = min(cnt, select(0u, tc.maxGlobalSurvTris - base, base < tc.maxGlobalSurvTris));
-      if (clamped > 0u) {
-        atomicAdd(&tGlobalCtrl.visVertexCount, clamped * 3u);
-      }
+      smGlobalBase = atomicAdd(&tGlobalCtrl.totalSurvTris, cnt);
     }
     workgroupBarrier();
 
-    if (lid.x < cnt) {
-      let dst = smGlobalBase + lid.x;
+    if (keep) {
+      let wIdx = lid.x >> 5u;
+      let bit = lid.x & 31u;
+      let maskBelow = select((1u << bit) - 1u, 0u, bit == 0u);
+      var wMask = m0;
+      var prefix = 0u;
+      if (wIdx == 1u) {
+        wMask = m1;
+        prefix = c0;
+      } else if (wIdx == 2u) {
+        wMask = m2;
+        prefix = c0 + c1;
+      } else if (wIdx == 3u) {
+        wMask = m3;
+        prefix = c0 + c1 + c2;
+      }
+      let dst = smGlobalBase + prefix + countOneBits(wMask & maskBelow);
       if (dst < tc.maxGlobalSurvTris) {
-        tOutTris[dst] = vec2<u32>(smLocalTris[lid.x], smLocalIdx[lid.x]);
+        tOutTris[dst] = vec2<u32>(packedVis, packedIdx);
       }
     }
     if (totalCl > 65535u) {

@@ -24,6 +24,8 @@ interface ActiveGlobalBatch {
   id: number;
   items: Array<{ member: CoordinatedMember; pageIds: number[] }>;
   controller: AbortController;
+  startedAt: number;
+  pageCount: number;
   networkActive: boolean;
 }
 
@@ -40,6 +42,7 @@ export class MultiAssetStreamCoordinator {
   private activeBatches = new Map<number, ActiveGlobalBatch>();
   private activeNetBatches = 0;
   private completedWaveBatches = 0;
+  private fastLinkDetected = false;
   private nextBatchId = 1;
   private pumpScheduled = false;
   private destroyed = false;
@@ -82,6 +85,7 @@ export class MultiAssetStreamCoordinator {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
+    this.fastLinkDetected = false;
   }
 
   /**
@@ -214,19 +218,21 @@ export class MultiAssetStreamCoordinator {
         rem > this.pilotBatchPages &&
         allCands[cursor].tier <= 1;
       const isRamp =
+        !this.fastLinkDetected &&
         this.activeBatches.size === 1 &&
         rem > this.rampBatchPages &&
         allCands[cursor].tier <= 1;
       const isRamp2 =
+        !this.fastLinkDetected &&
         this.activeBatches.size === 2 &&
         this.completedWaveBatches === 0 &&
         rem > this.ramp2BatchPages &&
         allCands[cursor].tier <= 1;
       // Progressive slow-start on Wave 1 (14 -> 28 -> 48 -> 72) for instant early pop-in PSNR & Hi-Z refinement,
-      // then ramp to 144-page bulk SoA batches on deep Wave 2+ queues (cuts 4G RTT waves in half & boosts zstd!),
+      // then ramp to 144-page bulk SoA batches on deep Wave 2+ queues (or immediately on fast low-RTT links!),
       // while exact N-way byte-balance eliminates straggler tail waves across all 6 parallel connections!
       const bulkCap =
-        this.completedWaveBatches >= 2 && rem > 360
+        (this.fastLinkDetected && rem > 160) || (this.completedWaveBatches >= 2 && rem > 360)
           ? this.bulkMaxPagesPerBatch
           : this.maxPagesPerBatch;
       const limit = isPilot
@@ -289,7 +295,16 @@ export class MultiAssetStreamCoordinator {
   ): Promise<void> {
     const batchId = this.nextBatchId++;
     const controller = new AbortController();
-    const batch: ActiveGlobalBatch = { id: batchId, items, controller, networkActive: true };
+    let pageCount = 0;
+    for (let i = 0; i < items.length; i++) pageCount += items[i].pageIds.length;
+    const batch: ActiveGlobalBatch = {
+      id: batchId,
+      items,
+      controller,
+      startedAt: performance.now(),
+      pageCount,
+      networkActive: true,
+    };
     this.activeBatches.set(batchId, batch);
     this.activeNetBatches++;
 
@@ -308,6 +323,12 @@ export class MultiAssetStreamCoordinator {
           extents[id] = items[i].member.streaming.meta.header.aabbExtent;
         }
         const groups = await decodePool.fetchAndDecodeVgmm(url, extents, controller.signal, () => {
+          const fetchDurMs = performance.now() - batch.startedAt;
+          if (batch.pageCount >= 10 && fetchDurMs < 24) {
+            this.fastLinkDetected = true;
+          } else if (fetchDurMs > 55) {
+            this.fastLinkDetected = false;
+          }
           this.completedWaveBatches++;
           this.releaseNetworkSlot(batch);
           if (!this.destroyed) {

@@ -1,12 +1,11 @@
 // Generic Single-Asset GPU-Driven Programmable Vertex Pulling Renderer
 // Supports:
-//   - Physical Studio PBR (visMode == 0)
-//   - 5 live X-Ray / Micro-LOD diagnostic visualizations (visMode 1..5)
+//   - Specialized Physical Studio PBR pipeline (vs_main_shaded / fs_main_shaded, visMode == 0: 7 interpolants)
+//   - 5 live X-Ray / Micro-LOD diagnostic visualizations (vs_main / fs_main, visMode 1..5)
+// Uses 4-bucket variable-vertex drawIndirect via core WebGPU 1.0 firstVertex (0/512/1024/1536) & pre-cached VisibleCluster!
 
 struct Uniforms {
   viewProj: mat4x4<f32>,
-  invViewProj: mat4x4<f32>,
-  cullViewProj: mat4x4<f32>,
   cullView: mat4x4<f32>,
   cullProj: mat4x4<f32>,
   prevCullView: mat4x4<f32>,
@@ -19,32 +18,30 @@ struct Uniforms {
   params0: vec4<u32>, // x = frameIndex, y = visMode, z = flags, w = maxVisibleClusters
   params1: vec4<f32>, // x = timeSec, y = nearPlane, z = viewportW, w = viewportH
   hizInfo: vec4<u32>, // x = hizW0, y = hizH0, z = maxMip, w = groupBitsWordOffset
-};
-
-struct ClusterMeta {
-  cullSphere: vec4<f32>,
-  ownSphere: vec4<f32>,
-  parentSphere: vec4<f32>,
-  ownError: f32,
-  parentError: f32,
-  normalConePacked: u32,
-  pageAndChildPage: u32,
-  childGroupId: u32,
-  clusterDataOff: u32,
-  vertCountTriCnt: u32,
-  lodAndGroup: u32,
+  bucketOffsets: vec4<u32>,
+  bucketCaps: vec4<u32>,
 };
 
 struct VisibleCluster {
+  dataBaseWord: u32,
+  h0: u32,
+  h1: u32,
+  h2: u32,
+  triLodPage: u32, // bits 0..7: triCount, bits 8..15: lodLevel, bits 16..31: pageId
   clusterId: u32,
-  pageSlot: u32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var<storage, read> clusters: array<ClusterMeta>;
-@group(0) @binding(2) var<storage, read> visibleClusters: array<VisibleCluster>;
-@group(0) @binding(3) var<storage, read> pagePool: array<u32>;
-@group(0) @binding(4) var<storage, read> pageLoadFrames: array<u32>;
+@group(0) @binding(1) var<storage, read> visibleClusters: array<VisibleCluster>;
+@group(0) @binding(2) var<storage, read> pagePool: array<u32>;
+@group(0) @binding(3) var<storage, read> pageLoadFrames: array<u32>;
+
+struct VsOutShaded {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) worldPos: vec3<f32>,
+  @location(1) worldNormal: vec3<f32>,
+  @location(2) cavity: f32,
+};
 
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
@@ -55,6 +52,12 @@ struct VsOut {
   @location(4) @interpolate(flat) clusterId: u32,
   @location(5) @interpolate(flat) lodLevel: u32,
   @location(6) @interpolate(flat) pageId: u32,
+};
+
+struct DecodedVertex {
+  worldPos: vec3<f32>,
+  worldNormal: vec3<f32>,
+  cavity: f32,
 };
 
 fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
@@ -73,37 +76,11 @@ fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
   return (w0 >> bitOff) | select(0u, w1 << ((32u - bitOff) & 31u), bitOff != 0u);
 }
 
-@vertex
-fn vs_main(
-  @builtin(vertex_index) vertexIndex: u32,
-  @builtin(instance_index) instanceIndex: u32
-) -> VsOut {
-  var out: VsOut;
-  if (instanceIndex >= uniforms.params0.w) {
-    out.clipPos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
-    return out;
-  }
-
-  let vis = visibleClusters[instanceIndex];
-  let cl = clusters[vis.clusterId];
-  let triCount = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
-
-  let triIdx = (vertexIndex * 0xAAABu) >> 17u;
-  let corner = vertexIndex - triIdx * 3u;
-
-  if (triIdx >= triCount) {
-    out.clipPos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
-    return out;
-  }
-
-  let pageStrideWords = bitcast<u32>(uniforms.aabbMinAndPageStride.w);
-  let clusterBaseWord = vis.pageSlot * pageStrideWords + cl.clusterDataOff;
-
-  // O(1) GPU Bit-Packed Cluster Header (.vgm v3)
-  let h0 = pagePool[clusterBaseWord + 0u];
-  let h1 = pagePool[clusterBaseWord + 1u];
-  let h2 = pagePool[clusterBaseWord + 2u];
-  let dataBaseWord = clusterBaseWord + 3u;
+fn decodeClusterVertex(vis: VisibleCluster, triIdx: u32, corner: u32) -> DecodedVertex {
+  let h0 = vis.h0;
+  let h1 = vis.h1;
+  let h2 = vis.h2;
+  let dataBaseWord = vis.dataBaseWord;
 
   let minX = h0 & 0xFFFFu;
   let minY = h0 >> 16u;
@@ -127,20 +104,20 @@ fn vs_main(
   let localVert = v0 + select(0u, (tRaw >> dShift) & dMask, corner != 0u);
 
   // O(1) per-cluster variable-bitwidth vertex decode on exact global lattice (3-word max load)
-  let posBits = bx + by + bz;
+  let bxy = bx + by;
+  let posBits = bxy + bz;
   let ncBits = 2u * norBits + cavBits;
   let vertBits = posBits + ncBits;
   var vBitPos = localVert * vertBits;
 
   // bx <= 15, by <= 15 -> bx + by <= 30 <= 32 ALWAYS: single 64-bit load unpacks gx & gy unconditionally,
-  // and +1 tail word unpacks gz ONLY when posBits > 32 (3 loads vs 6 loads on coarse clusters).
+  // and +1 tail word unpacks gz ONLY when posBits > 32.
   let pWIdx = dataBaseWord + (vBitPos >> 5u);
   let pBitOff = vBitPos & 31u;
   let pw0 = pagePool[pWIdx];
   let pw1 = pagePool[pWIdx + 1u];
   let pRShift = (32u - pBitOff) & 31u;
   let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
-  let bxy = bx + by;
   let gx = minX + (pLo & ((1u << bx) - 1u));
   let gy = minY + ((pLo >> bx) & ((1u << by) - 1u));
   var gzRaw = pLo >> bxy;
@@ -157,9 +134,9 @@ fn vs_main(
   let nxQ = ncRaw & nMask;
   let nyQ = (ncRaw >> norBits) & nMask;
   let nBias = f32(1u << (norBits - 1u));
-  let nScale = nBias - 1.0;
-  let ox = (f32(nxQ) - nBias) / nScale;
-  let oy = (f32(nyQ) - nBias) / nScale;
+  let invNScale = 1.0 / (nBias - 1.0);
+  let ox = (f32(nxQ) - nBias) * invNScale;
+  let oy = (f32(nyQ) - nBias) * invNScale;
   let worldNormal = decodeOctNormal(ox, oy);
 
   var cavity = 1.0;
@@ -169,16 +146,63 @@ fn vs_main(
   }
 
   let invMax = select(1.0 / 16383.0, 1.0 / 32767.0, (h1 & 0x80000000u) != 0u);
-  let normPos = vec3<f32>(f32(gx), f32(gy), f32(gz)) * invMax;
-  let worldPos = uniforms.aabbMinAndPageStride.xyz + normPos * uniforms.aabbExtentAndTotalClusters.xyz;
+  let worldPos = uniforms.aabbMinAndPageStride.xyz + vec3<f32>(f32(gx), f32(gy), f32(gz)) * (uniforms.aabbExtentAndTotalClusters.xyz * invMax);
 
-  out.clipPos = uniforms.viewProj * vec4<f32>(worldPos, 1.0);
-  out.worldPos = worldPos;
-  out.worldNormal = worldNormal;
-  out.cavity = cavity;
+  return DecodedVertex(worldPos, worldNormal, cavity);
+}
+
+@vertex
+fn vs_main_shaded(
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32
+) -> VsOutShaded {
+  var out: VsOutShaded;
+  let bucket = vertexIndex >> 9u;
+  let localVertIdx = vertexIndex & 511u;
+  let vis = visibleClusters[uniforms.bucketOffsets[bucket] + instanceIndex];
+  let triCount = vis.triLodPage & 0xFFu;
+
+  let triIdx = (localVertIdx * 0xAAABu) >> 17u;
+  if (triIdx >= triCount) {
+    out.clipPos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    return out;
+  }
+  let corner = localVertIdx - triIdx * 3u;
+  let v = decodeClusterVertex(vis, triIdx, corner);
+
+  out.clipPos = uniforms.viewProj * vec4<f32>(v.worldPos, 1.0);
+  out.worldPos = v.worldPos;
+  out.worldNormal = v.worldNormal;
+  out.cavity = v.cavity;
+  return out;
+}
+
+@vertex
+fn vs_main(
+  @builtin(vertex_index) vertexIndex: u32,
+  @builtin(instance_index) instanceIndex: u32
+) -> VsOut {
+  var out: VsOut;
+  let bucket = vertexIndex >> 9u;
+  let localVertIdx = vertexIndex & 511u;
+  let vis = visibleClusters[uniforms.bucketOffsets[bucket] + instanceIndex];
+  let triCount = vis.triLodPage & 0xFFu;
+
+  let triIdx = (localVertIdx * 0xAAABu) >> 17u;
+  if (triIdx >= triCount) {
+    out.clipPos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    return out;
+  }
+  let corner = localVertIdx - triIdx * 3u;
+  let v = decodeClusterVertex(vis, triIdx, corner);
+
+  out.clipPos = uniforms.viewProj * vec4<f32>(v.worldPos, 1.0);
+  out.worldPos = v.worldPos;
+  out.worldNormal = v.worldNormal;
+  out.cavity = v.cavity;
   out.clusterId = vis.clusterId;
-  out.lodLevel = cl.lodAndGroup & 0xFFu;
-  out.pageId = cl.pageAndChildPage & 0xFFFFu;
+  out.lodLevel = (vis.triLodPage >> 8u) & 0xFFu;
+  out.pageId = vis.triLodPage >> 16u;
 
   if (corner == 0u) {
     out.bary = vec3<f32>(1.0, 0.0, 0.0);
@@ -222,12 +246,45 @@ fn acesFilm(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn evalStudioLight(
+  N: vec3<f32>,
+  V: vec3<f32>,
+  L: vec3<f32>,
+  lightCol: vec3<f32>,
+  F0: vec3<f32>,
+  oneMinusF0: vec3<f32>,
+  diffColor: vec3<f32>,
+  a2: f32,
+  a2Minus1: f32,
+  k: f32,
+  oneMinusK: f32,
+  invDenomV: f32
+) -> vec3<f32> {
+  let NdotL = dot(N, L);
+  if (NdotL <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  let H = normalize(V + L);
+  let NdotH = max(dot(N, H), 0.0);
+  let VdotH = max(dot(V, H), 0.0);
+  let denomD = NdotH * NdotH * a2Minus1 + 1.0;
+  let D = a2 / (3.14159265 * denomD * denomD + 1e-5);
+  let vis = (0.25 * invDenomV) / (NdotL * oneMinusK + k);
+  let f1 = 1.0 - VdotH;
+  let f2 = f1 * f1;
+  let F = F0 + oneMinusF0 * (f2 * f2 * f1);
+  let spec = (D * vis) * F;
+  let kD = vec3<f32>(1.0) - F;
+  return (kD * diffColor + spec) * (lightCol * NdotL);
+}
+
 fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
   let V = normalize(uniforms.camPosAndProjScale.xyz - worldPos);
 
   let normY = clamp((worldPos.y - uniforms.aabbMinAndPageStride.y) / max(uniforms.aabbExtentAndTotalClusters.y, 0.01), 0.0, 1.0);
   let strataBand = 0.5 + 0.5 * sin(worldPos.y * 16.0 + sin(worldPos.x * 2.6 + worldPos.z * 2.6) * 1.8);
-  let cavPow = pow(clamp(cavity, 0.0, 1.0), 1.35);
+  let cavClamped = clamp(cavity, 0.0, 1.0);
+  let cavPow = pow(cavClamped, 1.35);
 
   let obsidianCrevice = vec3<f32>(0.024, 0.028, 0.038);
   let volcanicBasalt  = vec3<f32>(0.095, 0.105, 0.125);
@@ -246,39 +303,30 @@ fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
   let roughness = sqrt(clamp(baseRoughness * baseRoughness + variance, 0.04, 0.92));
   let metallic = ridgeMask * 0.48;
   let F0 = mix(vec3<f32>(0.045), albedo, metallic);
-
-  let L1 = normalize(vec3<f32>(0.74, 0.56, 0.36));
-  let C1 = vec3<f32>(3.35, 2.72, 2.02);
-  let L2 = normalize(vec3<f32>(-0.78, 0.36, -0.51));
-  let C2 = vec3<f32>(0.52, 0.88, 1.48);
-  let L3 = normalize(vec3<f32>(-0.18, -0.62, 0.76));
-  let C3 = vec3<f32>(0.48, 0.32, 0.24);
+  let oneMinusF0 = vec3<f32>(1.0) - F0;
+  let diffColor = albedo * ((1.0 - metallic) * 0.318309886);
 
   let NdotV = max(dot(N, V), 0.001);
   let a = roughness * roughness;
   let a2 = a * a;
-  let k = ((roughness + 1.0) * (roughness + 1.0)) / 8.0;
+  let a2Minus1 = a2 - 1.0;
+  let rPlus1 = roughness + 1.0;
+  let k = (rPlus1 * rPlus1) * 0.125;
+  let oneMinusK = 1.0 - k;
+  let invDenomV = 1.0 / (NdotV * oneMinusK + k);
 
-  var lo = vec3<f32>(0.0);
-  let lightsDir = array<vec3<f32>, 3>(L1, L2, L3);
-  let lightsCol = array<vec3<f32>, 3>(C1, C2, C3);
-  for (var i = 0u; i < 3u; i = i + 1u) {
-    let L = lightsDir[i];
-    let H = normalize(V + L);
-    let NdotL = max(dot(N, L), 0.0);
-    if (NdotL > 0.0) {
-      let NdotH = max(dot(N, H), 0.0);
-      let VdotH = max(dot(V, H), 0.0);
-      let denomD = (NdotH * NdotH * (a2 - 1.0) + 1.0);
-      let D = a2 / (3.14159265 * denomD * denomD + 1e-5);
-      let Gv = NdotV / (NdotV * (1.0 - k) + k);
-      let Gl = NdotL / (NdotL * (1.0 - k) + k);
-      let F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
-      let spec = (D * Gv * Gl * F) / max(4.0 * NdotV * NdotL, 0.001);
-      let kD = (vec3<f32>(1.0) - F) * (1.0 - metallic);
-      lo += (kD * albedo / 3.14159265 + spec) * lightsCol[i] * NdotL;
-    }
-  }
+  // Pre-normalized 3-point studio light directions
+  let L1 = vec3<f32>(0.74342767, 0.56259391, 0.36166751);
+  let C1 = vec3<f32>(3.35, 2.72, 2.02);
+  let L2 = vec3<f32>(-0.78074206, 0.36034249, -0.51048520);
+  let C2 = vec3<f32>(0.52, 0.88, 1.48);
+  let L3 = vec3<f32>(-0.18050613, -0.62174333, 0.76213700);
+  let C3 = vec3<f32>(0.48, 0.32, 0.24);
+
+  let lo =
+    evalStudioLight(N, V, L1, C1, F0, oneMinusF0, diffColor, a2, a2Minus1, k, oneMinusK, invDenomV) +
+    evalStudioLight(N, V, L2, C2, F0, oneMinusF0, diffColor, a2, a2Minus1, k, oneMinusK, invDenomV) +
+    evalStudioLight(N, V, L3, C3, F0, oneMinusF0, diffColor, a2, a2Minus1, k, oneMinusK, invDenomV);
 
   let skyMix = 0.5 + 0.5 * N.y;
   let hemiCol = mix(vec3<f32>(0.035, 0.042, 0.058), vec3<f32>(0.14, 0.22, 0.36), skyMix);
@@ -292,10 +340,16 @@ fn shadeStudioPbr(worldPos: vec3<f32>, N: vec3<f32>, cavity: f32) -> vec3<f32> {
 }
 
 @fragment
+fn fs_main_shaded(in: VsOutShaded) -> @location(0) vec4<f32> {
+  let N = normalize(in.worldNormal);
+  return vec4<f32>(shadeStudioPbr(in.worldPos, N, in.cavity), 1.0);
+}
+
+@fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let N = normalize(in.worldNormal);
   let visMode = uniforms.params0.y;
-  let Lkey = normalize(vec3<f32>(0.62, 0.72, 0.32));
+  let Lkey = vec3<f32>(0.61844579, 0.71819511, 0.31919783);
   let ndl = 0.34 + 0.66 * max(dot(N, Lkey), 0.0);
 
   var rgb = vec3<f32>(0.0);

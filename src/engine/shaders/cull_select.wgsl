@@ -1,15 +1,12 @@
 // GPU-Driven Two-Phase Cluster DAG Culling, Per-Group Watertight Residency Cut,
-// Conservative PoT Hi-Z Occlusion Culling, Post-Cull LRU Tracking & Indirect Compaction
-// Uses only 7 storage buffers total (100% portable within universal WebGPU limit of 8).
+// Conservative PoT Hi-Z Occlusion Culling, Post-Cull LRU Tracking & 4-Bucket Indirect Compaction
+// Uses 8 storage buffers total (100% portable within universal WebGPU 1.0 Core limit of 8).
 
 const PAGE_NOT_RESIDENT: u32 = 0xFFFFFFFFu;
 const INVALID_GROUP: u32 = 0xFFFFFFFFu;
-const MAX_CLUSTER_VERTS_DRAW: u32 = 384u; // 128 triangles * 3 vertices
 
 struct Uniforms {
   viewProj: mat4x4<f32>,
-  invViewProj: mat4x4<f32>,
-  cullViewProj: mat4x4<f32>,
   cullView: mat4x4<f32>,
   cullProj: mat4x4<f32>,
   prevCullView: mat4x4<f32>,
@@ -22,6 +19,8 @@ struct Uniforms {
   params0: vec4<u32>,                    // x = frameIndex, y = visMode, z = flags, w = maxVisibleClusters
   params1: vec4<f32>,                    // x = timeSec, y = nearPlane, z = viewportW, w = viewportH
   hizInfo: vec4<u32>,                    // x = hizW0, y = hizH0, z = maxMip, w = groupBitsWordOffset
+  bucketOffsets: vec4<u32>,              // 4-bucket offsets into visibleClusters (<=48, <=84, <=112, <=128 tris)
+  bucketCaps: vec4<u32>,                 // 4-bucket capacities
 };
 
 // Flags in params0.z:
@@ -32,24 +31,16 @@ struct Uniforms {
 //   bit 4 (16): enableOcclusionCulling (Two-Phase Hi-Z)
 //   bit 5 (32): prevHizValid (previous-frame Hi-Z ready)
 //   bit 6 (64): hasBypassGroups (2-bit groupForceRefine active)
+//   bit 7 (128): skipPhase2 (stationary-steady exact Hi-Z: count occluded directly without spilling candidates)
 
-struct ClusterMeta {
-  cullSphere: vec4<f32>,
-  ownSphere: vec4<f32>,
-  parentSphere: vec4<f32>,
-  ownError: f32,
-  parentError: f32,
-  normalConePacked: u32,
-  pageAndChildPage: u32, // low 16: pageId, high 16: childPageId
-  childGroupId: u32,     // INVALID_GROUP for LOD 0 leaves
-  clusterDataOff: u32,
-  vertCountTriCnt: u32,
-  lodAndGroup: u32,      // low 8: lodLevel, high 24: own groupId
-};
-
+// Pre-cached 24B VisibleCluster: eliminates clusters[] & 3x pagePool header fetches in vertex shader!
 struct VisibleCluster {
+  dataBaseWord: u32,
+  h0: u32,
+  h1: u32,
+  h2: u32,
+  triLodPage: u32, // bits 0..7: triCount, bits 8..15: lodLevel, bits 16..31: pageId
   clusterId: u32,
-  pageSlot: u32,
 };
 
 struct OccludedCandidate {
@@ -59,16 +50,21 @@ struct OccludedCandidate {
   ownErrBits: u32,
 };
 
-struct ControlBlock {
-  p1VertexCount: u32,
-  p1InstanceCount: atomic<u32>,
-  p1FirstVertex: u32,
-  p1FirstInstance: u32,
+struct DrawIndirectArgs {
+  vertexCount: u32,
+  instanceCount: atomic<u32>,
+  firstVertex: u32,
+  firstInstance: u32,
+};
 
-  p2VertexCount: u32,
-  p2InstanceCount: atomic<u32>,
-  p2FirstVertex: u32,
-  p2FirstInstance: u32,
+// 176-byte packed ControlBlock:
+//    0.. 63: Phase 1 4-bucket DrawIndirectArgs (<=48, <=84, <=112, <=128 tris)
+//   64..127: Phase 2 4-bucket DrawIndirectArgs
+//  128..143: Phase 2 DispatchIndirectArgs + occludedCount
+//  144..175: FrameStats (32 bytes)
+struct ControlBlock {
+  p1Indirect: array<DrawIndirectArgs, 4>,
+  p2Indirect: array<DrawIndirectArgs, 4>,
 
   p2WorkgroupX: u32,
   p2WorkgroupY: u32,
@@ -86,15 +82,17 @@ struct ControlBlock {
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var<storage, read> clusters: array<ClusterMeta>;
-// pageTable holds: [0..totalPages-1] = pageSlot (or PAGE_NOT_RESIDENT),
-//                  [groupBitsWordOffset..] = packed 1-bit per group groupReady bitfield!
+// Hot/Cold split ClusterMeta inside ONE storage buffer:
+//   Hot  [0 .. totalClusters * 6): 24B/cluster (parentSphere.xyzw, parentError, lodAndGroup)
+//   Cold [totalClusters * 6 ..):   56B/cluster (cullSphere, ownSphere, ownError, cone, page, child, dataOff, counts)
+@group(0) @binding(1) var<storage, read> clustersRaw: array<u32>;
 @group(0) @binding(2) var<storage, read> pageTable: array<u32>;
 @group(0) @binding(3) var<storage, read_write> visibleClusters: array<VisibleCluster>;
 @group(0) @binding(4) var<storage, read_write> ctrl: ControlBlock;
 @group(0) @binding(5) var<storage, read_write> groupRequests: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> pageLastUsed: array<u32>;
 @group(0) @binding(7) var<storage, read_write> occludedCandidates: array<OccludedCandidate>;
+@group(0) @binding(8) var<storage, read> pagePool: array<u32>;
 
 @group(1) @binding(0) var hizTex: texture_2d<f32>;
 
@@ -277,17 +275,69 @@ fn packStreamPriority(errPx: f32) -> u32 {
   return u32(clamp(errPx * 1024.0, 1.0, 268435455.0));
 }
 
+fn bucketForTriCount(triCnt: u32) -> u32 {
+  return select(select(select(3u, 2u, triCnt <= 112u), 1u, triCnt <= 84u), 0u, triCnt <= 48u);
+}
+
+fn writeVisibleEntry(
+  isPhase2: bool,
+  cid: u32,
+  slot: u32,
+  clusterDataOff: u32,
+  triCnt: u32,
+  ownLod: u32,
+  pageId: u32,
+  isFallback: bool
+) {
+  let b = bucketForTriCount(triCnt);
+  let bOff = uniforms.bucketOffsets[b];
+  let bCap = uniforms.bucketCaps[b];
+  var localIdx: u32;
+  if (isPhase2) {
+    localIdx = atomicAdd(&ctrl.p2Indirect[b].instanceCount, 1u);
+  } else {
+    localIdx = atomicAdd(&ctrl.p1Indirect[b].instanceCount, 1u);
+  }
+  if (localIdx < bCap) {
+    let pageStrideWords = bitcast<u32>(uniforms.aabbMinAndPageStride.w);
+    let clusterBaseWord = slot * pageStrideWords + clusterDataOff;
+    let h0 = pagePool[clusterBaseWord + 0u];
+    let h1 = pagePool[clusterBaseWord + 1u];
+    let h2 = pagePool[clusterBaseWord + 2u];
+    let triLodPage = (triCnt & 0xFFu) | ((ownLod & 0xFFu) << 8u) | ((pageId & 0xFFFFu) << 16u);
+    visibleClusters[bOff + localIdx] = VisibleCluster(
+      clusterBaseWord + 3u,
+      h0,
+      h1,
+      h2,
+      triLodPage,
+      cid
+    );
+    atomicAdd(&ctrl.visibleClusters, 1u);
+    atomicAdd(&ctrl.visibleTriangles, triCnt);
+    if (isPhase2) {
+      atomicAdd(&ctrl.phase2Rescued, 1u);
+    }
+    if (isFallback) {
+      atomicAdd(&ctrl.fallbackClusters, 1u);
+    }
+  }
+}
+
 @compute @workgroup_size(1)
 fn reset_indirect() {
-  ctrl.p1VertexCount = MAX_CLUSTER_VERTS_DRAW;
-  atomicStore(&ctrl.p1InstanceCount, 0u);
-  ctrl.p1FirstVertex = 0u;
-  ctrl.p1FirstInstance = 0u;
+  let bVerts = array<u32, 4>(144u, 252u, 336u, 384u);
+  for (var b = 0u; b < 4u; b = b + 1u) {
+    ctrl.p1Indirect[b].vertexCount = bVerts[b];
+    atomicStore(&ctrl.p1Indirect[b].instanceCount, 0u);
+    ctrl.p1Indirect[b].firstVertex = b * 512u;
+    ctrl.p1Indirect[b].firstInstance = 0u;
 
-  ctrl.p2VertexCount = MAX_CLUSTER_VERTS_DRAW;
-  atomicStore(&ctrl.p2InstanceCount, 0u);
-  ctrl.p2FirstVertex = 0u;
-  ctrl.p2FirstInstance = 0u;
+    ctrl.p2Indirect[b].vertexCount = bVerts[b];
+    atomicStore(&ctrl.p2Indirect[b].instanceCount, 0u);
+    ctrl.p2Indirect[b].firstVertex = b * 512u;
+    ctrl.p2Indirect[b].firstInstance = 0u;
+  }
 
   ctrl.p2WorkgroupX = 0u;
   ctrl.p2WorkgroupY = 0u;
@@ -319,45 +369,56 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
   let prevHizReady = (flags & 32u) != 0u;
   let waitingHizWarmup = enableHiZ && !prevHizReady;
 
+  // 24B Hot ClusterMeta read (3.3x fewer L2 lines on ~85%-culled clusters!)
+  let hotBase = cid * 6u;
+  let lodAndGroup = clustersRaw[hotBase + 5u];
+  let ownLod = lodAndGroup & 0xFFu;
+  let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
+
   var isFallback = false;
   var ownErrPx = 0.0;
-  var cl: ClusterMeta;
   var pageId: u32;
   var slot: u32;
+  var clusterDataOff: u32;
+  var triCnt: u32;
 
   if (referenceMode) {
-    cl = clusters[cid];
-    if ((cl.lodAndGroup & 0xFFu) != 0u) {
+    if (ownLod != 0u) {
       return;
     }
-    pageId = cl.pageAndChildPage & 0xFFFFu;
+    let coldBase = totalClusters * 6u + cid * 14u;
+    pageId = clustersRaw[coldBase + 10u] & 0xFFFFu;
     slot = pageTable[pageId];
     if (slot == PAGE_NOT_RESIDENT) {
       return;
     }
+    clusterDataOff = clustersRaw[coldBase + 12u];
+    triCnt = (clustersRaw[coldBase + 13u] >> 16u) & 0x7FFFu;
   } else {
     let cullCamPos = uniforms.cullCamPosAndThresh.xyz;
     let errorThreshold = uniforms.cullCamPosAndThresh.w;
     let projScale = uniforms.camPosAndProjScale.w;
     let hasBypass = (flags & 64u) != 0u;
 
-    // 1. Parent cut check FIRST (~85% of clusters exit BEFORE touching pageTable or full 80B ClusterMeta!)
-    let parentErrPx = projectError(clusters[cid].parentError, clusters[cid].parentSphere, cullCamPos, projScale);
+    let parentSphere = vec4<f32>(
+      bitcast<f32>(clustersRaw[hotBase + 0u]),
+      bitcast<f32>(clustersRaw[hotBase + 1u]),
+      bitcast<f32>(clustersRaw[hotBase + 2u]),
+      bitcast<f32>(clustersRaw[hotBase + 3u])
+    );
+    let parentError = bitcast<f32>(clustersRaw[hotBase + 4u]);
+
+    // 1. Parent cut check FIRST (~85% of clusters exit BEFORE touching pageTable or Cold 56B meta!)
+    let parentErrPx = projectError(parentError, parentSphere, cullCamPos, projScale);
     if (parentErrPx <= errorThreshold) {
-      if (!hasBypass) {
-        return;
-      }
-      let ownGCheck = (clusters[cid].lodAndGroup >> 8u) & 0xFFFFFFu;
-      if (!isForceRefine(ownGCheck)) {
+      if (!hasBypass || !isForceRefine(ownGroupId)) {
         return;
       }
     }
 
-    cl = clusters[cid];
-    pageId = cl.pageAndChildPage & 0xFFFFu;
+    let coldBase = totalClusters * 6u + cid * 14u;
+    pageId = clustersRaw[coldBase + 10u] & 0xFFFFu;
     slot = pageTable[pageId];
-    let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
-    let ownLod = cl.lodAndGroup & 0xFFu;
     let ownGrpReady = isGroupReady(ownGroupId);
     if (slot == PAGE_NOT_RESIDENT && ownGrpReady) {
       // Ghost-bypassed ancestor group: all children are ready & forceRefine=1 -> delegates with 0 bytes in VRAM!
@@ -368,9 +429,27 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
 
+    let cullSphere = vec4<f32>(
+      bitcast<f32>(clustersRaw[coldBase + 0u]),
+      bitcast<f32>(clustersRaw[coldBase + 1u]),
+      bitcast<f32>(clustersRaw[coldBase + 2u]),
+      bitcast<f32>(clustersRaw[coldBase + 3u])
+    );
+    let ownSphere = vec4<f32>(
+      bitcast<f32>(clustersRaw[coldBase + 4u]),
+      bitcast<f32>(clustersRaw[coldBase + 5u]),
+      bitcast<f32>(clustersRaw[coldBase + 6u]),
+      bitcast<f32>(clustersRaw[coldBase + 7u])
+    );
+    let ownError = bitcast<f32>(clustersRaw[coldBase + 8u]);
+    let normalConePacked = clustersRaw[coldBase + 9u];
+    let childGroupId = clustersRaw[coldBase + 11u];
+    clusterDataOff = clustersRaw[coldBase + 12u];
+    triCnt = (clustersRaw[coldBase + 13u] >> 16u) & 0x7FFFu;
+
     // 2. Own cut check & per-group child readiness
-    ownErrPx = projectError(cl.ownError, cl.ownSphere, cullCamPos, projScale);
-    let wantsFiner = (cl.childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(cl.childGroupId)));
+    ownErrPx = projectError(ownError, ownSphere, cullCamPos, projScale);
+    let wantsFiner = (childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(childGroupId)));
 
     // Direct target-cut requesting for non-resident ideal-cut clusters (1-RTT convergence!)
     // Bit 31 (0x80000000) marks direct target-cut draw demand so ghost-bypass never skips a drawn group!
@@ -378,13 +457,13 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (wantsFiner) {
         return;
       }
-      if ((flags & 1u) != 0u && !sphereInFrustum(cl.cullSphere, 1.0)) {
+      if ((flags & 1u) != 0u && !sphereInFrustum(cullSphere, 1.0)) {
         return;
       }
-      if ((flags & 2u) != 0u && isBackfaceCulled(cl.cullSphere, cl.normalConePacked, cullCamPos)) {
+      if ((flags & 2u) != 0u && isBackfaceCulled(cullSphere, normalConePacked, cullCamPos)) {
         return;
       }
-      if (enableHiZ && prevHizReady && isOccludedByHiZ(cl.cullSphere, uniforms.prevCullView, uniforms.prevCullProj)) {
+      if (enableHiZ && prevHizReady && isOccludedByHiZ(cullSphere, uniforms.prevCullView, uniforms.prevCullProj)) {
         return;
       }
       let prio = packStreamPriority(parentErrPx) | 0x80000000u;
@@ -396,7 +475,7 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (wantsFiner) {
-      if (isGroupReady(cl.childGroupId)) {
+      if (isGroupReady(childGroupId)) {
         // Child group is ready and active -> children handle rendering!
         return;
       }
@@ -404,27 +483,31 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 3. Frustum culling (BEFORE LRU touch & streaming request!)
-    if ((flags & 1u) != 0u && !sphereInFrustum(cl.cullSphere, 1.0)) {
+    if ((flags & 1u) != 0u && !sphereInFrustum(cullSphere, 1.0)) {
       atomicAdd(&ctrl.frustumCulled, 1u);
       return;
     }
 
     // 4. Normal-cone backface culling
-    if ((flags & 2u) != 0u && isBackfaceCulled(cl.cullSphere, cl.normalConePacked, cullCamPos)) {
+    if ((flags & 2u) != 0u && isBackfaceCulled(cullSphere, normalConePacked, cullCamPos)) {
       atomicAdd(&ctrl.backfaceCulled, 1u);
       return;
     }
 
     // 5. Phase 1 Hi-Z occlusion culling against previous frame's depth pyramid
-    if (enableHiZ && prevHizReady && isOccludedByHiZ(cl.cullSphere, uniforms.prevCullView, uniforms.prevCullProj)) {
-      let occIdx = atomicAdd(&ctrl.occludedCount, 1u);
-      if (occIdx < uniforms.params0.w) {
-        occludedCandidates[occIdx] = OccludedCandidate(
-          cid,
-          slot,
-          select(0u, 1u, isFallback),
-          bitcast<u32>(ownErrPx)
-        );
+    if (enableHiZ && prevHizReady && isOccludedByHiZ(cullSphere, uniforms.prevCullView, uniforms.prevCullProj)) {
+      if ((flags & 128u) != 0u) {
+        atomicAdd(&ctrl.occludedCulled, 1u);
+      } else {
+        let occIdx = atomicAdd(&ctrl.occludedCount, 1u);
+        if (occIdx < uniforms.params0.w) {
+          occludedCandidates[occIdx] = OccludedCandidate(
+            cid,
+            slot,
+            select(0u, 1u, isFallback),
+            bitcast<u32>(ownErrPx)
+          );
+        }
       }
       return;
     }
@@ -433,25 +516,16 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pageLastUsed[pageId] != frameIndex) {
       pageLastUsed[pageId] = frameIndex;
     }
-    if (isFallback && cl.childGroupId != INVALID_GROUP && !waitingHizWarmup) {
+    if (isFallback && childGroupId != INVALID_GROUP && !waitingHizWarmup) {
       let prio = packStreamPriority(ownErrPx);
-      let prev = atomicMax(&groupRequests[cl.childGroupId], prio);
+      let prev = atomicMax(&groupRequests[childGroupId], prio);
       if (prev == 0u) {
         atomicAdd(&ctrl.requestedGroups, 1u);
       }
     }
   }
 
-  let visIdx = atomicAdd(&ctrl.p1InstanceCount, 1u);
-  if (visIdx < uniforms.params0.w) {
-    visibleClusters[visIdx] = VisibleCluster(cid, slot);
-    let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
-    atomicAdd(&ctrl.visibleClusters, 1u);
-    atomicAdd(&ctrl.visibleTriangles, triCnt);
-    if (isFallback) {
-      atomicAdd(&ctrl.fallbackClusters, 1u);
-    }
-  }
+  writeVisibleEntry(false, cid, slot, clusterDataOff, triCnt, ownLod, pageId, isFallback);
 }
 
 @compute @workgroup_size(1)
@@ -469,37 +543,40 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  let totalClusters = bitcast<u32>(uniforms.aabbExtentAndTotalClusters.w);
   let cand = occludedCandidates[gid.x];
-  let cl = clusters[cand.clusterId];
+  let cid = cand.clusterId;
+  let coldBase = totalClusters * 6u + cid * 14u;
+  let cullSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[coldBase + 0u]),
+    bitcast<f32>(clustersRaw[coldBase + 1u]),
+    bitcast<f32>(clustersRaw[coldBase + 2u]),
+    bitcast<f32>(clustersRaw[coldBase + 3u])
+  );
 
-  if (isOccludedByHiZ(cl.cullSphere, uniforms.cullView, uniforms.cullProj)) {
+  if (isOccludedByHiZ(cullSphere, uniforms.cullView, uniforms.cullProj)) {
     atomicAdd(&ctrl.occludedCulled, 1u);
     return;
   }
 
-  let pageId = cl.pageAndChildPage & 0xFFFFu;
+  let pageId = clustersRaw[coldBase + 10u] & 0xFFFFu;
+  let childGroupId = clustersRaw[coldBase + 11u];
+  let clusterDataOff = clustersRaw[coldBase + 12u];
+  let triCnt = (clustersRaw[coldBase + 13u] >> 16u) & 0x7FFFu;
+  let ownLod = clustersRaw[cid * 6u + 5u] & 0xFFu;
+
   let frameIndex = uniforms.params0.x;
   if (pageLastUsed[pageId] != frameIndex) {
     pageLastUsed[pageId] = frameIndex;
   }
 
-  if (cand.isFallback != 0u && cl.childGroupId != INVALID_GROUP) {
+  if (cand.isFallback != 0u && childGroupId != INVALID_GROUP) {
     let prio = packStreamPriority(bitcast<f32>(cand.ownErrBits));
-    let prev = atomicMax(&groupRequests[cl.childGroupId], prio);
+    let prev = atomicMax(&groupRequests[childGroupId], prio);
     if (prev == 0u) {
       atomicAdd(&ctrl.requestedGroups, 1u);
     }
   }
 
-  let visIdx = atomicAdd(&ctrl.p2InstanceCount, 1u);
-  if (visIdx < uniforms.params0.w) {
-    visibleClusters[visIdx] = VisibleCluster(cand.clusterId, cand.pageSlot);
-    let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
-    atomicAdd(&ctrl.visibleClusters, 1u);
-    atomicAdd(&ctrl.visibleTriangles, triCnt);
-    atomicAdd(&ctrl.phase2Rescued, 1u);
-    if (cand.isFallback != 0u) {
-      atomicAdd(&ctrl.fallbackClusters, 1u);
-    }
-  }
+  writeVisibleEntry(true, cid, cand.pageSlot, clusterDataOff, triCnt, ownLod, pageId, cand.isFallback != 0u);
 }

@@ -84,6 +84,7 @@ interface SceneAssetGroup {
   instanceMaxScales: Float32Array;
   lodCutoffsWgX: Uint32Array;
   lodCutoffsMaxErr: Float32Array;
+  lodCutoffsMinLodBefore: Uint8Array;
   maxWgForLod: Uint32Array;
   totalClusterWgX: number;
   // GPU feedback buffers (written only by Main camera cull pass)
@@ -315,6 +316,7 @@ export class VirtualMeshSceneRenderer {
   private cullPipeline!: GPUComputePipeline;
   private prepareTriCullPipeline!: GPUComputePipeline;
   private triCullPipeline!: GPUComputePipeline;
+  private finalizeTriCullPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
   private hizReduce4Pipeline!: GPUComputePipeline;
@@ -786,6 +788,11 @@ export class VirtualMeshSceneRenderer {
       layout: triCullLayout,
       compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene' },
     });
+    this.finalizeTriCullPipeline = device.createComputePipeline({
+      label: 'vgm-scene-finalize-tri-cull',
+      layout: prepareTriCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'finalize_tri_cull' },
+    });
 
     this.hizMip0Pipeline = device.createComputePipeline({
       label: 'vgm-scene-hiz-mip0',
@@ -1204,7 +1211,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const list = byAsset.get(spec.id)!;
         const globalInstOffset = groupInstOffsets[groupIndex];
         const pool = arena.createSlice(meta);
-        const streaming = new StreamingManager(meta, pool);
+        const streaming = new StreamingManager(meta, pool, list.length);
         this.streamCoord.register(spec.id, streaming);
 
         // Repack 80B AoS ClusterMeta into 20B Hot (parentSphere + parentError) + 60B Cold
@@ -1316,6 +1323,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const totalCl = meta.header.totalClusters;
         const totalClusterWgX = Math.max(1, Math.ceil(totalCl / 64));
         const blockMaxParentErr = new Float32Array(totalClusterWgX);
+        const blockMinLod = new Uint8Array(totalClusterWgX);
+        blockMinLod.fill(31);
         const maxWgForLod = new Uint32Array(32);
         const cmDv = new DataView(
           meta.clusterMetaBytes.buffer,
@@ -1340,7 +1349,16 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (dR > localParentRad) localParentRad = dR;
           const b = ci >>> 6;
           if (pErr > blockMaxParentErr[b]) blockMaxParentErr[b] = pErr;
+          if (clLod < blockMinLod[b]) blockMinLod[b] = clLod;
           if (b + 1 > maxWgForLod[clLod]) maxWgForLod[clLod] = b + 1;
+        }
+        // Prefix min LOD: prefixMinLod[b] = min clLod across ALL clusters at cid < b*64!
+        const prefixMinLod = new Uint8Array(totalClusterWgX + 1);
+        prefixMinLod[0] = 31;
+        for (let b = 0; b < totalClusterWgX; b++) {
+          const prev = prefixMinLod[b];
+          const cur = blockMinLod[b];
+          prefixMinLod[b + 1] = cur < prev ? cur : prev;
         }
         // Suffix max from coarse to fine so maxWgForLod[minLod] covers ALL clusters with lod >= minLod!
         for (let l = 30; l >= 0; l--) {
@@ -1368,6 +1386,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         cutErrList.reverse();
         const lodCutoffsWgX = new Uint32Array(cutWgList);
         const lodCutoffsMaxErr = new Float32Array(cutErrList);
+        const lodCutoffsMinLodBefore = new Uint8Array(cutWgList.length);
+        for (let k = 0; k < cutWgList.length; k++) {
+          lodCutoffsMinLodBefore[k] = prefixMinLod[cutWgList[k]];
+        }
 
         const neededBucketMax =
           Math.max(
@@ -1445,6 +1467,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           instanceMaxScales,
           lodCutoffsWgX,
           lodCutoffsMaxErr,
+          lodCutoffsMinLodBefore,
           maxWgForLod,
           totalClusterWgX,
           groupReqBuf,
@@ -1960,7 +1983,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (let i = 0; i < this.groups.length; i++) {
       const g = this.groups[i];
       g.pool = arena.createSlice(g.meta);
-      g.streaming = new StreamingManager(g.meta, g.pool);
+      g.streaming = new StreamingManager(g.meta, g.pool, g.instanceCount);
       this.streamCoord.register(g.spec.id, g.streaming);
       this.bindAssetGroup(g);
     }
@@ -2251,11 +2274,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Compact CPU visible-instance list + exact conservative per-instance LOD prefix cutoff (wgX)!
     // Skips off-screen instances AND mathematically unreachable fine-LOD workgroups (zero false culls!).
     const doFrust = (flags & 1) !== 0;
-    const useCompact = g.instanceCount <= 128 ? 1 : 0;
     const fullWgX = g.totalClusterWgX;
+    const useCompact = g.instanceCount <= 128 && fullWgX <= 0x7fff ? 1 : 0;
     const forceMinWgX = hasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
+    const maxBypassedLod = hasBypass ? g.pool.dag.getMaxBypassedLod() : -1;
+    const canPackBypassBit = useCompact === 1;
     const cutWg = g.lodCutoffsWgX;
     const cutErr = g.lodCutoffsMaxErr;
+    const cutMinLod = g.lodCutoffsMinLodBefore;
     const nCuts = cutWg.length;
     const sp = g.instanceWorldSpheres;
     const pRads = g.instanceParentRadii;
@@ -2263,18 +2289,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
     const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
 
-    const computeInstWgX = (i: number): number => {
+    // Per-instance cut-level bypass isolation: when an instance's exact coarse cutoff stays strictly
+    // above maxBypassedLod (cutMinLod[k] > maxBypassedLod), EVERY group it can reach is 100% resident
+    // (non-bypassed), so bit 15 = 0 disables forceMinWgX & isForceRefine for that distant/shadow instance!
+    const computeInstWgXPacked = (i: number): number => {
       const o = i * 4;
       const dist = Math.hypot(sp[o] - ceX, sp[o + 1] - ceY, sp[o + 2] - ceZ) - pRads[i];
       const minDist = dist > 0.08 ? dist : 0.08;
       const errFactor = (mScales[i] * invThresh) / minDist;
       for (let k = 0; k < nCuts; k++) {
         if (cutErr[k] * errFactor <= 0.995) {
-          const w = cutWg[k];
-          return w > forceMinWgX ? w : forceMinWgX;
+          if (!hasBypass || (canPackBypassBit && cutMinLod[k] > maxBypassedLod)) {
+            return cutWg[k];
+          }
+          const w = cutWg[k] > forceMinWgX ? cutWg[k] : forceMinWgX;
+          return canPackBypassBit ? w | 0x8000 : w;
         }
       }
-      return fullWgX;
+      return hasBypass && canPackBypassBit ? fullWgX | 0x8000 : fullWgX;
     };
 
     let visCount = 0;
@@ -2286,8 +2318,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       visCount = g.instanceCount;
       for (let i = 0; i < visCount; i++) {
         visU8[i] = i;
-        const w = computeInstWgX(i);
-        visWgU16[i] = w;
+        const packed = computeInstWgXPacked(i);
+        visWgU16[i] = packed;
+        const w = packed & 0x7fff;
         if (w > maxWgX) maxWgX = w;
       }
     } else {
@@ -2304,8 +2337,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           frustumPlanes[20] * cx + frustumPlanes[21] * cy + frustumPlanes[22] * cz + frustumPlanes[23] >= rPad
         ) {
           visU8[visCount] = i;
-          const w = computeInstWgX(i);
-          visWgU16[visCount] = w;
+          const packed = computeInstWgXPacked(i);
+          visWgU16[visCount] = packed;
+          const w = packed & 0x7fff;
           if (w > maxWgX) maxWgX = w;
           visCount++;
         }
@@ -2756,6 +2790,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       cullPass.setPipeline(this.triCullPipeline);
       cullPass.setBindGroup(0, this.triCullBG);
       cullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
+      cullPass.setPipeline(this.finalizeTriCullPipeline);
+      cullPass.setBindGroup(0, this.prepareTriCullBG);
+      cullPass.dispatchWorkgroups(1);
     }
     cullPass.end();
 

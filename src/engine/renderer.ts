@@ -77,7 +77,7 @@ export interface TelemetrySnapshot {
   adapterArch: string;
 }
 
-const UNIFORM_BUFFER_SIZE = 656; // 164 floats (exact 16-byte multiple; includes invViewProj for 3D sky)
+const UNIFORM_BUFFER_SIZE = 560; // 140 floats (exact 16-byte multiple; includes 4-bucket draw offsets/caps)
 
 interface HizPyramidResources {
   width: number; // full-res depth width
@@ -133,15 +133,18 @@ export class VirtualMeshRenderer {
   private visibleClustersBuffer: GPUBuffer | null = null;
   private occludedCandidatesBuffer: GPUBuffer | null = null;
 
-  // Single 96-byte packed ControlBlock buffer:
-  //   0..15:  Phase 1 DrawIndirectArgs
-  //  16..31:  Phase 2 DrawIndirectArgs
-  //  32..47:  Phase 2 DispatchIndirectArgs + occludedCount
-  //  48..79:  FrameStats (32 bytes)
+  // Single 176-byte packed ControlBlock buffer:
+  //    0.. 63: Phase 1 4-bucket DrawIndirectArgs (<=48, <=84, <=112, <=128 tris)
+  //   64..127: Phase 2 4-bucket DrawIndirectArgs
+  //  128..143: Phase 2 DispatchIndirectArgs + occludedCount
+  //  144..175: FrameStats (32 bytes)
   private controlBuffer!: GPUBuffer;
   private phase2DispatchBuffer!: GPUBuffer; // 16-byte INDIRECT|COPY_DST mirror (avoids same-scope Indirect+Storage hazard)
   private pageRequestBuffer: GPUBuffer | null = null;
   private pageLastUsedBuffer: GPUBuffer | null = null;
+  private bucketOffsets = new Uint32Array(4);
+  private bucketCaps = new Uint32Array(4);
+  private activeBucketIndices: number[] = [];
 
   // Compute & Render Pipelines
   private resetPipeline!: GPUComputePipeline;
@@ -152,9 +155,11 @@ export class VirtualMeshRenderer {
   private hizReducePipeline!: GPUComputePipeline;
   private hizReduce4Pipeline!: GPUComputePipeline;
 
-  private renderPipelineCanvas!: GPURenderPipeline;
+  private renderPipelineShadedCanvas!: GPURenderPipeline;
+  private renderPipelineDebugCanvas!: GPURenderPipeline;
   private skyPipelineCanvas!: GPURenderPipeline;
-  private renderPipelineRgba8!: GPURenderPipeline;
+  private renderPipelineShadedRgba8!: GPURenderPipeline;
+  private renderPipelineDebugRgba8!: GPURenderPipeline;
   private skyPipelineRgba8!: GPURenderPipeline;
 
   private postProcessor!: HdrPostProcessor;
@@ -175,6 +180,13 @@ export class VirtualMeshRenderer {
   private prevHizValid = false;
   private prevCullView = new Float32Array(16);
   private prevCullProj = new Float32Array(16);
+  private stationarySteadyFrames = 0;
+  private lastSteadyW = 0;
+  private lastSteadyH = 0;
+  private lastSteadyThresh = -1;
+  private lastSteadyVisMode = -1;
+  private lastSteadyResPages = -1;
+  private lastSteadyBypassCount = -1;
 
   // Optional GPU timestamp query ring (8 timestamps: 0-1 p1 cull, 2-3 p1 draw, 4-5 hiz+p2 cull, 6-7 p2 draw+hiz)
   private querySet: GPUQuerySet | null = null;
@@ -292,7 +304,7 @@ export class VirtualMeshRenderer {
 
     this.controlBuffer = this.device.createBuffer({
       label: 'vgm-control-block',
-      size: 96,
+      size: 176,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.INDIRECT |
@@ -318,7 +330,7 @@ export class VirtualMeshRenderer {
       code: renderMeshWgsl,
     });
 
-    // Compute BGL 0 (7 storage buffers total -> 100% portable within universal limit of 8!) & BGL 1 (Hi-Z tex)
+    // Compute BGL 0 (8 storage buffers total -> 100% portable within universal WebGPU 1.0 Core limit of 8!) & BGL 1 (Hi-Z tex)
     this.computeBGL0 = this.device.createBindGroupLayout({
       label: 'vgm-compute-bgl0',
       entries: [
@@ -330,6 +342,7 @@ export class VirtualMeshRenderer {
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
     this.computeBGL1 = this.device.createBindGroupLayout({
@@ -458,8 +471,7 @@ export class VirtualMeshRenderer {
         },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       ],
     });
     this.postProcessor = new HdrPostProcessor(this.device, this.canvasFormat);
@@ -469,8 +481,29 @@ export class VirtualMeshRenderer {
     });
 
     const makeRenderPipelines = (colorFormat: GPUTextureFormat) => {
-      const meshPipe = this.device.createRenderPipeline({
-        label: `vgm-mesh-${colorFormat}`,
+      const shadedPipe = this.device.createRenderPipeline({
+        label: `vgm-mesh-shaded-${colorFormat}`,
+        layout: renderLayout,
+        vertex: { module: renderModule, entryPoint: 'vs_main_shaded' },
+        fragment: {
+          module: renderModule,
+          entryPoint: 'fs_main_shaded',
+          targets: [{ format: colorFormat }],
+        },
+        primitive: {
+          topology: 'triangle-list',
+          cullMode: 'back',
+          frontFace: 'ccw',
+        },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'less',
+        },
+      });
+
+      const debugPipe = this.device.createRenderPipeline({
+        label: `vgm-mesh-debug-${colorFormat}`,
         layout: renderLayout,
         vertex: { module: renderModule, entryPoint: 'vs_main' },
         fragment: {
@@ -509,19 +542,22 @@ export class VirtualMeshRenderer {
           depthCompare: 'less-equal',
         },
       });
-      return { meshPipe, skyPipe };
+      return { shadedPipe, debugPipe, skyPipe };
     };
 
     const canvasPipes = makeRenderPipelines(this.canvasFormat);
-    this.renderPipelineCanvas = canvasPipes.meshPipe;
+    this.renderPipelineShadedCanvas = canvasPipes.shadedPipe;
+    this.renderPipelineDebugCanvas = canvasPipes.debugPipe;
     this.skyPipelineCanvas = canvasPipes.skyPipe;
 
     if (this.canvasFormat === 'rgba8unorm') {
-      this.renderPipelineRgba8 = this.renderPipelineCanvas;
+      this.renderPipelineShadedRgba8 = this.renderPipelineShadedCanvas;
+      this.renderPipelineDebugRgba8 = this.renderPipelineDebugCanvas;
       this.skyPipelineRgba8 = this.skyPipelineCanvas;
     } else {
       const offPipes = makeRenderPipelines('rgba8unorm');
-      this.renderPipelineRgba8 = offPipes.meshPipe;
+      this.renderPipelineShadedRgba8 = offPipes.shadedPipe;
+      this.renderPipelineDebugRgba8 = offPipes.debugPipe;
       this.skyPipelineRgba8 = offPipes.skyPipe;
     }
 
@@ -776,23 +812,76 @@ export class VirtualMeshRenderer {
     this.camera.fovYDeg = 48.0;
     this.camera.clearDirectLookAt();
 
-    this.clusterMetaBuffer = this.device.createBuffer({
-      label: 'vgm-cluster-meta',
-      size: meta.clusterMetaBytes.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(
-      this.clusterMetaBuffer,
-      0,
+    // Hot/Cold split ClusterMeta (24B hot + 56B cold) + exact 4-bucket triangle-count capacities!
+    const totalCl = meta.header.totalClusters;
+    const srcMetaU32 = new Uint32Array(
       meta.clusterMetaBytes.buffer,
       meta.clusterMetaBytes.byteOffset,
-      meta.clusterMetaBytes.byteLength
+      totalCl * 20
     );
+    const splitMetaU32 = new Uint32Array(totalCl * 20);
+    const coldBaseOff = totalCl * 6;
+    let cnt48 = 0;
+    let cnt84 = 0;
+    let cnt112 = 0;
+    let cnt128 = 0;
+    for (let ci = 0; ci < totalCl; ci++) {
+      const s = ci * 20;
+      const h = ci * 6;
+      const c = coldBaseOff + ci * 14;
+      // Hot 24B: parentSphere (8..11), parentError (13), lodAndGroup (19)
+      splitMetaU32[h + 0] = srcMetaU32[s + 8];
+      splitMetaU32[h + 1] = srcMetaU32[s + 9];
+      splitMetaU32[h + 2] = srcMetaU32[s + 10];
+      splitMetaU32[h + 3] = srcMetaU32[s + 11];
+      splitMetaU32[h + 4] = srcMetaU32[s + 13];
+      splitMetaU32[h + 5] = srcMetaU32[s + 19];
+      // Cold 56B: cullSphere (0..3), ownSphere (4..7), ownError (12), cone..vertCountTriCnt (14..18)
+      splitMetaU32[c + 0] = srcMetaU32[s + 0];
+      splitMetaU32[c + 1] = srcMetaU32[s + 1];
+      splitMetaU32[c + 2] = srcMetaU32[s + 2];
+      splitMetaU32[c + 3] = srcMetaU32[s + 3];
+      splitMetaU32[c + 4] = srcMetaU32[s + 4];
+      splitMetaU32[c + 5] = srcMetaU32[s + 5];
+      splitMetaU32[c + 6] = srcMetaU32[s + 6];
+      splitMetaU32[c + 7] = srcMetaU32[s + 7];
+      splitMetaU32[c + 8] = srcMetaU32[s + 12];
+      splitMetaU32[c + 9] = srcMetaU32[s + 14];
+      splitMetaU32[c + 10] = srcMetaU32[s + 15];
+      splitMetaU32[c + 11] = srcMetaU32[s + 16];
+      splitMetaU32[c + 12] = srcMetaU32[s + 17];
+      const vtc = srcMetaU32[s + 18];
+      splitMetaU32[c + 13] = vtc;
+      const tc = (vtc >>> 16) & 0x7fff;
+      if (tc <= 48) cnt48++;
+      else if (tc <= 84) cnt84++;
+      else if (tc <= 112) cnt112++;
+      else cnt128++;
+    }
+    this.bucketOffsets[0] = 0;
+    this.bucketOffsets[1] = cnt48;
+    this.bucketOffsets[2] = cnt48 + cnt84;
+    this.bucketOffsets[3] = cnt48 + cnt84 + cnt112;
+    this.bucketCaps[0] = cnt48;
+    this.bucketCaps[1] = cnt84;
+    this.bucketCaps[2] = cnt112;
+    this.bucketCaps[3] = cnt128;
+    this.activeBucketIndices = [];
+    for (let b = 0; b < 4; b++) {
+      if (this.bucketCaps[b] > 0) this.activeBucketIndices.push(b);
+    }
+
+    this.clusterMetaBuffer = this.device.createBuffer({
+      label: 'vgm-cluster-meta',
+      size: splitMetaU32.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.clusterMetaBuffer, 0, splitMetaU32);
 
     const maxVis = Math.max(1024, meta.header.totalClusters);
     this.visibleClustersBuffer = this.device.createBuffer({
       label: 'vgm-visible-clusters',
-      size: maxVis * 8,
+      size: maxVis * 24,
       usage: GPUBufferUsage.STORAGE,
     });
     this.occludedCandidatesBuffer = this.device.createBuffer({
@@ -823,6 +912,7 @@ export class VirtualMeshRenderer {
     this.settings.freezeLodCamera = false;
     this.frameIndex = 0;
     this.prevHizValid = false;
+    this.stationarySteadyFrames = 0;
     this.steadyStateBytesWindow = [];
     this.cameraMovingFrames = 20;
     return meta;
@@ -846,6 +936,7 @@ export class VirtualMeshRenderer {
     this.streaming.netSim = { ...this.settings.netSim };
 
     this.prevHizValid = false;
+    this.stationarySteadyFrames = 0;
     this.rebindMainPool();
   }
 
@@ -885,6 +976,7 @@ export class VirtualMeshRenderer {
         { binding: 5, resource: { buffer: this.pageRequestBuffer } },
         { binding: 6, resource: { buffer: this.pageLastUsedBuffer } },
         { binding: 7, resource: { buffer: this.occludedCandidatesBuffer } },
+        { binding: 8, resource: { buffer: this.pool.pagePoolBuffer } },
       ],
     });
 
@@ -893,10 +985,9 @@ export class VirtualMeshRenderer {
       layout: this.renderBGL,
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        { binding: 1, resource: { buffer: this.clusterMetaBuffer } },
-        { binding: 2, resource: { buffer: this.visibleClustersBuffer } },
-        { binding: 3, resource: { buffer: this.pool.pagePoolBuffer } },
-        { binding: 4, resource: { buffer: this.pool.pageLoadFramesBuffer } },
+        { binding: 1, resource: { buffer: this.visibleClustersBuffer } },
+        { binding: 2, resource: { buffer: this.pool.pagePoolBuffer } },
+        { binding: 3, resource: { buffer: this.pool.pageLoadFramesBuffer } },
       ],
     });
 
@@ -929,6 +1020,7 @@ export class VirtualMeshRenderer {
 
   invalidateHiZ(): void {
     this.prevHizValid = false;
+    this.stationarySteadyFrames = 0;
     this.cameraMovingFrames = 24;
     this.pool?.notifyCameraOrLodChanged(this.frameIndex);
   }
@@ -939,7 +1031,8 @@ export class VirtualMeshRenderer {
     referenceMode: boolean,
     pool: GpuPagePool,
     hiz: HizPyramidResources,
-    usePrevHiZ: boolean
+    usePrevHiZ: boolean,
+    skipPhase2 = false
   ): void {
     const meta = this.meta!;
     const f32 = this.uniformF32;
@@ -948,45 +1041,42 @@ export class VirtualMeshRenderer {
     const useFrozen = this.settings.freezeLodCamera && !referenceMode;
     const activeCullView = useFrozen ? this.frozenCullView : this.camera.viewMatrix;
     const activeCullProj = useFrozen ? this.frozenCullProj : this.camera.projMatrix;
-    const activeCullVP = useFrozen ? this.frozenCullViewProj : this.camera.viewProjMatrix;
     const activePlanes = useFrozen ? this.frozenFrustumPlanes : this.camera.frustumPlanes;
 
     f32.set(this.camera.viewProjMatrix, 0);                        //   0..15:  viewProj
-    f32.set(this.camera.invViewProjMatrix, 16);                    //  16..31:  invViewProj
-    f32.set(activeCullVP, 32);                                     //  32..47:  cullViewProj
-    f32.set(activeCullView, 48);                                   //  48..63:  cullView
-    f32.set(activeCullProj, 64);                                   //  64..79:  cullProj
-    f32.set(usePrevHiZ ? this.prevCullView : activeCullView, 80);  //  80..95:  prevCullView
-    f32.set(usePrevHiZ ? this.prevCullProj : activeCullProj, 96);  //  96..111: prevCullProj
-    f32.set(activePlanes, 112);                                    // 112..135: frustumPlanes[6]
+    f32.set(activeCullView, 16);                                   //  16..31:  cullView
+    f32.set(activeCullProj, 32);                                   //  32..47:  cullProj
+    f32.set(usePrevHiZ ? this.prevCullView : activeCullView, 48);  //  48..63:  prevCullView
+    f32.set(usePrevHiZ ? this.prevCullProj : activeCullProj, 64);  //  64..79:  prevCullProj
+    f32.set(activePlanes, 80);                                     //  80..103: frustumPlanes[6]
 
-    // 136..139: camPosAndProjScale
+    // 104..107: camPosAndProjScale
     const projScale = useFrozen ? this.frozenProjScale : this.camera.getProjScale(height);
-    f32[136] = this.camera.eyePos[0];
-    f32[137] = this.camera.eyePos[1];
-    f32[138] = this.camera.eyePos[2];
-    f32[139] = projScale;
+    f32[104] = this.camera.eyePos[0];
+    f32[105] = this.camera.eyePos[1];
+    f32[106] = this.camera.eyePos[2];
+    f32[107] = projScale;
 
-    // 140..143: cullCamPosAndThresh
+    // 108..111: cullCamPosAndThresh
     const cullEye = useFrozen ? this.frozenCullEye : this.camera.eyePos;
-    f32[140] = cullEye[0];
-    f32[141] = cullEye[1];
-    f32[142] = cullEye[2];
-    f32[143] = this.settings.errorThresholdPx;
+    f32[108] = cullEye[0];
+    f32[109] = cullEye[1];
+    f32[110] = cullEye[2];
+    f32[111] = this.settings.errorThresholdPx;
 
-    // 144..147: aabbMinAndPageStride
-    f32[144] = meta.header.aabbMin[0];
-    f32[145] = meta.header.aabbMin[1];
-    f32[146] = meta.header.aabbMin[2];
-    u32[147] = pool.pageStrideWords;
+    // 112..115: aabbMinAndPageStride
+    f32[112] = meta.header.aabbMin[0];
+    f32[113] = meta.header.aabbMin[1];
+    f32[114] = meta.header.aabbMin[2];
+    u32[115] = pool.pageStrideWords;
 
-    // 148..151: aabbExtentAndTotalClusters
-    f32[148] = meta.header.aabbExtent[0];
-    f32[149] = meta.header.aabbExtent[1];
-    f32[150] = meta.header.aabbExtent[2];
-    u32[151] = meta.header.totalClusters;
+    // 116..119: aabbExtentAndTotalClusters
+    f32[116] = meta.header.aabbExtent[0];
+    f32[117] = meta.header.aabbExtent[1];
+    f32[118] = meta.header.aabbExtent[2];
+    u32[119] = meta.header.totalClusters;
 
-    // 152..155: params0
+    // 120..123: params0
     let flags = 0;
     if (this.settings.enableFrustumCulling) flags |= 1;
     if (this.settings.enableBackfaceCulling) flags |= 2;
@@ -995,23 +1085,34 @@ export class VirtualMeshRenderer {
     if (this.settings.enableOcclusionCulling && !referenceMode && !useFrozen) flags |= 16;
     if (usePrevHiZ && (flags & 16) !== 0) flags |= 32;
     if (!referenceMode && pool.hasBypassGroups()) flags |= 64;
+    if (skipPhase2 && usePrevHiZ && (flags & 16) !== 0) flags |= 128;
 
-    u32[152] = this.frameIndex;
-    u32[153] = this.settings.visMode;
-    u32[154] = flags;
-    u32[155] = meta.header.totalClusters;
+    u32[120] = this.frameIndex;
+    u32[121] = this.settings.visMode;
+    u32[122] = flags;
+    u32[123] = meta.header.totalClusters;
 
-    // 156..159: params1
-    f32[156] = performance.now() * 0.001 - this.startTimeSec;
-    f32[157] = this.camera.near;
-    f32[158] = width;
-    f32[159] = height;
+    // 124..127: params1
+    f32[124] = performance.now() * 0.001 - this.startTimeSec;
+    f32[125] = this.camera.near;
+    f32[126] = width;
+    f32[127] = height;
 
-    // 160..163: hizInfo (w = groupBitsWordOffset inside pageTableBuffer!)
-    u32[160] = hiz.hizW0;
-    u32[161] = hiz.hizH0;
-    u32[162] = Math.max(0, hiz.mipCount - 1);
-    u32[163] = pool.groupBitsWordOffset;
+    // 128..131: hizInfo (w = groupBitsWordOffset inside pageTableBuffer!)
+    u32[128] = hiz.hizW0;
+    u32[129] = hiz.hizH0;
+    u32[130] = Math.max(0, hiz.mipCount - 1);
+    u32[131] = pool.groupBitsWordOffset;
+
+    // 132..135: bucketOffsets, 136..139: bucketCaps
+    u32[132] = this.bucketOffsets[0];
+    u32[133] = this.bucketOffsets[1];
+    u32[134] = this.bucketOffsets[2];
+    u32[135] = this.bucketOffsets[3];
+    u32[136] = this.bucketCaps[0];
+    u32[137] = this.bucketCaps[1];
+    u32[138] = this.bucketCaps[2];
+    u32[139] = this.bucketCaps[3];
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformArrayBuf);
   }
@@ -1115,11 +1216,42 @@ export class VirtualMeshRenderer {
       this.settings.enableOcclusionCulling && !this.settings.freezeLodCamera;
     const usePrevHiZ = doTwoPhaseHiZ && this.prevHizValid;
 
-    this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ);
+    // Stationary-steady idempotent Hi-Z cache: once camera, viewport, settings, and page residency
+    // have been 100% bit-for-bit identical across >= 2 full Two-Phase Hi-Z frames, prevHiz is
+    // mathematically identical to current-frame depth (Phase 2 rescues 0 clusters) -> skip redundant
+    // Phase-2 compute, Phase-2 load/store render pass, and duplicate Hi-Z pyramid rebuilds!
+    const curResPages = this.pool.residentPageCount;
+    const curBypassCount = this.pool.dag.activeBypassCount;
+    const steadyChanged =
+      moved ||
+      !usePrevHiZ ||
+      uploadStats.pagesInstalled > 0 ||
+      uploadStats.pagesEvicted > 0 ||
+      width !== this.lastSteadyW ||
+      height !== this.lastSteadyH ||
+      this.settings.errorThresholdPx !== this.lastSteadyThresh ||
+      this.settings.visMode !== this.lastSteadyVisMode ||
+      curResPages !== this.lastSteadyResPages ||
+      curBypassCount !== this.lastSteadyBypassCount;
+    if (steadyChanged) {
+      this.stationarySteadyFrames = 0;
+      this.lastSteadyW = width;
+      this.lastSteadyH = height;
+      this.lastSteadyThresh = this.settings.errorThresholdPx;
+      this.lastSteadyVisMode = this.settings.visMode;
+      this.lastSteadyResPages = curResPages;
+      this.lastSteadyBypassCount = curBypassCount;
+    } else {
+      this.stationarySteadyFrames++;
+    }
+    const runPhase2 = doTwoPhaseHiZ && this.stationarySteadyFrames < 2;
+
+    this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
 
     const canvasView = this.context.getCurrentTexture().createView();
     const colorView = canvasView;
-    const activeRenderPipe = this.renderPipelineCanvas;
+    const activeRenderPipe =
+      this.settings.visMode === 0 ? this.renderPipelineShadedCanvas : this.renderPipelineDebugCanvas;
     const activeSkyPipe = this.skyPipelineCanvas;
 
     const encoder = this.device.createCommandEncoder({ label: 'vgm-frame' });
@@ -1153,11 +1285,13 @@ export class VirtualMeshRenderer {
     p1Compute.dispatchWorkgroups(1);
     p1Compute.setPipeline(this.cullPhase1Pipeline);
     p1Compute.dispatchWorkgroups(totalWg);
-    p1Compute.setPipeline(this.preparePhase2Pipeline);
-    p1Compute.dispatchWorkgroups(1);
+    if (runPhase2 && usePrevHiZ) {
+      p1Compute.setPipeline(this.preparePhase2Pipeline);
+      p1Compute.dispatchWorkgroups(1);
+    }
     p1Compute.end();
 
-    // 2. Phase 1 Render: Draw visible clusters (1 indirect draw)
+    // 2. Phase 1 Render: Draw visible clusters (4 variable-vertex buckets, 0 pipeline switches)
     const p1Render = encoder.beginRenderPass({
       label: 'vgm-p1-render',
       colorAttachments: [
@@ -1186,16 +1320,18 @@ export class VirtualMeshRenderer {
     });
     p1Render.setBindGroup(0, this.renderBG);
     p1Render.setPipeline(activeRenderPipe);
-    p1Render.drawIndirect(this.controlBuffer, 0);
-    if (!doTwoPhaseHiZ) {
+    for (let i = 0; i < this.activeBucketIndices.length; i++) {
+      p1Render.drawIndirect(this.controlBuffer, this.activeBucketIndices[i] * 16);
+    }
+    if (!runPhase2) {
       p1Render.setPipeline(activeSkyPipe);
       p1Render.draw(3);
     }
     p1Render.end();
 
-    if (doTwoPhaseHiZ) {
+    if (runPhase2) {
       if (usePrevHiZ) {
-        encoder.copyBufferToBuffer(this.controlBuffer, 32, this.phase2DispatchBuffer, 0, 12);
+        encoder.copyBufferToBuffer(this.controlBuffer, 128, this.phase2DispatchBuffer, 0, 12);
       }
 
       // 3. Build current-frame Hi-Z pyramid from Phase 1 depth + run Phase 2 indirect re-test
@@ -1248,7 +1384,9 @@ export class VirtualMeshRenderer {
       p2Render.setBindGroup(0, this.renderBG);
       if (usePrevHiZ) {
         p2Render.setPipeline(activeRenderPipe);
-        p2Render.drawIndirect(this.controlBuffer, 16);
+        for (let i = 0; i < this.activeBucketIndices.length; i++) {
+          p2Render.drawIndirect(this.controlBuffer, 64 + this.activeBucketIndices[i] * 16);
+        }
       }
       p2Render.setPipeline(activeSkyPipe);
       p2Render.draw(3);
@@ -1264,7 +1402,7 @@ export class VirtualMeshRenderer {
       this.prevCullView.set(this.camera.viewMatrix);
       this.prevCullProj.set(this.camera.projMatrix);
       this.prevHizValid = true;
-    } else {
+    } else if (!doTwoPhaseHiZ) {
       this.prevHizValid = false;
     }
 
@@ -1282,7 +1420,7 @@ export class VirtualMeshRenderer {
     const fbSlot = this.feedback.encodeIfReady(
       encoder,
       this.controlBuffer,
-      48,
+      144,
       this.pageRequestBuffer!,
       this.pageLastUsedBuffer!,
       this.frameIndex,
@@ -1290,7 +1428,7 @@ export class VirtualMeshRenderer {
     );
 
     if (recordTs) {
-      const qCount = doTwoPhaseHiZ ? 8 : 4;
+      const qCount = runPhase2 ? 8 : 4;
       encoder.resolveQuerySet(this.querySet!, 0, qCount, this.queryResolveBuf!, 0);
       encoder.copyBufferToBuffer(
         this.queryResolveBuf!,
@@ -1315,7 +1453,7 @@ export class VirtualMeshRenderer {
       });
     }
     if (recordTs) {
-      this.readTimestampSlotAsync(querySlotIdx, doTwoPhaseHiZ);
+      this.readTimestampSlotAsync(querySlotIdx, runPhase2);
     }
 
     const cpuEnd = performance.now();
@@ -1454,6 +1592,7 @@ export class VirtualMeshRenderer {
         { binding: 5, resource: { buffer: this.pageRequestBuffer! } },
         { binding: 6, resource: { buffer: this.pageLastUsedBuffer! } },
         { binding: 7, resource: { buffer: this.occludedCandidatesBuffer! } },
+        { binding: 8, resource: { buffer: refPool.pagePoolBuffer } },
       ],
     });
     this.referenceRenderBG = this.device.createBindGroup({
@@ -1461,10 +1600,9 @@ export class VirtualMeshRenderer {
       layout: this.renderBGL,
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        { binding: 1, resource: { buffer: this.clusterMetaBuffer! } },
-        { binding: 2, resource: { buffer: this.visibleClustersBuffer! } },
-        { binding: 3, resource: { buffer: refPool.pagePoolBuffer } },
-        { binding: 4, resource: { buffer: refPool.pageLoadFramesBuffer } },
+        { binding: 1, resource: { buffer: this.visibleClustersBuffer! } },
+        { binding: 2, resource: { buffer: refPool.pagePoolBuffer } },
+        { binding: 3, resource: { buffer: refPool.pageLoadFramesBuffer } },
       ],
     });
   }
@@ -1503,7 +1641,32 @@ export class VirtualMeshRenderer {
     const usePrevHiZ = doTwoPhaseHiZ && this.prevHizValid;
 
     this.camera.update(0, width / height, true);
-    this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ);
+
+    // Check if prevHiz is already exact for this exact stationary converged frame (matches live renderFrame!)
+    let capCameraMatches = false;
+    if (
+      !referenceMode &&
+      usePrevHiZ &&
+      this.stationarySteadyFrames >= 2 &&
+      width === this.lastSteadyW &&
+      height === this.lastSteadyH &&
+      this.settings.errorThresholdPx === this.lastSteadyThresh &&
+      activePool.residentPageCount === this.lastSteadyResPages &&
+      activePool.dag.activeBypassCount === this.lastSteadyBypassCount
+    ) {
+      capCameraMatches = true;
+      const vm = this.camera.viewMatrix;
+      const pm = this.camera.projMatrix;
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(vm[i] - this.prevCullView[i]) > 1e-6 || Math.abs(pm[i] - this.prevCullProj[i]) > 1e-6) {
+          capCameraMatches = false;
+          break;
+        }
+      }
+    }
+    const runPhase2 = doTwoPhaseHiZ && !capCameraMatches;
+
+    this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
 
     const colorTex = this.device.createTexture({
       label: 'vgm-capture-color',
@@ -1527,7 +1690,7 @@ export class VirtualMeshRenderer {
     let capQuerySet: GPUQuerySet | null = null;
     let capQueryResolve: GPUBuffer | null = null;
     let capQueryRead: GPUBuffer | null = null;
-    const qCount = doTwoPhaseHiZ ? 8 : 4;
+    const qCount = runPhase2 ? 8 : 4;
     if (this.hasTimestampQuery) {
       capQuerySet = this.device.createQuerySet({ type: 'timestamp', count: qCount });
       capQueryResolve = this.device.createBuffer({
@@ -1539,6 +1702,11 @@ export class VirtualMeshRenderer {
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
     }
+
+    const activeRenderPipeRgba8 =
+      referenceMode || this.settings.visMode === 0
+        ? this.renderPipelineShadedRgba8
+        : this.renderPipelineDebugRgba8;
 
     const encoder = this.device.createCommandEncoder({ label: 'vgm-capture' });
     const totalWg = Math.ceil(this.meta.header.totalClusters / 64);
@@ -1561,8 +1729,10 @@ export class VirtualMeshRenderer {
     p1Compute.dispatchWorkgroups(1);
     p1Compute.setPipeline(this.cullPhase1Pipeline);
     p1Compute.dispatchWorkgroups(totalWg);
-    p1Compute.setPipeline(this.preparePhase2Pipeline);
-    p1Compute.dispatchWorkgroups(1);
+    if (runPhase2 && usePrevHiZ) {
+      p1Compute.setPipeline(this.preparePhase2Pipeline);
+      p1Compute.dispatchWorkgroups(1);
+    }
     p1Compute.end();
 
     // Phase 1 Render
@@ -1592,17 +1762,19 @@ export class VirtualMeshRenderer {
         : {}),
     });
     p1Render.setBindGroup(0, renderBG);
-    p1Render.setPipeline(this.renderPipelineRgba8);
-    p1Render.drawIndirect(this.controlBuffer, 0);
-    if (!doTwoPhaseHiZ) {
+    p1Render.setPipeline(activeRenderPipeRgba8);
+    for (let i = 0; i < this.activeBucketIndices.length; i++) {
+      p1Render.drawIndirect(this.controlBuffer, this.activeBucketIndices[i] * 16);
+    }
+    if (!runPhase2) {
       p1Render.setPipeline(this.skyPipelineRgba8);
       p1Render.draw(3);
     }
     p1Render.end();
 
-    if (doTwoPhaseHiZ) {
+    if (runPhase2) {
       if (usePrevHiZ) {
-        encoder.copyBufferToBuffer(this.controlBuffer, 32, this.phase2DispatchBuffer, 0, 12);
+        encoder.copyBufferToBuffer(this.controlBuffer, 128, this.phase2DispatchBuffer, 0, 12);
       }
       const p2Compute = encoder.beginComputePass({
         ...(capQuerySet
@@ -1649,8 +1821,10 @@ export class VirtualMeshRenderer {
       });
       p2Render.setBindGroup(0, renderBG);
       if (usePrevHiZ) {
-        p2Render.setPipeline(this.renderPipelineRgba8);
-        p2Render.drawIndirect(this.controlBuffer, 16);
+        p2Render.setPipeline(activeRenderPipeRgba8);
+        for (let i = 0; i < this.activeBucketIndices.length; i++) {
+          p2Render.drawIndirect(this.controlBuffer, 64 + this.activeBucketIndices[i] * 16);
+        }
       }
       p2Render.setPipeline(this.skyPipelineRgba8);
       p2Render.draw(3);
@@ -1666,7 +1840,7 @@ export class VirtualMeshRenderer {
       { buffer: readPixelsBuf, bytesPerRow },
       { width, height }
     );
-    encoder.copyBufferToBuffer(this.controlBuffer, 48, readStatsBuf, 0, 32);
+    encoder.copyBufferToBuffer(this.controlBuffer, 144, readStatsBuf, 0, 32);
     if (capQuerySet && capQueryResolve && capQueryRead) {
       encoder.resolveQuerySet(capQuerySet, 0, qCount, capQueryResolve, 0);
       encoder.copyBufferToBuffer(capQueryResolve, 0, capQueryRead, 0, qCount * 8);
@@ -1706,8 +1880,8 @@ export class VirtualMeshRenderer {
       const ts = new BigUint64Array(capQueryRead.getMappedRange());
       cullMs = ts[1] > ts[0] ? Number(ts[1] - ts[0]) * 1e-6 : 0;
       const p1R = ts[3] > ts[2] ? Number(ts[3] - ts[2]) * 1e-6 : 0;
-      hizMs = doTwoPhaseHiZ && ts[5] > ts[4] ? Number(ts[5] - ts[4]) * 1e-6 : 0;
-      const p2R = doTwoPhaseHiZ && ts[7] > ts[6] ? Number(ts[7] - ts[6]) * 1e-6 : 0;
+      hizMs = runPhase2 && ts[5] > ts[4] ? Number(ts[5] - ts[4]) * 1e-6 : 0;
+      const p2R = runPhase2 && ts[7] > ts[6] ? Number(ts[7] - ts[6]) * 1e-6 : 0;
       renderMs = p1R + p2R;
       capQueryRead.unmap();
     }

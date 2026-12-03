@@ -57,6 +57,7 @@ export class StreamingManager {
   private activeBatches = new Map<number, ActiveBatch>();
   private activeNetBatches = 0;
   private completedWaveBatches = 0;
+  private fastLinkDetected = false;
   private nextBatchId = 1;
 
   // Page-level demand derived strictly from visible missing groups + their narrow 1-2 ancestor cones!
@@ -116,7 +117,7 @@ export class StreamingManager {
   private externalCoordinatorWake: (() => void) | null = null;
   private destroyed = false;
 
-  constructor(meta: VgmMetadata, pool: IPagePool) {
+  constructor(meta: VgmMetadata, pool: IPagePool, instanceCount = 1) {
     this.meta = meta;
     this.pool = pool;
     this.totalNetworkBytes = meta.initialBytesDownloaded;
@@ -167,6 +168,7 @@ export class StreamingManager {
       if (l > maxNonRootLod) maxNonRootLod = l;
     }
     this.ghostBypassMaxLod = Math.max(0, maxNonRootLod - 2);
+    void instanceCount;
     // Align spatial subtree patch ID directly with the ghost-bypass activation root (`ghostBypassMaxLod`):
     // finishing all pages of the highest-error foreground patch first activates full LOD 0 in early waves!
     this.pageSubtreeId = new Uint32Array(totalP);
@@ -1089,11 +1091,13 @@ export class StreamingManager {
         rem > 20 &&
         candidates[cursor].lod > 0;
       const isRamp =
+        !this.fastLinkDetected &&
         this.transportMode !== 'range' &&
         this.activeBatches.size === 1 &&
         rem > 36 &&
         candidates[cursor].lod > 0;
       const isRamp2 =
+        !this.fastLinkDetected &&
         this.transportMode !== 'range' &&
         this.activeBatches.size === 2 &&
         this.completedWaveBatches === 0 &&
@@ -1101,7 +1105,7 @@ export class StreamingManager {
         candidates[cursor].lod > 0;
 
       const bulkCap =
-        this.completedWaveBatches >= 2 && rem > 360
+        (this.fastLinkDetected && rem > 160) || (this.completedWaveBatches >= 2 && rem > 360)
           ? this.bulkMaxPagesPerBatch
           : this.maxPagesPerBatch;
       const batchLimit =
@@ -1186,6 +1190,12 @@ export class StreamingManager {
           this.meta.header.aabbExtent,
           batch.controller.signal,
           () => {
+            const fetchDurMs = performance.now() - batch.startedAt;
+            if (batch.pageIds.length >= 10 && fetchDurMs < 24) {
+              this.fastLinkDetected = true;
+            } else if (fetchDurMs > 55) {
+              this.fastLinkDetected = false;
+            }
             this.completedWaveBatches++;
             this.releaseNetworkSlot(batch);
             if (!this.destroyed && this.pageDemandPriorities.size > 0) {
@@ -1286,6 +1296,7 @@ export class StreamingManager {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
+    this.fastLinkDetected = false;
     this.inFlightPages.clear();
     this.pageDemandPriorities.clear();
     this.lastKnownPriorities.fill(0);
@@ -1360,6 +1371,7 @@ export class StreamingManager {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
+    this.fastLinkDetected = false;
     this.inFlightPages.clear();
     this.readyToInstall.clear();
   }

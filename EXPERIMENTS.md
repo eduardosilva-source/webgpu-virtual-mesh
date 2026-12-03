@@ -8,23 +8,24 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 
 ---
 
-## 1. Overnight Multi-Axis Pareto Summary (Baseline `d646a55` → Cycle 43 `4c808f2`)
+## 1. Multi-Axis Pareto Summary (Baseline `d646a55` → Cycle 49)
 
-| Axis | Metric | Baseline (`d646a55`) | Cycle 43 (`4c808f2`) | Gain |
+| Axis | Metric | Baseline (`d646a55`) | Cycle 49 | Gain |
 | :--- | :--- | ---: | ---: | ---: |
-| **Steady FPS (`1440×840`)** | 6-View Steady Avg GPU (`bench:perf`) | `10.421 ms` (`96.0 FPS`) | **`2.306–2.330 ms` (`429–434 FPS`)** | **4.5× faster** |
-| **Flight FPS (`1440×840`)** | 3-World Live Flight GPU p50/p95 | `8.79 / 12.12 ms` (`115.1 FPS`) | **`1.99–2.03 / 3.31–3.37 ms` (`471–472 FPS`)** | **4.1× faster** |
-| **Hitches & Frame Skips** | rAF Hitches `>40ms / >60ms` | `23 / 1` | **`0 / 0`** (`p95 34.0 ms`) | **Eliminated** |
-| **CPU Usage** | Flight Main-Thread CPU p95 / Max | `12.5 / 53.3 ms` | **`2.10 / 2.7–3.3 ms`** (`-53%` feedback JS) | **6×–16× lower** |
+| **Steady FPS (`1440×840`)** | 6-View Steady Avg GPU (`bench:perf`) | `10.421 ms` (`96.0 FPS`) | **`1.566 ms` (`638.4 FPS`)** | **6.65× faster** |
+| **Flight FPS (`1440×840`)** | 3-World Live Flight GPU p50/p95 | `8.79 / 12.12 ms` (`115.1 FPS`) | **`1.53 / 3.23 ms` (`578.5 FPS`)** | **5.03× faster** |
+| **Hitches & Frame Skips** | rAF Hitches `>40ms / >60ms` | `23 / 1` | **`0 / 0`** (`p95 34.1 ms`) | **Eliminated** |
+| **CPU Usage** | Flight Main-Thread CPU p50/p95/Max | `— / 12.5 / 53.3 ms` | **`1.47 / 2.53 / 4.4 ms`** | **5×–12× lower** |
 | **Perceptual Quality** | Studio Avg PSNR / SSIM / Cracks | `39.07 dB` / `0.9884` / `0` | **`40.44 dB` / `0.98965` / `0 px`** | **+1.37 dB, 0 cracks** |
-| **Wire & Convergence** | Studio Wire / Avg Conv (`bench`) | `11.10 MB` / `249.5 ms` | **`9.73 MB` / `188–193 ms`** | **-12% wire, -23% conv** |
+| **Studio Wire / Bus / GPU** | Studio Wire / Steady Bus / Warmed GPU | `11.10 MB` / `656 B/f` / `0.588 ms` | **`8.60 MB` / `560 B/f` / `0.196 ms`** | **-22.5% wire, -14.6% bus, 3× GPU** |
+| **4G Multi-World Convergence** | S4 / S5 / S6 Fast-4G Avg Conv | `1,285 / 985 / 1,213 ms` | **`871 / 689 / 762 ms`** | **-30% to -37% faster** |
 | **Multi-World Streaming** | S1–S6 Drops / Waste | S5 `35`, S6 `17`, Flight `112` | **`0` drops / `1.00×` waste (6/6)** | **100% zero-drop** |
-| **4G Flight Smoothness** | S2 Flight Avg Fallbacks / GPU | `3,539` / `7.58 ms` | **`908` / `2.25 ms`** | **-74% FB, 3.37× GPU** |
+| **4G Flight Smoothness** | S2 Flight Avg Fallbacks / GPU | `3,539` / `7.58 ms` | **`716` / `1.85 ms`** | **-80% FB, 4.10× GPU** |
 | **Library Architecture** | Demo/World Refs in `src/engine/` | Coupled (`canyon-renderer.ts`) | **`0` refs (100% generic library)** | **Fully decoupled** |
 
 ---
 
-## 2. Multi-World GPU FPS, CPU & Hitch Trajectory (`npm run bench:perf`, Cycles 18–43)
+## 2. Multi-World GPU FPS, CPU & Hitch Trajectory (`npm run bench:perf`, Cycles 18–49)
 
 | Cycle | Commit | Key Optimization | Steady GPU (FPS) | Flight GPU p50/p95 (GPU-FPS) | CPU p95/Max | Hitches >40/60 | Flight Drops | Verdict |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -53,11 +54,17 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 | **40** | `07da0eb` | GPU instance Hi-Z, LOD-prefix cull, unified `firstVertex`, 4×4 Hi-Z | `2.524 ms` (396.2) | `2.29 / 3.60 ms` (431.5) | `1.90 / 2.9 ms` | **`0 / 0`** | **`0`** | **KEEP** |
 | **41** | `3c12466` | **Zero-drop S1–S6**, Hi-Z warmup guard, smooth-flight Hi-Z | `2.544 ms` (393.1) | `2.16 / 3.58 ms` (439.8) | `2.17 / 3.0 ms` | **`0 / 0`** | **`0`** | **KEEP** |
 | **42** | `b66c187` | Pre-cached 32B headers, front-to-back insts, 4-bucket, 3-word decode | **`2.306 ms` (433.7)** | **`1.99 / 3.31 ms` (472.4)** | `2.10 / 2.7 ms` | **`0 / 0`** | **`0`** | **KEEP** |
-| **43** | `4c808f2` | Zero-GC O(1) streaming/eviction CPU (`-53%` feedback, `-52%` victim) | **`2.330 ms` (429.1)** | **`2.03 / 3.37 ms` (470.9)** | `2.10 / 3.3 ms` | **`0 / 0`** | **`0`** | **KEEP (FINAL)** |
+| **43** | `4c808f2` | Zero-GC O(1) streaming/eviction CPU (`-53%` feedback, `-52%` victim) | `2.330 ms` (429.1) | `2.03 / 3.37 ms` (470.9) | `2.10 / 3.3 ms` | **`0 / 0`** | **`0`** | **KEEP** |
+| **44** | `0790e58` | Pipelined decode/fetch overlap, bottom-up stale subtree peel & slow-start | `2.320 ms` (431.0) | `2.01 / 3.35 ms` (473.2) | `2.05 / 3.1 ms` | **`0 / 0`** | **`0`** | **KEEP** |
+| **45** | `073a974` | Compute per-triangle culling (`vis_tri_cull`), 1-draw VisBuffer, 2-mip XeGTAO | `1.701 ms` (588.0) | `1.62 / 3.12 ms` (551.0) | `1.95 / 2.8 ms` | **`0 / 0`** | **`0`** | **KEEP** |
+| **46** | `6f00f32` | Zero-GC TypedArray streaming/arena CPU & stationary burst flush | `1.690 ms` (591.7) | `1.60 / 3.08 ms` (555.4) | **`1.63 / 2.2 ms`** | **`0 / 0`** | **`0`** | **KEEP** |
+| **47** | `d8dc889` | GPU-packed NorArm, specialized VisResolve, 20B Hot Meta, SGPR tri-cull | `1.570 ms` (637.0) | `1.51 / 2.95 ms` (583.0) | `1.70 / 2.6 ms` | **`0 / 0`** | **`0`** | **KEEP** |
+| **48** | `517d9cc` | Watertight 2-bit Ghost-Ancestor DAG bypass, subtree streaming, N-way tail | `1.591 ms` (628.5) | `1.58 / 3.18 ms` (565.9) | `2.33 / 3.4 ms` | **`0 / 0`** | **`0`** | **KEEP** |
+| **49** | *(HEAD)* | Per-inst bypass isolation, 4-word bitmask tri-cull, Studio specialized PBR | **`1.566 ms` (638.4)** | **`1.53 / 3.23 ms` (578.5)** | `2.53 / 4.4 ms` | **`0 / 0`** | **`0`** | **KEEP (FINAL)** |
 
 ---
 
-## 3. Studio Ground-Truth Perceptual Trajectory (`npm run bench`, Cycles 0–43)
+## 3. Studio Ground-Truth Perceptual Trajectory (`npm run bench`, Cycles 0–49)
 
 | Cycle | Label | Avg PSNR (dB) | Masked PSNR | Avg SSIM | Cracks | Active Tris | VRAM (MB) | Wire (MB) | Avg GPU (ms) | Speedup | Steady Bus | Avg Conv | Verdict |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -71,11 +78,13 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 | **39** | `cycle39-vmz6-codec` (`VMZ6` `K=160`) | **40.44** | **37.58** | **0.98965** | **0** | 15.58% | 15.85 | 10.09 | 0.492 | 4.65× | **656** | 194.2 ms | **KEEP** |
 | **40** | `cycle40c-inst-hiz-cull` (4×4 Hi-Z) | **40.44** | **37.58** | **0.98965** | **0** | **14.90%** | **15.24** | **9.73** | 0.484 | 4.66× | **656** | 193.0 ms | **KEEP** |
 | **41** | `cycle41-zero-drop-stream` | **40.44** | **37.58** | **0.98965** | **0** | **14.90%** | **15.24** | **9.73** | 0.484 | 4.66× | **656** | **188.3 ms** | **KEEP** |
-| **43** | `cycle43-zerogc-topo-cpu` | **40.44** | **37.58** | **0.98965** | **0** | **14.90%** | **15.24** | **9.73** | **0.414** | **5.29×** | **656** | 193.0 ms | **KEEP (FINAL)** |
+| **43** | `cycle43-zerogc-topo-cpu` | **40.44** | **37.58** | **0.98965** | **0** | **14.90%** | 15.24 | 9.73 | 0.414 | 5.29× | 656 | 193.0 ms | **KEEP** |
+| **48** | `cycle48-ghost-dag-bypass` | **40.44** | **37.58** | **0.98965** | **0** | **14.90%** | **13.46** | **8.53** | 0.556 | 3.80× | 656 | **179.3 ms** | **KEEP** |
+| **49** | `cycle49-studio-gpu-s4-peel` | **40.44** | **37.58** | **0.98965** | **0** | **14.90%** | 13.58 | 8.60 | **0.389** (`0.196` steady) | **4.45×** | **560** | 185.7 ms | **KEEP (FINAL)** |
 
 ---
 
-## 4. Multi-World Streaming Stability & Wire Trajectory (`npm run bench:stream`, Cycles 8–43)
+## 4. Multi-World Streaming Stability & Wire Trajectory (`npm run bench:stream`, Cycles 8–49)
 
 | Cycle | Label | S1 Avg Conv | S1 Wire (Drop) | S2 4G Flight Wire (Drop / AvgFB / GPU) | S3 Tight 32MB Wire (Drop / Waste) | S4 Citadel 16MB 4G (Wire / Drop) | S5 Fjord 56MB 4G (Wire / Conv / Drop) | S6 Cloister 36MB 4G (Wire / Conv / Drop) | Val Errs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -86,11 +95,13 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 | **39** | `cycle39-vmz6-codec` | **250 ms** | 17.22 MB (0) | 21.26 MB (0 / 2,904 / 3.75 ms) | 17.26 MB (0 / 1.00×) | **19.04 MB** (6) | 47.59 MB / 977 ms (22) | 36.64 MB / 1,233 ms (9) | 0 |
 | **41** | `cycle41-zero-drop-stream` | 253 ms | **16.61 MB** (**0**) | **21.18 MB** (**0** / **899** / 2.39 ms) | **16.49 MB** (**0** / **1.00×**) | 20.20 MB (**0**) | **46.98 MB** / 952 ms (**0**) | 36.10 MB / **1,143 ms** (**0**) | **0** |
 | **42** | `cycle42-gpu-vis-resolve` | 254 ms | **16.61 MB** (**0**) | 21.19 MB (**0** / 908 / 2.27 ms) | **16.49 MB** (**0** / **1.00×**) | 20.15 MB (**0**) | 47.00 MB / **947 ms** (**0**) | **36.07 MB** / 1,156 ms (**0**) | **0** |
-| **43** | `cycle43-zerogc-topo-cpu` | 261 ms | **16.61 MB** (**0**) | **21.18 MB** (**0** / 908 / **2.25 ms**) | **16.49 MB** (**0** / **1.00×**) | 20.25 MB (**0**) | **46.98 MB** / 955 ms (**0**) | 36.13 MB / 1,148 ms (**0**) | **0** |
+| **43** | `cycle43-zerogc-topo-cpu` | 261 ms | 16.61 MB (**0**) | 21.18 MB (**0** / 908 / 2.25 ms) | 16.49 MB (**0** / **1.00×**) | 20.25 MB (**0**) | 46.98 MB / 955 ms (**0**) | 36.13 MB / 1,148 ms (**0**) | **0** |
+| **48** | `cycle48-ghost-dag-bypass` | **253 ms** | 15.19 MB (**0**) | 20.38 MB (**0** / **696** / 1.87 ms) | 15.54 MB (**0** / **1.00×**) | 19.24 MB / 975 ms (**0**) | 35.87 MB / 692 ms (**0**) | **37.18 MB** / 775 ms (**0**) | **0** |
+| **49** | `cycle49-studio-gpu-s4-peel` | 260 ms | **15.18 MB** (**0**) | **20.37 MB** (**0** / 716 / **1.85 ms**) | **15.48 MB** (**0** / **1.00×**) | **18.93 MB / 871 ms** (**0**) | **35.53 MB / 689 ms** (**0**) | 37.30 MB / **762 ms** (**0**) | **0** |
 
 ---
 
-## 5. Detailed Cycle Highlights (Cycles 19–43)
+## 5. Detailed Cycle Highlights (Cycles 19–49)
 
 - **Cycles 19–22 (Hardware VisBuffer, Zero-Hitch Eviction & Indirect Buckets):**
   - Replaced redundant Pre-Z + full forward shading with a single-pass **`r32uint` Hardware Visibility Buffer + deferred screen-tile resolve** (`10.42 → 4.30 ms`), built O(1) amortized batch eviction + 4 MB coalesced staging + global frame install pacing (`53.3 → 4.5 ms` max CPU, **`23/1 → 0/0` hitches**), and added GPU-precomputed `instMvpNorm` + 3-bucket `drawIndirect` (`4.36 → 3.52 ms`, `284 FPS`).
@@ -115,3 +126,12 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 - **Cycle 43 (`4c808f2`) — Zero-GC O(1) Streaming & Eviction CPU Engine:**
   - Replaced recursive DAG ancestor re-walks with a single-pass O(V+E) flat-array topological sweep (`dagTopoOrder`), replaced per-frame `Set` hashing with `Uint32Array` generation stamps and native V8 `Float64Array.sort()` on exact 48-bit packed `(prio, lod, pageId)` keys, split `SharedGpuPageArena` span admission into O(1) exact-4-block + `>4`-block spans built once/frame via two-phase feedback, embedded victim fields directly on `ResidentEntry` with lazy Step 3/4 sorting, and coalesced contiguous staging copies.
   - Result: Over 120 tight-pool Fjord flight frames, **`onGpuFeedback` CPU dropped `-52.7%` (`198.4 → 93.9 ms`)**, **`buildVictimBatch` dropped `-51.8%` (`29.9 → 14.4 ms`)**, total main-thread JS CPU dropped **`-33.4%` (`-0.93 ms/frame`)**, Studio GPU hit `0.414 ms` (`5.29×` vs ref), S2 flight GPU hit `2.25 ms`, with **`0` drops and `1.00×` waste across all S1–S6**.
+- **Cycles 44–47 (`0790e58` → `d8dc889`) — Pipelined Decode, GPU Per-Triangle Culling, Single-Draw VisBuffer & Specialized Resolve:**
+  - Overlapped network fetch with off-thread worker decoding (`onFetched` slot release), added bottom-up stale subtree peel & progressive slow-start (`14→28→48→72`), moved per-triangle frustum/backface/subpixel/Hi-Z culling into compute (`vis_tri_cull.wgsl`) feeding ONE unified VisBuffer `drawIndirect`, upgraded to 2-mip XeGTAO, GPU-packed `NorArm` textures, 20B/24B hot/cold `ClusterMeta`, and specialized `fs_vis_tile` pipelines — pushing steady Worlds FPS from **`429 → 637 FPS`** and flight GPU-FPS from **`471 → 583 GPU-FPS`**, with `0/0` hitches and `0` drops.
+- **Cycle 48 (`517d9cc`) — Watertight 2-Bit Ghost-Ancestor DAG Bypass & Subtree-Coherent Streaming:**
+  - Built [`src/engine/dag-residency.ts`](src/engine/dag-residency.ts) packing 2-bit `(groupReady, groupForceRefine)` per group directly into existing `pageTableBuffer`, skipping 20–34% of un-drawn intermediate ancestor downloads/VRAM while preserving 100% watertight zero-crack cuts across every install, rollback, and eviction (with `hotBypassStamp` sibling protection). Added subtree-coherent `lod <= 2` scheduling, N-way byte-balanced tail work-stealing, HTTP/1.1 pipeline pre-queueing, and multithreaded `zstd` (`ZSTD_c_nbWorkers=2`).
+  - Result: **S5 Fjord 4G `-22.9%` wire (`46.53 → 35.87 MB`) & `-19.7%` conv (`862 → 692 ms`)**, **S6 Cloister 36MB 4G `-25.4%` conv (`1,039 → 775 ms`, `EndFB -97.9%`)**, **S1 wire `-17.0%` (`18.30 → 15.19 MB`)**, **S4 conv `-86 ms`**, Studio wire `9.73 → 8.53 MB`, all with **`0` drops and `1.00×` waste**.
+- **Cycle 49 — Tight-Pool Single-Wave Peel, Per-Instance Cut-Level Bypass Isolation, Lock-Free Tri-Cull & Specialized Studio GPU Pipeline:**
+  - Enabled bottom-up same-camera stale parent peel + tight-pool micro-trickle cushion in [`gpu-pool.ts`](src/engine/gpu-pool.ts) and RTT-adaptive fast-link wave ramp in [`streaming-manager.ts`](src/engine/streaming-manager.ts) / [`multi-stream.ts`](src/engine/multi-stream.ts) (**S4 conv `975 → 871 ms` (`-10.7%`), wire `19.24 → 18.93 MB`, `PSNR@250 +0.3 dB`; S1 `@300ms` `+7.0 dB` on `sanctum_entry`; S5 `689 ms / 35.53 MB`; S6 `762 ms`**).
+  - Added exact **Per-Instance Cut-Level Bypass Isolation** (`bypassCountByLod`, `lodCutoffsMinLodBefore`, bit-15 `visInstMaxWgX` flag) so distant/shadow instances above `maxBypassedLod` skip `forceMinWgX` & `isForceRefine`, replaced 128-way LDS `atomicAdd` in [`vis_tri_cull.wgsl`](src/engine/shaders/vis_tri_cull.wgsl) with a 4-word lock-free bitmask ballot + single-atomic `finalize_tri_cull`, and deferred cold `ClusterMeta` reads + reused `lCam` in `cull_scene` (**Worlds steady `638.4 FPS` / `1.566 ms` all-time record; flight `578.5 GPU-FPS` at `106.70 MB` wire, `0/0` hitches, `0` drops**).
+  - Overhauled Studio GPU pipeline ([`renderer.ts`](src/engine/renderer.ts), [`cull_select.wgsl`](src/engine/shaders/cull_select.wgsl), [`render_mesh.wgsl`](src/engine/shaders/render_mesh.wgsl)) with 24B/56B hot/cold `ClusterMeta`, pre-cached 24B `VisibleCluster` headers, 4-bucket `firstVertex` `drawIndirect`, dedicated 7-interpolant `vs_main_shaded`/`fs_main_shaded` PBR pipeline, stationary-steady idempotent Hi-Z cache, and dead-matrix removal (**Studio GPU `-30%` cold / `-38.4%` warmed steady at `0.196 ms` = `5,102 FPS`, steady bus `656 → 560 B/f` (`-14.6%`), bit-exact `40.44 dB` / `0.98965` SSIM / `0` cracks**).

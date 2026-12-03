@@ -31,6 +31,7 @@ export class DagResidencyState {
   readonly groupForceRefineChildren: Uint32Array;
   readonly groupPageIds: Uint32Array;
   readonly forceRefineCountByLod = new Int32Array(32);
+  readonly bypassCountByLod = new Int32Array(32);
 
   activeBypassCount = 0;
 
@@ -159,6 +160,7 @@ export class DagResidencyState {
       if (this.groupBypassed[gid]) {
         this.groupBypassed[gid] = 0;
         this.activeBypassCount--;
+        this.bypassCountByLod[this.meta.groups[gid].lodLevel & 31]--;
         this.deferredBypassGroups.add(gid);
         const ch = this.meta.groups[gid].childGroups;
         for (let k = 0; k < ch.length; k++) {
@@ -223,6 +225,7 @@ export class DagResidencyState {
         if (this.groupBypassed[g]) {
           this.groupBypassed[g] = 0;
           this.activeBypassCount--;
+          this.bypassCountByLod[groups[g].lodLevel & 31]--;
           const ch = groups[g].childGroups;
           for (let k = 0; k < ch.length; k++) {
             this.decBypassedParent(ch[k]);
@@ -298,6 +301,7 @@ export class DagResidencyState {
       this.deferredBypassGroups.delete(gid);
       if (isBypass) {
         this.activeBypassCount++;
+        this.bypassCountByLod[g.lodLevel & 31]++;
         newlyBypassed.push(gid);
         for (let k = 0; k < g.childGroups.length; k++) {
           this.incBypassedParent(g.childGroups[k]);
@@ -404,6 +408,7 @@ export class DagResidencyState {
     this.groupBypassedParents.fill(0);
     this.groupForceRefineChildren.fill(0);
     this.forceRefineCountByLod.fill(0);
+    this.bypassCountByLod.fill(0);
     this.groupBitWords.fill(0);
     this.dirtyBitWordMark.fill(0);
     this.dirtyBitWordIds.length = 0;
@@ -505,6 +510,14 @@ export class DagResidencyState {
       if (this.forceRefineCountByLod[l] > 0) return l;
     }
     return 31;
+  }
+
+  getMaxBypassedLod(): number {
+    if (this.activeBypassCount === 0) return -1;
+    for (let l = 31; l >= 0; l--) {
+      if (this.bypassCountByLod[l] > 0) return l;
+    }
+    return -1;
   }
 
   clearDirtyBitWords(): void {

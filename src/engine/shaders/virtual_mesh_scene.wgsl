@@ -469,7 +469,9 @@ fn cull_scene(
     let hizWord = allCtrl.groups[groupIdx].instHizMask[visSlot >> 5u];
     if (((hizWord >> (visSlot & 31u)) & 1u) == 0u) { return; }
   }
-  if (wid.x >= getVisibleInstMaxWgX(visSlot)) { return; }
+  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
+  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
+  if (wid.x >= instMaxWgX) { return; }
 
   let instIdx = getVisibleInstIdx(visSlot);
   let flags = u.params0.z;
@@ -493,18 +495,22 @@ fn cull_scene(
   let lodAndGroup = clustersRaw[hotBase + 5u];
   let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
   let ownLod = lodAndGroup & 0xFFu;
-  let hasBypass = (flags & 256u) != 0u;
+  let hasBypass = ((flags & 256u) != 0u) && (u.visInstMeta.y == 0u || (rawMaxWgX & 0x8000u) != 0u);
+  let isUniformScale = instances[instIdx].instInfo.z > 0.5;
+  var lCam = vec3<f32>(0.0);
+  if (isUniformScale) {
+    let invSc2 = 1.0 / (sc * sc);
+    let camD = cullCamPos - model[3].xyz;
+    lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
+  }
   let parentSphere = vec4<f32>(psX, psY, psZ, psW);
   var parentErrPx: f32;
   if (parentErrRaw > 1e20) {
     parentErrPx = 1e20;
   } else if (parentErrRaw < 0.0) {
     parentErrPx = 0.0;
-  } else if (instances[instIdx].instInfo.z > 0.5) {
+  } else if (isUniformScale) {
     // Exact similarity transform (uniform scale, including reflections): ||M*p - E|| == sc * ||p - M^-1*E|| -> 0 mat4x4 muls!
-    let invSc2 = 1.0 / (sc * sc);
-    let camD = cullCamPos - model[3].xyz;
-    let lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
     let dist = max(length(parentSphere.xyz - lCam) - psW, 0.08 / sc);
     parentErrPx = (parentErrRaw * projScale) / dist;
   } else {
@@ -515,30 +521,10 @@ fn cull_scene(
     if (!hasBypass || !isForceRefine(ownGroupId)) { return; }
   }
 
+  // Defer Cold 56B loads: check page residency & ghost-bypass FIRST (only 1 word load!),
+  // then own-error cut using wave-uniform lCam BEFORE loading cullSphere/cone/offsets!
   let coldBase = totalClusters * 6u + cid * 14u;
-  var cl: ClusterMeta;
-  cl.cullSphere = vec4<f32>(
-    bitcast<f32>(clustersRaw[coldBase + 0u]),
-    bitcast<f32>(clustersRaw[coldBase + 1u]),
-    bitcast<f32>(clustersRaw[coldBase + 2u]),
-    bitcast<f32>(clustersRaw[coldBase + 3u])
-  );
-  cl.ownSphere = vec4<f32>(
-    bitcast<f32>(clustersRaw[coldBase + 4u]),
-    bitcast<f32>(clustersRaw[coldBase + 5u]),
-    bitcast<f32>(clustersRaw[coldBase + 6u]),
-    bitcast<f32>(clustersRaw[coldBase + 7u])
-  );
-  cl.parentSphere = parentSphere;
-  cl.ownError = bitcast<f32>(clustersRaw[coldBase + 8u]);
-  cl.parentError = parentErrRaw;
-  cl.normalConePacked = clustersRaw[coldBase + 9u];
-  cl.pageAndChildPage = clustersRaw[coldBase + 10u];
-  cl.childGroupId = clustersRaw[coldBase + 11u];
-  cl.clusterDataOff = clustersRaw[coldBase + 12u];
-  cl.vertCountTriCnt = clustersRaw[coldBase + 13u];
-  cl.lodAndGroup = lodAndGroup;
-  let pageId = cl.pageAndChildPage & 0xFFFFu;
+  let pageId = clustersRaw[coldBase + 10u] & 0xFFFFu;
   let slot = pageTable[pageId];
   let ownGrpReady = isGroupReady(ownGroupId);
   if (slot == PAGE_NOT_RESIDENT && ownGrpReady) {
@@ -551,28 +537,54 @@ fn cull_scene(
   // (avoids f=1 requesting 300+ intermediate ancestor pages that ghost-bypass skips 10ms later on f=2!)
   if (!isReady && (isShadow || waitingHizWarmup)) { return; }
 
-  let wOwnSphere = transformSphereMat(cl.ownSphere, model, sc);
-  let ownErr = select(cl.ownError * sc, -1.0, cl.ownError < 0.0);
-  let ownErrPx = projectError(ownErr, wOwnSphere, cullCamPos, projScale);
-  let wantsFiner = (cl.childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(cl.childGroupId)));
+  let childGroupId = clustersRaw[coldBase + 11u];
+  let ownErrRaw = bitcast<f32>(clustersRaw[coldBase + 8u]);
+  var ownErrPx: f32;
+  if (ownErrRaw < 0.0) {
+    ownErrPx = 0.0;
+  } else if (ownErrRaw > 1e20) {
+    ownErrPx = 1e20;
+  } else {
+    let ownSphere = vec4<f32>(
+      bitcast<f32>(clustersRaw[coldBase + 4u]),
+      bitcast<f32>(clustersRaw[coldBase + 5u]),
+      bitcast<f32>(clustersRaw[coldBase + 6u]),
+      bitcast<f32>(clustersRaw[coldBase + 7u])
+    );
+    if (isUniformScale) {
+      let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
+      ownErrPx = (ownErrRaw * projScale) / dist;
+    } else {
+      let wOwnSphere = transformSphereMat(ownSphere, model, sc);
+      ownErrPx = projectError(ownErrRaw * sc, wOwnSphere, cullCamPos, projScale);
+    }
+  }
+  let wantsFiner = (childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(childGroupId)));
 
   var isFallback = false;
   if (isReady) {
     if (wantsFiner) {
-      if (isGroupReady(cl.childGroupId)) { return; }
+      if (isGroupReady(childGroupId)) { return; }
       isFallback = true;
     }
   } else {
     if (wantsFiner) { return; }
   }
 
+  let cullSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[coldBase + 0u]),
+    bitcast<f32>(clustersRaw[coldBase + 1u]),
+    bitcast<f32>(clustersRaw[coldBase + 2u]),
+    bitcast<f32>(clustersRaw[coldBase + 3u])
+  );
   let recordStats = isReady && !isShadow && ((flags & 128u) != 0u);
-  let wCullSphere = transformSphereMat(cl.cullSphere, model, sc);
+  let wCullSphere = transformSphereMat(cullSphere, model, sc);
   if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
     if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].frustumCulled, 1u); }
     return;
   }
-  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledLocal(cl.cullSphere, cl.normalConePacked, instIdx, model[3].xyz, cullCamPos)) {
+  let normalConePacked = clustersRaw[coldBase + 9u];
+  if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, instIdx, model[3].xyz, cullCamPos)) {
     if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].backfaceCulled, 1u); }
     return;
   }
@@ -596,17 +608,19 @@ fn cull_scene(
     if (pageLastUsed[pageId] != curF) {
       pageLastUsed[pageId] = curF;
     }
-    if (isFallback && cl.childGroupId != INVALID_GROUP && !waitingHizWarmup) {
+    if (isFallback && childGroupId != INVALID_GROUP && !waitingHizWarmup) {
       let prio = u32(clamp(ownErrPx * 1024.0, 1.0, 268435455.0));
-      let prev = atomicMax(&groupRequests[cl.childGroupId], prio);
+      let prev = atomicMax(&groupRequests[childGroupId], prio);
       if (prev == 0u) {
         atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u);
       }
     }
   }
 
-  let vertCnt = cl.vertCountTriCnt & 0xFFFFu;
-  let triCnt = (cl.vertCountTriCnt >> 16u) & 0x7FFFu;
+  let clusterDataOff = clustersRaw[coldBase + 12u];
+  let vertCountTriCnt = clustersRaw[coldBase + 13u];
+  let vertCnt = vertCountTriCnt & 0xFFFFu;
+  let triCnt = (vertCountTriCnt >> 16u) & 0x7FFFu;
   let maxVis = u.params0.w;
   var visIdx = maxVis;
 
@@ -643,7 +657,7 @@ fn cull_scene(
     // Pre-cache cluster bitstream header ONCE per visible cluster -> eliminates 4 rPagePool loads
     // and 1 full dependent memory latency hop across tri_cull_scene, vs_scene_vis, and fs_vis_tile!
     let pageStrideWords = bitcast<u32>(u.aabbMinAndPageStride.w);
-    let clusterBaseWord = slot * pageStrideWords + cl.clusterDataOff;
+    let clusterBaseWord = slot * pageStrideWords + clusterDataOff;
     let hasUvs = (u.params1.w & 1u) != 0u;
     let h0 = cPagePool[clusterBaseWord + 0u];
     let h1 = cPagePool[clusterBaseWord + 1u];

@@ -98,7 +98,7 @@ export class GpuPagePool implements IPagePool {
   readonly groupBitWords: Uint32Array;
 
   private freeSlots: number[] = [];
-  private residentPageCount = 0;
+  residentPageCount = 0;
   private residentGeometryBytes = 0;
   private totalEvictions = 0;
   private totalInstalls = 0;
@@ -351,9 +351,9 @@ export class GpuPagePool implements IPagePool {
           peelState[pid] = 1;
           peelQueue.push(pid);
           touchedStalePages.push(pid);
-        } else if (fromPrevCam && this.meta.pages[pid].lodLevel <= 2) {
-          // Peel localized stale parent subtrees (LOD 1..2) left over from a PREVIOUS camera viewpoint
-          // in 1 wave while preserving coarse LOD >= 3 revisit cache & guaranteeing 0 drops!
+        } else if (this.meta.pages[pid].lodLevel <= 2) {
+          // Peel localized stale parent subtrees (LOD 1..2) in 1 wave (both prev-cam and occluded same-cam)
+          // while preserving coarse LOD >= 3 revisit cache & guaranteeing 0 drops!
           peelState[pid] = 2;
           hasStaleParent = true;
           touchedStalePages.push(pid);
@@ -424,8 +424,8 @@ export class GpuPagePool implements IPagePool {
     peelQueue.length = 0;
 
     // Reserve capacity already spoken for by in-flight / ready-to-install pages
-    // (plus small safety cushion when evicting at full cap so mid-flight disocclusions never drop!)
-    const capMargin = freeBudget === 0 ? (staleEvictable > 16 ? 8 : staleEvictable > 4 ? 2 : 0) : 0;
+    // (plus safety cushion at full cap so mid-flight disocclusions never drop & 1-4pg micro-trickles settle cleanly!)
+    const capMargin = freeBudget === 0 ? (staleEvictable > 16 ? 8 : 4) : 0;
     let remCommitted = alreadyCommittedCount + capMargin;
     const usedFree = Math.min(freeBudget, remCommitted);
     freeBudget -= usedFree;
