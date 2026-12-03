@@ -329,7 +329,6 @@ export class GpuPagePool implements IPagePool {
       if (pid < 0) continue;
       if (this.pinned[pid]) continue;
       if (protectedResidentPages?.has(pid)) continue;
-      if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
 
       const loadAge = currentFrame > this.pageLoadFrame[pid] ? currentFrame - this.pageLoadFrame[pid] : 0;
       const lastUsed = this.pageLastUsedFrame[pid];
@@ -345,6 +344,7 @@ export class GpuPagePool implements IPagePool {
       if (!fromPrevCam && !this.dag.hasAnyReadyGroup(pid)) continue;
       if (fromPrevCam ? age >= 4 : age >= 5) {
         if (evictNow) {
+          if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
           // StreamingManager already protects direct parent pages of all in-flight/ready pages,
           // so any non-protected evictNow stale page is 100% safe to reclaim in parallel (eliminates 9-hop tail trickles!)
           staleEvictable++;
@@ -352,6 +352,7 @@ export class GpuPagePool implements IPagePool {
           peelQueue.push(pid);
           touchedStalePages.push(pid);
         } else if (this.meta.pages[pid].lodLevel <= 2) {
+          if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
           // Peel localized stale parent subtrees (LOD 1..2) in 1 wave (both prev-cam and occluded same-cam)
           // while preserving coarse LOD >= 3 revisit cache & guaranteeing 0 drops!
           peelState[pid] = 2;
@@ -359,6 +360,7 @@ export class GpuPagePool implements IPagePool {
           touchedStalePages.push(pid);
         }
       } else if (evictNow && !admitSettled && loadAge >= 9 && this.meta.pages[pid].lodLevel === 0) {
+        if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
         activeEvictablePrios.push(this.pagePriority[pid]);
       }
     }

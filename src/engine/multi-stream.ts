@@ -10,16 +10,6 @@ interface CoordinatedMember {
   streaming: StreamingManager;
 }
 
-interface GlobalCandidate {
-  member: CoordinatedMember;
-  pageId: number;
-  lod: number;
-  prio: number;
-  subtreeId: number;
-  subtreePrio: number;
-  tier: number; // 0 = coarse (lod >= 3), 1 = fine/medium subtree-coherent (lod <= 2)
-}
-
 interface ActiveGlobalBatch {
   id: number;
   items: Array<{ member: CoordinatedMember; pageIds: number[] }>;
@@ -39,6 +29,7 @@ interface ActiveGlobalBatch {
  */
 export class MultiAssetStreamCoordinator {
   private members = new Map<string, CoordinatedMember>();
+  private memberList: CoordinatedMember[] = [];
   private activeBatches = new Map<number, ActiveGlobalBatch>();
   private activeNetBatches = 0;
   private completedWaveBatches = 0;
@@ -46,6 +37,11 @@ export class MultiAssetStreamCoordinator {
   private nextBatchId = 1;
   private pumpScheduled = false;
   private destroyed = false;
+  // Zero-GC reusable unboxed Float64Array sort buffers (53-bit exact int keys -> 0 objects, 0 BigInt allocs!)
+  private tier0Keys = new Float64Array(4096);
+  private tier1Keys = new Float64Array(16384);
+  private batchEntryMap: Array<{ member: CoordinatedMember; pageIds: number[] } | null> = [];
+  private batchActiveMembers: number[] = [];
 
   maxConcurrentBatches = 6;
   pilotBatchPages = 14;
@@ -59,12 +55,19 @@ export class MultiAssetStreamCoordinator {
   register(assetId: string, streaming: StreamingManager): void {
     const member: CoordinatedMember = { assetId, streaming };
     this.members.set(assetId, member);
+    // Keep memberList sorted alphabetically by assetId so dense memberIdx matches assetId ordering!
+    this.memberList = Array.from(this.members.values()).sort((a, b) =>
+      a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0
+    );
+    this.batchEntryMap = new Array(this.memberList.length).fill(null);
     streaming.setExternalCoordinator(() => this.schedulePump());
   }
 
   clear(): void {
     this.abortAll();
     this.members.clear();
+    this.memberList.length = 0;
+    this.batchEntryMap.length = 0;
   }
 
   private releaseNetworkSlot(batch: ActiveGlobalBatch): void {
@@ -130,104 +133,110 @@ export class MultiAssetStreamCoordinator {
     const maxTotalActive = this.maxConcurrentBatches + 6;
     if (this.activeNetBatches >= this.maxConcurrentBatches + 2 || this.activeBatches.size >= maxTotalActive) return;
 
-    // In explicit HTTP Range mode, delegate single-page Range requests directly in global priority order
-    const allCands: GlobalCandidate[] = [];
-    for (const member of this.members.values()) {
-      const cands = member.streaming.collectPendingCandidates();
-      for (let i = 0; i < cands.length; i++) {
-        const c = cands[i];
-        const tier = c.lod >= 3 ? 0 : 1;
-        allCands.push({
-          member,
-          pageId: c.pageId,
-          lod: c.lod,
-          prio: c.prio,
-          subtreeId: c.subtreeId,
-          subtreePrio: c.subtreePrio,
-          tier,
-        });
-      }
+    // Fast-exit BEFORE collecting/sorting when all 6 primary HTTP slots are full and pipelining isn't eligible!
+    const mList = this.memberList;
+    const mCount = mList.length;
+    if (mCount === 0) return;
+    let totalDemandHint = 0;
+    for (let mi = 0; mi < mCount; mi++) {
+      totalDemandHint += mList[mi].streaming.getPendingDemandHint();
     }
-    if (allCands.length === 0) return;
+    if (totalDemandHint === 0) return;
+    if (
+      this.activeNetBatches >= this.maxConcurrentBatches &&
+      (this.transportMode === 'range' || this.completedWaveBatches < 2 || totalDemandHint <= 160)
+    ) {
+      return;
+    }
 
-    // Global Priority Order:
-    //   1. Coarse ancestor tier (lod >= 3) across ALL assets first (instant zero-pop rough-in & Hi-Z!)
-    //   2. Subtree-coherent fine/medium detail (lod <= 2) sorted by highest foreground hero subtree error:
-    //      completes ghost-bypassed hero patches in early waves -> huge PSNR@120/300ms + tighter zstd compression!
-    allCands.sort((a, b) => {
-      if (a.tier !== b.tier) return a.tier - b.tier;
-      if (a.tier === 0) {
-        if (b.lod !== a.lod) return b.lod - a.lod;
-        if (b.prio !== a.prio) return b.prio - a.prio;
-        return a.pageId - b.pageId;
-      }
-      if (b.subtreePrio !== a.subtreePrio) return b.subtreePrio - a.subtreePrio;
-      if (a.member !== b.member) return a.member.assetId < b.member.assetId ? -1 : 1;
-      if (a.subtreeId !== b.subtreeId) return a.subtreeId - b.subtreeId;
-      if (b.lod !== a.lod) return b.lod - a.lod;
-      if (b.prio !== a.prio) return b.prio - a.prio;
-      return a.pageId - b.pageId;
-    });
+    // Ensure reusable zero-GC Float64Array scratch capacities
+    if (this.tier0Keys.length < totalDemandHint) {
+      this.tier0Keys = new Float64Array(Math.max(totalDemandHint * 2, 4096));
+    }
+    if (this.tier1Keys.length < totalDemandHint) {
+      this.tier1Keys = new Float64Array(Math.max(totalDemandHint * 2, 16384));
+    }
+    const t0Keys = this.tier0Keys;
+    const t1Keys = this.tier1Keys;
+    let t0Count = 0;
+    let t1Count = 0;
+    let remBytes = 0;
+
+    for (let mi = 0; mi < mCount; mi++) {
+      const r = mList[mi].streaming.collectPendingPacked(mi, t0Keys, t0Count, t1Keys, t1Count);
+      t0Count = r.t0;
+      t1Count = r.t1;
+      remBytes += r.remBytes;
+    }
+    const totalCands = t0Count + t1Count;
+    if (totalCands === 0) return;
 
     // Coalesce tiny fine-detail trickles (< 8 pages) while HTTP requests are already in flight:
     // avoids burning 38ms 4G RTTs and poor 1-page zstd ratios; flushes immediately on completion!
     if (
       this.transportMode !== 'range' &&
       this.activeNetBatches > 0 &&
-      allCands.length < 8 &&
-      allCands[0].tier > 0
+      totalCands < 8 &&
+      t0Count === 0
     ) {
       return;
     }
 
-    // Pre-sum remaining encoded byte size for byte-balanced parallel 4G wave scheduling:
-    // eliminates uneven straggler tail batches across the 6 HTTP connections while preserving >= 360 KB
-    // per non-pilot batch for full cross-asset zstd l=3 SoA compression!
-    let remBytes = 0;
-    for (let i = 0; i < allCands.length; i++) {
-      const c = allCands[i];
-      remBytes += c.member.streaming.meta.pages[c.pageId].byteSize;
-    }
+    // Native V8 C++ uint64 sort: zero JS comparator calls, zero object allocs, zero string comparisons!
+    //   1. Tier 0 (coarse lod >= 3) strictly top-down by (lod desc, prio desc, pageId asc)
+    //   2. Tier 1 (fine subtree-coherent lod <= 2) by (subtreePrio desc, assetId asc, subtreeId asc, lod desc, prio desc, pageId asc)
+    if (t0Count > 1) t0Keys.subarray(0, t0Count).sort();
+    if (t1Count > 1) t1Keys.subarray(0, t1Count).sort();
 
     let cursor = 0;
     const initialFreeSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
+    const entryMap = this.batchEntryMap;
+    const activeMembers = this.batchActiveMembers;
     while (
       this.activeNetBatches <
         (this.transportMode !== 'range' &&
         this.completedWaveBatches >= 2 &&
-        allCands.length - cursor > 160
+        totalCands - cursor > 160
           ? this.maxConcurrentBatches + 2
           : this.maxConcurrentBatches) &&
       this.activeBatches.size < maxTotalActive &&
-      cursor < allCands.length
+      cursor < totalCands
     ) {
       if (this.transportMode === 'range') {
-        const c = allCands[cursor++];
-        c.member.streaming.dispatchExternalRangeSingle(c.pageId);
-        // Track lightweight slot via member's own in-flight count
+        let mIdx: number;
+        let pid: number;
+        if (cursor < t0Count) {
+          const k = t0Keys[cursor++];
+          const lo24 = k - Math.floor(k * (1 / 16777216)) * 16777216;
+          mIdx = lo24 & 255;
+          pid = (lo24 >>> 8) & 0xffff;
+        } else {
+          const k = t1Keys[cursor++ - t0Count];
+          const hi20 = Math.floor(k * (1 / 8589934592));
+          mIdx = hi20 & 63;
+          pid = (k - hi20 * 8589934592) & 0xffff;
+        }
+        mList[mIdx].streaming.dispatchExternalRangeSingle(pid);
         if (cursor >= this.maxConcurrentBatches) break;
         continue;
       }
 
-      const rem = allCands.length - cursor;
+      const rem = totalCands - cursor;
       if (this.activeBatches.size === 0) {
         this.completedWaveBatches = 0;
       }
       const isPilot =
         this.activeBatches.size === 0 &&
-        rem > this.pilotBatchPages &&
-        allCands[cursor].tier <= 1;
+        rem > this.pilotBatchPages;
       const isRamp =
         !this.fastLinkDetected &&
         this.activeBatches.size === 1 &&
-        rem > this.rampBatchPages &&
-        allCands[cursor].tier <= 1;
+        rem > this.rampBatchPages;
       const isRamp2 =
         !this.fastLinkDetected &&
         this.activeBatches.size === 2 &&
         this.completedWaveBatches === 0 &&
-        rem > this.ramp2BatchPages &&
-        allCands[cursor].tier <= 1;
+        rem > this.ramp2BatchPages;
       // Progressive slow-start on Wave 1 (14 -> 28 -> 48 -> 72) for instant early pop-in PSNR & Hi-Z refinement,
       // then ramp to 144-page bulk SoA batches on deep Wave 2+ queues (or immediately on fast low-RTT links!),
       // while exact N-way byte-balance eliminates straggler tail waves across all 6 parallel connections!
@@ -254,31 +263,50 @@ export class MultiAssetStreamCoordinator {
         ? Math.max(360 * 1024, Math.ceil(remBytes / divisor))
         : 0x7fffffff;
 
-      const byAsset = new Map<string, { member: CoordinatedMember; pageIds: number[] }>();
+      activeMembers.length = 0;
       let count = 0;
       let batchBytes = 0;
-      while (count < limit && cursor < allCands.length) {
-        const c = allCands[cursor];
-        const pBytes = c.member.streaming.meta.pages[c.pageId].byteSize;
+      while (count < limit && cursor < totalCands) {
+        let mIdx: number;
+        let pid: number;
+        if (cursor < t0Count) {
+          const k = t0Keys[cursor];
+          const lo24 = k - Math.floor(k * (1 / 16777216)) * 16777216;
+          mIdx = lo24 & 255;
+          pid = (lo24 >>> 8) & 0xffff;
+        } else {
+          const k = t1Keys[cursor - t0Count];
+          const hi20 = Math.floor(k * (1 / 8589934592));
+          mIdx = hi20 & 63;
+          pid = (k - hi20 * 8589934592) & 0xffff;
+        }
+        const member = mList[mIdx];
+        const pBytes = member.streaming.pageByteSizeArr[pid];
         if (count >= 24 && batchBytes + pBytes > targetBytes) {
           break;
         }
         cursor++;
         batchBytes += pBytes;
         remBytes -= pBytes;
-        let entry = byAsset.get(c.member.assetId);
-        if (!entry) {
-          entry = { member: c.member, pageIds: [] };
-          byAsset.set(c.member.assetId, entry);
+        let entry = entryMap[mIdx];
+        if (entry === null) {
+          entry = { member, pageIds: [] };
+          entryMap[mIdx] = entry;
+          activeMembers.push(mIdx);
         }
-        entry.pageIds.push(c.pageId);
+        entry.pageIds.push(pid);
         count++;
       }
 
-      const items = Array.from(byAsset.values());
-      for (const it of items) {
+      const items: Array<{ member: CoordinatedMember; pageIds: number[] }> = [];
+      for (let i = 0; i < activeMembers.length; i++) {
+        const mIdx = activeMembers[i];
+        const it = entryMap[mIdx]!;
+        entryMap[mIdx] = null;
         it.member.streaming.markExternalInFlight(it.pageIds);
+        items.push(it);
       }
+      activeMembers.length = 0;
       this.dispatchMultiBatch(items);
     }
   }

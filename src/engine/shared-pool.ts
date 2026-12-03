@@ -442,9 +442,10 @@ export class SharedGpuPageArena {
         const e = this.entries[i];
         if (!e) continue;
         const s = e.slice;
-        if (s.dag.activeBypassCount === 0) continue;
+        const dag = s.dag;
+        if (dag.activeBypassCount === 0 || dag.pageBypassedParents[e.pageId] === 0) continue;
         if (e.pinned || s.isProtected(e.pageId)) {
-          s.dag.markHotPageBypassAncestors(e.pageId);
+          dag.markHotPageBypassAncestors(e.pageId);
           continue;
         }
         const loadFrame = s.pageLoadFrame[e.pageId];
@@ -457,7 +458,7 @@ export class SharedGpuPageArena {
           loadFrame <= this.lastCameraChangeFrame &&
           lastUsed <= this.lastCameraChangeFrame + 1;
         if ((currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) || age < (fromPrevCam ? 2 : 3)) {
-          s.dag.markHotPageBypassAncestors(e.pageId);
+          dag.markHotPageBypassAncestors(e.pageId);
         }
       }
     }
@@ -468,7 +469,6 @@ export class SharedGpuPageArena {
       const s = e.slice;
       if (s.isProtected(e.pageId)) continue;
       if (!s.isPageEvictable(e.pageId)) continue;
-      if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
 
       const loadFrame = s.pageLoadFrame[e.pageId];
       const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
@@ -476,7 +476,6 @@ export class SharedGpuPageArena {
       const refFrame = s.lastFeedbackGpuFrame;
       const lastUsed = s.pageLastUsedFrame[e.pageId];
       const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
-      const prio = s.pagePriority[e.pageId];
       const fromPrevCam =
         this.lastCameraChangeFrame > 0 &&
         loadFrame <= this.lastCameraChangeFrame &&
@@ -486,6 +485,8 @@ export class SharedGpuPageArena {
       if (stale) {
         if (currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) continue;
         if (!fromPrevCam && !s.dag.hasAnyReadyGroup(e.pageId)) continue;
+        if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
+        const prio = s.pagePriority[e.pageId];
         e.candStale = true;
         e.candAge = age;
         e.candPrio = prio;
@@ -505,6 +506,8 @@ export class SharedGpuPageArena {
         }
         bucket.push(e);
       } else if (!this.batchInstallSettled && loadAge >= 8) {
+        if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
+        const prio = s.pagePriority[e.pageId];
         e.candStale = false;
         e.candAge = age;
         e.candPrio = prio;
@@ -937,9 +940,10 @@ export class SharedGpuPageArena {
         const e = this.entries[i];
         if (!e) continue;
         const s = e.slice;
-        if (s.dag.activeBypassCount === 0) continue;
+        const dag = s.dag;
+        if (dag.activeBypassCount === 0 || dag.pageBypassedParents[e.pageId] === 0) continue;
         if (e.pinned || s.isProtected(e.pageId)) {
-          s.dag.markHotPageBypassAncestors(e.pageId);
+          dag.markHotPageBypassAncestors(e.pageId);
           continue;
         }
         const loadFrame = s.pageLoadFrame[e.pageId];
@@ -952,7 +956,7 @@ export class SharedGpuPageArena {
           loadFrame <= this.lastCameraChangeFrame &&
           lastUsed <= this.lastCameraChangeFrame + 1;
         if ((currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) || age < (fromPrevCam ? 3 : 4)) {
-          s.dag.markHotPageBypassAncestors(e.pageId);
+          dag.markHotPageBypassAncestors(e.pageId);
         }
       }
     }
@@ -962,7 +966,6 @@ export class SharedGpuPageArena {
       if (!e || e.pinned) continue;
       const s = e.slice;
       if (s.isProtected(e.pageId)) continue;
-      if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
 
       const loadFrame = s.pageLoadFrame[e.pageId];
       const loadAge = currentFrame > loadFrame ? currentFrame - loadFrame : 0;
@@ -981,15 +984,18 @@ export class SharedGpuPageArena {
         if (currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) continue;
         if (!fromPrevCam && !s.dag.hasAnyReadyGroup(e.pageId)) continue;
         if (evictNow) {
+          if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
           this.staleMark[e.id] = 1;
           peelQueue.push(e);
         } else if (fromPrevCam && s.pageLod[e.pageId] <= 2) {
+          if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
           // Peel localized stale parent subtrees (LOD 1..2) left over from a PREVIOUS camera viewpoint
           // in 1 wave while preserving coarse LOD >= 3 revisit cache & guaranteeing 0 drops!
           this.staleMark[e.id] = 2;
           hasStaleParent = true;
         }
       } else if (evictNow && !admitSettled && loadAge >= 10 && s.pageLod[e.pageId] === 0) {
+        if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
         // Zero-GC packed Float64 key: prio(28) * 256 + blocks(8) -> native V8 C++ sort!
         activePacked[activeCount++] = s.pagePriority[e.pageId] * 256 + (e.numBlocks & 255);
       }
@@ -1011,21 +1017,26 @@ export class SharedGpuPageArena {
       while (head < peelQueue.length) {
         const e = peelQueue[head++];
         const s = e.slice;
+        const dag = s.dag;
         const pRem = s.peelPageRem;
         const pPGen = s.peelPageGen;
         const gReady = s.groupReady;
         const pReadyCh = s.pageReadyChildren;
         const gPageIds = s.groupPageIds;
-        const pagesMeta = s.meta.pages;
-        const groupsMeta = s.meta.groups;
+        const pgOff = dag.pageGroupOff;
+        const pgFlat = dag.pageGroupFlat;
+        const pOff = dag.parentOff;
+        const pFlat = dag.parentFlat;
         const pToE = s.pageToEntry;
-        const grps = pagesMeta[e.pageId].groups;
-        for (let i = 0; i < grps.length; i++) {
-          const gid = grps[i];
+        const gs = pgOff[e.pageId];
+        const ge = pgOff[e.pageId + 1];
+        for (let i = gs; i < ge; i++) {
+          const gid = pgFlat[i];
           if (gReady[gid] !== 1) continue;
-          const pGroups = groupsMeta[gid].parentGroups;
-          for (let k = 0; k < pGroups.length; k++) {
-            const ppid = gPageIds[pGroups[k]];
+          const ps = pOff[gid];
+          const peEnd = pOff[gid + 1];
+          for (let k = ps; k < peEnd; k++) {
+            const ppid = gPageIds[pFlat[k]];
             const pe = pToE[ppid];
             if (!pe || mark[pe.id] !== 2) continue;
             let rem = pPGen[ppid] === pGen ? pRem[ppid] : pReadyCh[ppid];
@@ -1045,18 +1056,27 @@ export class SharedGpuPageArena {
     peelQueue.length = 0;
 
     // Exact Contiguous Span Admission splitting O(1) exact-4-block holes from >4-block spans!
+    // Jumps by entry.numBlocks (~4x fewer iterations than 1-block scan!)
     const owners = this.blockOwner;
     const total = this.totalBlocks;
     const mark = this.staleMark;
+    const entries = this.entries;
     let run = 0;
-    for (let i = 0; i < total; i++) {
+    for (let i = 0; i < total; ) {
       const o = owners[i];
-      if (o === -1 || mark[o] === 1) {
+      if (o === -1) {
         run++;
-      } else if (run > 0) {
-        if (run === 4) this.admitBaseExact4++;
-        else if (run > 4) this.admitBaseLargeSpans.push(run);
-        run = 0;
+        i++;
+      } else {
+        const nb = entries[o]!.numBlocks;
+        if (mark[o] === 1) {
+          run += nb;
+        } else if (run > 0) {
+          if (run === 4) this.admitBaseExact4++;
+          else if (run > 4) this.admitBaseLargeSpans.push(run);
+          run = 0;
+        }
+        i += nb;
       }
     }
     if (run === 4) this.admitBaseExact4++;

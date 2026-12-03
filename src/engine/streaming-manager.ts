@@ -73,6 +73,8 @@ export class StreamingManager {
   private groupPageIds: Uint32Array;
   private groupParentOff: Uint32Array;
   private groupParentFlat: Uint32Array;
+  private groupChildOff: Uint32Array;
+  private groupChildFlat: Uint32Array;
   private dagTopoOrder: 0 | 1 | -1 = 0; // 1 = all pg < g (reverse scan), -1 = all pg > g (forward scan), 0 = fallback
   private rawPageDemandArr: Uint32Array;
   private rawPageDemandList: number[] = [];
@@ -90,12 +92,23 @@ export class StreamingManager {
   private demandCovStamp: Uint32Array;
   private demandBypassStamp: Uint32Array;
   private demandCovGen = 1;
+  private busyPageStamp: Uint32Array;
+  private busyPageGen = 1;
+  private prevDemandStamp: Uint32Array;
+  private prevDemandGen = 1;
   private groupLodArr: Uint8Array;
+  readonly pageLodArr: Uint8Array;
+  readonly pageByteSizeArr: Uint32Array;
   private pageSubtreeId: Uint32Array;
   private subtreeMaxPrio: Uint32Array;
   private subtreePrioStamp: Uint32Array;
   private subtreePrioGen = 1;
+  private pendingIdsScratch: Uint32Array;
+  private pendingPriosScratch: Uint32Array;
   private lastAdmissionClipped = false;
+  private readonly poolGroupReady: Uint8Array | null;
+  private readonly poolPageToSlot: Int32Array | null;
+  private readonly poolPageToEntry: unknown[] | null;
   /** Maximum LOD level eligible for ghost-ancestor bypass (keeps top 2 non-root coarse LODs as tiny Wave-1 Hi-Z checkpoints!). */
   ghostBypassMaxLod = 99;
   private cachedInFlightReadyBlocks = 0;
@@ -148,23 +161,58 @@ export class StreamingManager {
     }
     this.groupParentOff[totalG] = dOff;
     this.dagTopoOrder = allEarlier ? 1 : allLater ? -1 : 0;
-    this.rawPageDemandArr = new Uint32Array(meta.header.totalPages);
-    this.missingKeysScratch = new Float64Array(meta.header.totalPages);
-    this.readyKeyScratch = new Uint32Array(meta.header.totalPages);
-    this.protectedStampArr = new Uint32Array(meta.header.totalPages);
-    this.admittedStampArr = new Uint32Array(meta.header.totalPages);
+    const poolAny = pool as unknown as {
+      dag?: { childOff?: Uint32Array; childFlat?: Uint32Array };
+      groupReady?: Uint8Array;
+      pageToSlot?: Int32Array;
+      pageToEntry?: unknown[];
+    };
+    if (poolAny.dag?.childOff && poolAny.dag?.childFlat) {
+      this.groupChildOff = poolAny.dag.childOff;
+      this.groupChildFlat = poolAny.dag.childFlat;
+    } else {
+      let totalCh = 0;
+      for (let g = 0; g < totalG; g++) totalCh += meta.groups[g].childGroups.length;
+      this.groupChildOff = new Uint32Array(totalG + 1);
+      this.groupChildFlat = new Uint32Array(totalCh);
+      let cOff = 0;
+      for (let g = 0; g < totalG; g++) {
+        this.groupChildOff[g] = cOff;
+        const ch = meta.groups[g].childGroups;
+        for (let k = 0; k < ch.length; k++) this.groupChildFlat[cOff++] = ch[k];
+      }
+      this.groupChildOff[totalG] = cOff;
+    }
+    this.poolGroupReady = poolAny.groupReady ?? null;
+    this.poolPageToSlot = poolAny.pageToSlot ?? null;
+    this.poolPageToEntry = poolAny.pageToEntry ?? null;
+    const totalP = meta.header.totalPages;
+    this.rawPageDemandArr = new Uint32Array(totalP);
+    this.missingKeysScratch = new Float64Array(totalP);
+    this.readyKeyScratch = new Uint32Array(totalP);
+    this.protectedStampArr = new Uint32Array(totalP);
+    this.admittedStampArr = new Uint32Array(totalP);
     this.demandCovStamp = new Uint32Array(totalG);
     this.demandBypassStamp = new Uint32Array(totalG);
+    this.busyPageStamp = new Uint32Array(totalP);
+    this.prevDemandStamp = new Uint32Array(totalP);
+    this.pendingIdsScratch = new Uint32Array(totalP);
+    this.pendingPriosScratch = new Uint32Array(totalP);
+    this.pageLodArr = new Uint8Array(totalP);
+    this.pageByteSizeArr = new Uint32Array(totalP);
+    for (let pid = 0; pid < totalP; pid++) {
+      this.pageLodArr[pid] = meta.pages[pid].lodLevel & 0xff;
+      this.pageByteSizeArr[pid] = meta.pages[pid].byteSize;
+    }
     this.groupLodArr = new Uint8Array(totalG);
     for (let g = 0; g < totalG; g++) {
       this.groupLodArr[g] = meta.groups[g].lodLevel & 0xff;
     }
     // Keep ONLY the top 2 non-root coarse LOD tiers as tiny Wave-1 silhouette/Hi-Z checkpoints &
     // eviction firebreaks (~4-15 pages/asset on multi-asset worlds -> -26% to -29% wire & 4G convergence!)
-    const totalP = meta.header.totalPages;
     let maxNonRootLod = 0;
     for (let pid = meta.header.rootPageCount; pid < totalP; pid++) {
-      const l = meta.pages[pid].lodLevel;
+      const l = this.pageLodArr[pid];
       if (l > maxNonRootLod) maxNonRootLod = l;
     }
     this.ghostBypassMaxLod = Math.max(0, maxNonRootLod - 2);
@@ -225,6 +273,101 @@ export class StreamingManager {
 
   setExternalCoordinator(wakeFn: (() => void) | null): void {
     this.externalCoordinatorWake = wakeFn;
+  }
+
+  getPendingDemandHint(): number {
+    return this.pageDemandPriorities.size;
+  }
+
+  /**
+   * Zero-GC packed candidate collector for MultiAssetStreamCoordinator:
+   * writes unboxed 53-bit integer Float64 sort keys directly into caller's Tier-0 (coarse lod >= 3) &
+   * Tier-1 (subtree-coherent lod <= 2) Float64Arrays (0 temporary objects, 0 BigInt allocs!).
+   */
+  collectPendingPacked(
+    memberIdx: number,
+    tier0Keys: Float64Array,
+    t0Pos: number,
+    tier1Keys: Float64Array,
+    t1Pos: number
+  ): { t0: number; t1: number; remBytes: number } {
+    const demand = this.pageDemandPriorities;
+    if (demand.size === 0) return { t0: t0Pos, t1: t1Pos, remBytes: 0 };
+
+    const inFl = this.inFlightPages;
+    const rdy = this.readyToInstall;
+    const pSlot = this.poolPageToSlot;
+    const pEntry = this.poolPageToEntry;
+    const pool = this.pool;
+    const pLod = this.pageLodArr;
+    const pBytes = this.pageByteSizeArr;
+    const stIds = this.pageSubtreeId;
+    const stMax = this.subtreeMaxPrio;
+    const stStamp = this.subtreePrioStamp;
+    let sGen = ++this.subtreePrioGen;
+    if (sGen >= 0x7fffffff) {
+      stStamp.fill(0);
+      this.subtreePrioGen = 1;
+      sGen = 1;
+    }
+
+    const pIds = this.pendingIdsScratch;
+    const pPrios = this.pendingPriosScratch;
+    let n = 0;
+    let remBytes = 0;
+    for (const [pid, prio] of demand.entries()) {
+      if (pEntry !== null) {
+        if (pEntry[pid] !== null) continue;
+      } else if (pSlot !== null) {
+        if (pSlot[pid] >= 0) continue;
+      } else if (pool.isResident(pid)) {
+        continue;
+      }
+      if (inFl.has(pid) || rdy.has(pid)) continue;
+      const lod = pLod[pid];
+      if (lod <= 2) {
+        const sid = stIds[pid];
+        if (stStamp[sid] !== sGen || prio > stMax[sid]) {
+          stStamp[sid] = sGen;
+          stMax[sid] = prio;
+        }
+      }
+      pIds[n] = pid;
+      pPrios[n] = prio;
+      remBytes += pBytes[pid];
+      n++;
+    }
+    if (n === 0) return { t0: t0Pos, t1: t1Pos, remBytes: 0 };
+
+    const m0 = memberIdx & 255;
+    const m1 = (memberIdx & 63) * 8589934592; // * 2^33
+    for (let i = 0; i < n; i++) {
+      const pid = pIds[i];
+      const prio = pPrios[i] & 0x0fffffff;
+      const lod = pLod[pid];
+      if (lod >= 3) {
+        // Tier 0 (53 bits): invLod(5) * 2^48 + invPrioTop24(24) * 2^24 + pageId(16) * 256 + memberIdx(8)
+        const invLod = (31 - lod) & 31;
+        const invPrioTop24 = (0x0fffffff - prio) >>> 4;
+        tier0Keys[t0Pos++] =
+          invLod * 281474976710656 +
+          invPrioTop24 * 16777216 +
+          (pid & 0xffff) * 256 +
+          m0;
+      } else {
+        // Tier 1 (53 bits): invSubTop14(14) * 2^39 + memberIdx(6) * 2^33 + subtreeId(15) * 2^18 + (3-lod)(2) * 2^16 + pageId(16)
+        const sid = stIds[pid];
+        const subPrio = stMax[sid] & 0x0fffffff;
+        const invSubTop14 = (0x0fffffff - subPrio) >>> 14;
+        tier1Keys[t1Pos++] =
+          invSubTop14 * 549755813888 +
+          m1 +
+          (sid & 0x7fff) * 262144 +
+          ((3 - lod) & 3) * 65536 +
+          (pid & 0xffff);
+      }
+    }
+    return { t0: t0Pos, t1: t1Pos, remBytes };
   }
 
   collectPendingCandidates(): Array<{ pageId: number; lod: number; prio: number; subtreeId: number; subtreePrio: number }> {
@@ -388,7 +531,6 @@ export class StreamingManager {
     const bypStamp = this.demandBypassStamp;
     const canBypass = this.meta.groupCanBypass;
     const gLod = this.groupLodArr;
-    const groupsMeta = this.meta.groups;
     // On an ultra-tight single-asset pool (< 45% of asset pages), multi-viewpoint sessions churn
     // continuously and benefit from a solid resident coarse pyramid (avoiding bypass-collapse on
     // eviction while keeping instant 31+ dB PSNR@250ms & minimal revisit wire!).
@@ -396,163 +538,205 @@ export class StreamingManager {
     const tightSingleAsset = this.pool.maxSlots < this.meta.header.totalPages * 0.45;
     const maxBypassLod = tightSingleAsset ? -1 : this.ghostBypassMaxLod;
     const enforceAdmittedBypass = !poolHasFree && this.lastAdmissionClipped;
-    const prevDemanded = this.pageDemandPriorities;
 
-    const visitTopoGroup = (
-      g: number,
-      gPages: Uint32Array,
-      pOff: Uint32Array,
-      pFlat: Uint32Array,
-      pool: IPagePool
-    ): void => {
-      const rawReq = groupRequests[g];
-      const propP = visitedPrio[g];
-      if (propP !== 0) visitedPrio[g] = 0;
-      const isTargetCut = (rawReq & 0x80000000) !== 0;
-      const reqP = rawReq & 0x0fffffff;
-      const prio = reqP > propP ? reqP : propP;
-      if (prio === 0) return;
+    // Stamp inFlight + readyToInstall pages ONCE (~100 entries) so the 60,000-group DAG loop
+    // uses O(1) Uint32Array reads instead of Set.has / Map.has hashes!
+    let bGen = ++this.busyPageGen;
+    if (bGen >= 0x7fffffff) {
+      this.busyPageStamp.fill(0);
+      this.busyPageGen = 1;
+      bGen = 1;
+    }
+    const busyStamp = this.busyPageStamp;
+    if (this.inFlightPages.size > 0) {
+      for (const pid of this.inFlightPages) busyStamp[pid] = bGen;
+    }
+    if (this.readyToInstall.size > 0) {
+      for (const pid of this.readyToInstall.keys()) busyStamp[pid] = bGen;
+    }
 
-      if (pool.isGroupReady(g)) {
+    let pdGen = 0;
+    const prevDemStamp = this.prevDemandStamp;
+    if (enforceAdmittedBypass) {
+      pdGen = ++this.prevDemandGen;
+      if (pdGen >= 0x7fffffff) {
+        prevDemStamp.fill(0);
+        this.prevDemandGen = 1;
+        pdGen = 1;
+      }
+      for (const pid of this.pageDemandPriorities.keys()) prevDemStamp[pid] = pdGen;
+    }
+
+    if (this.dagTopoOrder !== 0) {
+      // Zero-closure, zero-virtual-call, zero-Map/Set flat CSR topological sweep!
+      const gPages = this.groupPageIds;
+      const pOff = this.groupParentOff;
+      const pFlat = this.groupParentFlat;
+      const cOff = this.groupChildOff;
+      const cFlat = this.groupChildFlat;
+      const pool = this.pool;
+      const gReadyArr = this.poolGroupReady;
+      const pToSlot = this.poolPageToSlot;
+      const pToEntry = this.poolPageToEntry;
+      const hasEvictEpoch = typeof pool.wasEvictedInCurrentEpoch === 'function';
+      const reverse = this.dagTopoOrder === 1;
+      const end4 = totalGroups - 3;
+
+      for (let g = reverse ? totalGroups - 1 : 0; reverse ? g >= 0 : g < totalGroups; g += reverse ? -1 : 1) {
+        if (reverse) {
+          while (
+            g >= 3 &&
+            (groupRequests[g] |
+              visitedPrio[g] |
+              groupRequests[g - 1] |
+              visitedPrio[g - 1] |
+              groupRequests[g - 2] |
+              visitedPrio[g - 2] |
+              groupRequests[g - 3] |
+              visitedPrio[g - 3]) === 0
+          ) {
+            g -= 4;
+          }
+          if (g < 0) break;
+        } else {
+          while (
+            g < end4 &&
+            (groupRequests[g] |
+              visitedPrio[g] |
+              groupRequests[g + 1] |
+              visitedPrio[g + 1] |
+              groupRequests[g + 2] |
+              visitedPrio[g + 2] |
+              groupRequests[g + 3] |
+              visitedPrio[g + 3]) === 0
+          ) {
+            g += 4;
+          }
+          if (g >= totalGroups) break;
+        }
+
+        const rawReq = groupRequests[g];
+        const propP = visitedPrio[g];
+        if (propP !== 0) visitedPrio[g] = 0;
+        const reqP = rawReq & 0x0fffffff;
+        const prio = reqP > propP ? reqP : propP;
+        if (prio === 0) continue;
+
         const pid = gPages[g];
-        if (pool.isResident(pid)) {
-          if (protectedRes) protectedRes.add(pid);
-          else protStamp[pid] = curPGen;
+        const isReady = gReadyArr !== null ? gReadyArr[g] === 1 : pool.isGroupReady(g);
+        const isRes =
+          pToEntry !== null
+            ? pToEntry[pid] !== null
+            : pToSlot !== null
+            ? pToSlot[pid] >= 0
+            : pool.isResident(pid);
+
+        if (isReady) {
+          if (isRes) {
+            if (protectedRes) protectedRes.add(pid);
+            else protStamp[pid] = curPGen;
+          }
+          covStamp[g] = cGen;
+          continue;
+        }
+
+        let bypassed = false;
+        if (
+          (rawReq & 0x80000000) === 0 &&
+          propP > 0 &&
+          canBypass[g] === 1 &&
+          gLod[g] <= maxBypassLod &&
+          !isRes &&
+          busyStamp[pid] !== bGen
+        ) {
+          const cs = cOff[g];
+          const ce = cOff[g + 1];
+          let allChCovered = ce > cs;
+          for (let ci = cs; ci < ce; ci++) {
+            const cg = cFlat[ci];
+            const cgCov = covStamp[cg] === cGen;
+            const cgReady = gReadyArr !== null ? gReadyArr[cg] === 1 : pool.isGroupReady(cg);
+            // STRICTLY require cgCov || cgReady (never resident-but-not-ready without demand!)
+            if (!cgCov && !cgReady) {
+              allChCovered = false;
+              break;
+            }
+            if (!cgReady && bypStamp[cg] !== cGen) {
+              const cgPid = gPages[cg];
+              const cgRes =
+                pToEntry !== null
+                  ? pToEntry[cgPid] !== null
+                  : pToSlot !== null
+                  ? pToSlot[cgPid] >= 0
+                  : pool.isResident(cgPid);
+              if (!cgRes) {
+                if (hasEvictEpoch && pool.wasEvictedInCurrentEpoch!(cgPid)) {
+                  allChCovered = false;
+                  break;
+                }
+                if (enforceAdmittedBypass && prevDemStamp[cgPid] !== pdGen && busyStamp[cgPid] !== bGen) {
+                  allChCovered = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (allChCovered) {
+            bypassed = true;
+            bypStamp[g] = cGen;
+            for (let ci = cs; ci < ce; ci++) {
+              const cgPid = gPages[cFlat[ci]];
+              const cgRes =
+                pToEntry !== null
+                  ? pToEntry[cgPid] !== null
+                  : pToSlot !== null
+                  ? pToSlot[cgPid] >= 0
+                  : pool.isResident(cgPid);
+              if (cgRes) {
+                if (protectedRes) protectedRes.add(cgPid);
+                else protStamp[cgPid] = curPGen;
+              }
+            }
+          }
+        }
+
+        if (!bypassed) {
+          if (!isRes) {
+            const existingP = rawDemand[pid];
+            if (prio > existingP) {
+              if (existingP === 0) rawList.push(pid);
+              rawDemand[pid] = prio;
+            }
+          } else if (protectedRes) {
+            protectedRes.add(pid);
+          } else {
+            protStamp[pid] = curPGen;
+          }
         }
         covStamp[g] = cGen;
-        return;
-      }
 
-      const pid = gPages[g];
-      let bypassed = false;
-      if (
-        !isTargetCut &&
-        propP > 0 &&
-        canBypass[g] === 1 &&
-        gLod[g] <= maxBypassLod &&
-        !pool.isResident(pid) &&
-        !this.inFlightPages.has(pid) &&
-        !this.readyToInstall.has(pid)
-      ) {
-        const ch = groupsMeta[g].childGroups;
-        let allChCovered = ch.length > 0;
-        for (let ci = 0; ci < ch.length; ci++) {
-          const cg = ch[ci];
-          const cgPid = gPages[cg];
-          const cgCov = covStamp[cg] === cGen;
-          const cgReady = pool.isGroupReady(cg);
-          // STRICTLY require cgCov || cgReady (never resident-but-not-ready without demand, whose 2nd parent may
-          // not be demanded and would trigger a Pass-2 bypass rollback livelock!).
-          if (!cgCov && !cgReady) {
-            allChCovered = false;
-            break;
-          }
-          if (!cgReady && bypStamp[cg] !== cGen && !pool.isResident(cgPid)) {
-            if (pool.wasEvictedInCurrentEpoch?.(cgPid)) {
-              allChCovered = false;
-              break;
+        const pStart = pOff[g];
+        const pEnd = pOff[g + 1];
+        const parentPrio = prio < 0x0fffffff ? prio + 1 : 0x0fffffff;
+        for (let k = pStart; k < pEnd; k++) {
+          const pg = pFlat[k];
+          const pgReady = gReadyArr !== null ? gReadyArr[pg] === 1 : pool.isGroupReady(pg);
+          if (pgReady) {
+            const ppid = gPages[pg];
+            const pRes =
+              pToEntry !== null
+                ? pToEntry[ppid] !== null
+                : pToSlot !== null
+                ? pToSlot[ppid] >= 0
+                : pool.isResident(ppid);
+            if (pRes) {
+              if (protectedRes) protectedRes.add(ppid);
+              else protStamp[ppid] = curPGen;
             }
-            // Admission-Verified Ghost Bypass: ONLY when pool actually clipped admission on the prior frame
-            // (hard VRAM exhaustion — NOT on Frame 2 of a teleport when prevDemanded is empty!), verify
-            // missing child pages are within the admitted priority budget to avoid stranding LOD 0 leaves!
-            if (enforceAdmittedBypass && !prevDemanded.has(cgPid) && !this.inFlightPages.has(cgPid) && !this.readyToInstall.has(cgPid)) {
-              allChCovered = false;
-              break;
-            }
+          } else if (parentPrio > visitedPrio[pg]) {
+            visitedPrio[pg] = parentPrio;
           }
         }
-        if (allChCovered) {
-          bypassed = true;
-          bypStamp[g] = cGen;
-          // Protect any already-resident child pages so they don't get evicted before this ghost bypass activates!
-          for (let ci = 0; ci < ch.length; ci++) {
-            const cgPid = gPages[ch[ci]];
-            if (pool.isResident(cgPid)) {
-              if (protectedRes) protectedRes.add(cgPid);
-              else protStamp[cgPid] = curPGen;
-            }
-          }
-        }
-      }
-
-      if (!bypassed) {
-        if (!pool.isResident(pid)) {
-          const existingP = rawDemand[pid];
-          if (prio > existingP) {
-            if (existingP === 0) rawList.push(pid);
-            rawDemand[pid] = prio;
-          }
-        } else if (protectedRes) {
-          protectedRes.add(pid);
-        } else {
-          protStamp[pid] = curPGen;
-        }
-      }
-      covStamp[g] = cGen;
-
-      const pStart = pOff[g];
-      const pEnd = pOff[g + 1];
-      const parentPrio = prio < 0x0fffffff ? prio + 1 : 0x0fffffff;
-      for (let k = pStart; k < pEnd; k++) {
-        const pg = pFlat[k];
-        if (pool.isGroupReady(pg)) {
-          const ppid = gPages[pg];
-          if (pool.isResident(ppid)) {
-            if (protectedRes) protectedRes.add(ppid);
-            else protStamp[ppid] = curPGen;
-          }
-        } else if (parentPrio > visitedPrio[pg]) {
-          visitedPrio[pg] = parentPrio;
-        }
-      }
-    };
-
-    if (this.dagTopoOrder === 1) {
-      // All parents have pg < g: scan fine-to-coarse (totalGroups - 1 down to 0) with 4-way empty skip!
-      const gPages = this.groupPageIds;
-      const pOff = this.groupParentOff;
-      const pFlat = this.groupParentFlat;
-      const pool = this.pool;
-      for (let g = totalGroups - 1; g >= 0; g--) {
-        while (
-          g >= 3 &&
-          (groupRequests[g] |
-            visitedPrio[g] |
-            groupRequests[g - 1] |
-            visitedPrio[g - 1] |
-            groupRequests[g - 2] |
-            visitedPrio[g - 2] |
-            groupRequests[g - 3] |
-            visitedPrio[g - 3]) === 0
-        ) {
-          g -= 4;
-        }
-        if (g < 0) break;
-        visitTopoGroup(g, gPages, pOff, pFlat, pool);
-      }
-    } else if (this.dagTopoOrder === -1) {
-      // All parents have pg > g: scan fine-to-coarse (0 up to totalGroups - 1) with 4-way empty skip!
-      const gPages = this.groupPageIds;
-      const pOff = this.groupParentOff;
-      const pFlat = this.groupParentFlat;
-      const pool = this.pool;
-      const end4 = totalGroups - 3;
-      for (let g = 0; g < totalGroups; g++) {
-        while (
-          g < end4 &&
-          (groupRequests[g] |
-            visitedPrio[g] |
-            groupRequests[g + 1] |
-            visitedPrio[g + 1] |
-            groupRequests[g + 2] |
-            visitedPrio[g + 2] |
-            groupRequests[g + 3] |
-            visitedPrio[g + 3]) === 0
-        ) {
-          g += 4;
-        }
-        if (g >= totalGroups) break;
-        visitTopoGroup(g, gPages, pOff, pFlat, pool);
       }
     } else {
       // General fallback: 4-way unrolled sparse scan with exact early-exit + memoized DAG walk
