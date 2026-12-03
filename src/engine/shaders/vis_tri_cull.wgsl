@@ -66,7 +66,6 @@ struct DispatchIndirectArgs {
 // Compact 4 KB LDS vertex cache (up to 256 unique vertices/cluster -> full occupancy on all GPUs!)
 // When clip.w > 1e-4, stores vec4(ndc.xyz, clip.w); otherwise stores raw clip with w <= 1e-4.
 var<workgroup> smPos: array<vec4<f32>, 256>;
-var<workgroup> smVis: VisibleInstCluster;
 var<workgroup> smTotalCl: u32;
 var<workgroup> smSurvCount: atomic<u32>;
 var<workgroup> smLocalTris: array<u32, 128>;
@@ -114,13 +113,11 @@ fn tri_cull_scene(
   let maxMipF = f32(tc.hizMaxMip);
 
   for (var visIdx = wid.x; visIdx < totalCl; visIdx = visIdx + 65535u) {
+    // Direct workgroup-uniform scalar load into SGPRs -> saves 1 workgroupBarrier() + 24 VGPRs!
+    let vis = tVisible[visIdx];
     if (lid.x == 0u) {
-      smVis = tVisible[visIdx];
       atomicStore(&smSurvCount, 0u);
     }
-    workgroupBarrier();
-
-    let vis = smVis;
     let globalInstIdx = vis.globalInstAndVert & 0xFFFFu;
     let vertCount = min(256u, vis.globalInstAndVert >> 16u);
     let triCount = (vis.instAndTri >> 16u) & 0xFFu;
@@ -206,18 +203,18 @@ fn tri_cull_scene(
               keep = false;
             } else {
               // 3. Conservative subpixel pixel-center coverage test (1/256 px guard)
-              let sx0 = (minNx * 0.5 + 0.5) * vpW;
-              let sx1 = (maxNx * 0.5 + 0.5) * vpW;
-              let sy0 = (0.5 - maxNy * 0.5) * vpH;
-              let sy1 = (0.5 - minNy * 0.5) * vpH;
-              if (ceil(sx0 - 0.504) > floor(sx1 - 0.496) || ceil(sy0 - 0.504) > floor(sy1 - 0.496)) {
+              let uvX0 = minNx * 0.5 + 0.5;
+              let uvX1 = maxNx * 0.5 + 0.5;
+              let uvY0 = 0.5 - maxNy * 0.5;
+              let uvY1 = 0.5 - minNy * 0.5;
+              if (ceil(uvX0 * vpW - 0.504) > floor(uvX1 * vpW - 0.496) || ceil(uvY0 * vpH - 0.504) > floor(uvY1 * vpH - 0.496)) {
                 keep = false;
               } else if (doTriHiz) {
                 // 4. Conservative per-triangle Hi-Z cull with 1-tap early-out (skips 3 redundant loads on >75% of micro-tris!)
-                let uvMinX = clamp(minNx * 0.5 + 0.5, 0.0, 1.0);
-                let uvMaxX = clamp(maxNx * 0.5 + 0.5, 0.0, 1.0);
-                let uvMinY = clamp(0.5 - maxNy * 0.5, 0.0, 1.0);
-                let uvMaxY = clamp(0.5 - minNy * 0.5, 0.0, 1.0);
+                let uvMinX = clamp(uvX0, 0.0, 1.0);
+                let uvMaxX = clamp(uvX1, 0.0, 1.0);
+                let uvMinY = clamp(uvY0, 0.0, 1.0);
+                let uvMaxY = clamp(uvY1, 0.0, 1.0);
                 let rw = (uvMaxX - uvMinX) * hizWF;
                 let rh = (uvMaxY - uvMinY) * hizHF;
                 let mip = u32(clamp(ceil(log2(max(max(rw, rh), 1.0))), 0.0, maxMipF));
@@ -267,6 +264,8 @@ fn tri_cull_scene(
         tOutTris[dst] = vec2<u32>(smLocalTris[lid.x], smLocalIdx[lid.x]);
       }
     }
-    workgroupBarrier();
+    if (totalCl > 65535u) {
+      workgroupBarrier();
+    }
   }
 }

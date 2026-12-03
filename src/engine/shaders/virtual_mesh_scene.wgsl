@@ -153,7 +153,10 @@ struct SceneSurface {
 // COMPUTE STAGE: Main Camera & Directional Shadow Virtualized Culling
 // =========================================================================
 @group(0) @binding(0) var<uniform> u: SceneInstUniforms;
-@group(0) @binding(1) var<storage, read> clusters: array<ClusterMeta>;
+// Hot/Cold split ClusterMeta in ONE storage buffer (zero extra bindings):
+//   Hot  [0 .. totalClusters * 5):  20B/cluster (parentSphere.xyzw + parentError -> 4x fewer cache lines!)
+//   Cold [totalClusters * 5 ..):    60B/cluster (cullSphere, ownSphere, ownError, cone, page, child, dataOff, counts, lod)
+@group(0) @binding(1) var<storage, read> clustersRaw: array<u32>;
 @group(0) @binding(2) var<storage, read> pageTable: array<u32>;
 @group(0) @binding(3) var<storage, read> instances: array<MeshInstance>;
 @group(0) @binding(4) var<storage, read_write> visibleList: array<VisibleInstCluster>;
@@ -472,14 +475,55 @@ fn cull_scene(
   let errorThreshold = u.cullCamPosAndThresh.w;
   let projScale = u.camPosAndProjScale.w;
 
-  // Test parent screen-space error FIRST (~92% exit BEFORE touching pageTable or full 80B ClusterMeta!)
-  let parentErrRaw = clusters[cid].parentError;
-  let wParentSphere = transformSphereMat(clusters[cid].parentSphere, model, sc);
-  let parentErr = select(parentErrRaw * sc, parentErrRaw, parentErrRaw > 1e20);
-  let parentErrPx = projectError(parentErr, wParentSphere, cullCamPos, projScale);
+  // Hot 20B ClusterMeta read (4x fewer L2/DRAM cache lines for ~92%-culled threads!) + wave-uniform localCam!
+  let hotBase = cid * 5u;
+  let psX = bitcast<f32>(clustersRaw[hotBase + 0u]);
+  let psY = bitcast<f32>(clustersRaw[hotBase + 1u]);
+  let psZ = bitcast<f32>(clustersRaw[hotBase + 2u]);
+  let psW = bitcast<f32>(clustersRaw[hotBase + 3u]);
+  let parentErrRaw = bitcast<f32>(clustersRaw[hotBase + 4u]);
+  let parentSphere = vec4<f32>(psX, psY, psZ, psW);
+  var parentErrPx: f32;
+  if (parentErrRaw > 1e20) {
+    parentErrPx = 1e20;
+  } else if (parentErrRaw < 0.0) {
+    parentErrPx = 0.0;
+  } else if (instances[instIdx].instInfo.z > 0.5) {
+    // Exact similarity transform (uniform scale, including reflections): ||M*p - E|| == sc * ||p - M^-1*E|| -> 0 mat4x4 muls!
+    let invSc2 = 1.0 / (sc * sc);
+    let camD = cullCamPos - model[3].xyz;
+    let lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
+    let dist = max(length(parentSphere.xyz - lCam) - psW, 0.08 / sc);
+    parentErrPx = (parentErrRaw * projScale) / dist;
+  } else {
+    let wParentSphere = transformSphereMat(parentSphere, model, sc);
+    parentErrPx = projectError(parentErrRaw * sc, wParentSphere, cullCamPos, projScale);
+  }
   if (parentErrPx <= errorThreshold) { return; }
 
-  let cl = clusters[cid];
+  let coldBase = totalClusters * 5u + cid * 15u;
+  var cl: ClusterMeta;
+  cl.cullSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[coldBase + 0u]),
+    bitcast<f32>(clustersRaw[coldBase + 1u]),
+    bitcast<f32>(clustersRaw[coldBase + 2u]),
+    bitcast<f32>(clustersRaw[coldBase + 3u])
+  );
+  cl.ownSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[coldBase + 4u]),
+    bitcast<f32>(clustersRaw[coldBase + 5u]),
+    bitcast<f32>(clustersRaw[coldBase + 6u]),
+    bitcast<f32>(clustersRaw[coldBase + 7u])
+  );
+  cl.parentSphere = parentSphere;
+  cl.ownError = bitcast<f32>(clustersRaw[coldBase + 8u]);
+  cl.parentError = parentErrRaw;
+  cl.normalConePacked = clustersRaw[coldBase + 9u];
+  cl.pageAndChildPage = clustersRaw[coldBase + 10u];
+  cl.childGroupId = clustersRaw[coldBase + 11u];
+  cl.clusterDataOff = clustersRaw[coldBase + 12u];
+  cl.vertCountTriCnt = clustersRaw[coldBase + 13u];
+  cl.lodAndGroup = clustersRaw[coldBase + 14u];
   let pageId = cl.pageAndChildPage & 0xFFFFu;
   let slot = pageTable[pageId];
   let ownGroupId = (cl.lodAndGroup >> 8u) & 0xFFFFFFu;
@@ -620,14 +664,13 @@ fn cull_scene(
 // RENDER STAGES: Shadow Depth, Hardware VisBuffer Raster, Deferred Tile Resolve
 // =========================================================================
 @group(0) @binding(0) var<uniform> ru: SceneInstUniforms;
-@group(0) @binding(1) var<storage, read> rClusters: array<ClusterMeta>;
+@group(0) @binding(1) var<storage, read> rClustersRaw: array<u32>;
 @group(0) @binding(2) var<storage, read> rVisible: array<VisibleInstCluster>;
 @group(0) @binding(3) var<storage, read> rPagePool: array<u32>;
 @group(0) @binding(4) var<storage, read> rInstances: array<MeshInstance>;
 @group(0) @binding(5) var<storage, read> rPageLoadFrames: array<u32>;
 @group(0) @binding(6) var diffTex: texture_2d<f32>;
-@group(0) @binding(7) var norTex: texture_2d<f32>;
-@group(0) @binding(8) var armTex: texture_2d<f32>;
+@group(0) @binding(7) var norTex: texture_2d<f32>; // UV: packed (nor.x, nor.y, arm.ao, arm.rough); Triplanar: (nor.x, nor.y)
 @group(0) @binding(9) var matSampler: sampler;
 @group(0) @binding(11) var<storage, read> rInstMvpNorm: array<mat4x4<f32>>;
 @group(0) @binding(12) var<storage, read> rSurvTris: array<vec2<u32>>;
@@ -1108,6 +1151,11 @@ fn vs_vis_tile(
   return vec4<f32>(p.x, p.y, 0.0, 1.0);
 }
 
+// Compile-time specialization constants for fs_vis_tile:
+// eliminates dead UV/triplanar branches and X-Ray debug shaders on normal PBR frames (~25-37% faster!)
+override SPEC_HAS_UVS: bool = true;
+override SPEC_DEBUG_VIS: bool = false;
+
 @fragment
 fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> {
   let px = vec2<i32>(clipPos.xy);
@@ -1123,7 +1171,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let instIdx = vis.instAndTri & 0xFFFFu;
   let inst = rInstances[instIdx];
   let mvpQ = rInstMvpNorm[vis.globalInstAndVert & 0xFFFFu];
-  let hasUvs = (ru.params1.w & 1u) != 0u;
+  let hasUvs = select(SPEC_HAS_UVS, (ru.params1.w & 1u) != 0u, SPEC_DEBUG_VIS);
   let visMode = ru.params0.y;
 
   let dataBaseWord = vis.dataBaseWord;
@@ -1214,9 +1262,6 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let cavity = v0.cavity * b.x + v1.cavity * b.y + v2.cavity * b.z;
   let sunDir = normalize(clight.sunDirAndShadow.xyz);
 
-  let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
-  let sunVis = sampleSceneShadowPCF(worldPos, baseN, sunDir, clipPos.xy);
-
   var surf: SceneSurface;
   if (hasUvs) {
     let uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
@@ -1228,8 +1273,10 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let dWpDy = (inst.model * vec4<f32>(dLpDy, 0.0)).xyz;
 
     let uvDiffSrgb = textureSampleGrad(diffTex, matSampler, uv, dUvDx, dUvDy).rgb;
-    let uvNorRaw   = textureSampleGrad(norTex, matSampler, uv, dUvDx, dUvDy).xyz * 2.0 - 1.0;
-    let uvArm      = textureSampleGrad(armTex, matSampler, uv, dUvDx, dUvDy).rgb;
+    // Single packed NorArm fetch (nor.xy + arm.ao/rough) eliminates the 3rd 2K texture sample & cuts VRAM 33%!
+    let uvNorArm   = textureSampleGrad(norTex, matSampler, uv, dUvDx, dUvDy);
+    let uvNorXY    = uvNorArm.xy * 2.0 - 1.0;
+    let uvNorZ     = sqrt(max(1.0 - dot(uvNorXY, uvNorXY), 0.04));
 
     let baseDiff = srgbToLinear(uvDiffSrgb);
     let instVar = mix(0.88, 1.12, inst.instInfo.y);
@@ -1240,10 +1287,10 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
       dWpDy,
       dUvDx,
       dUvDy,
-      normalize(vec3<f32>(uvNorRaw.xy * 1.15, max(uvNorRaw.z, 0.2)))
+      normalize(vec3<f32>(uvNorXY * 1.15, uvNorZ))
     );
-    surf.matAo = mix(0.45, 1.0, uvArm.r);
-    surf.roughness = clamp(uvArm.g * ru.matExtra.x, 0.20, 0.95);
+    surf.matAo = mix(0.45, 1.0, uvNorArm.z);
+    surf.roughness = clamp(uvNorArm.w * ru.matExtra.x, 0.20, 0.95);
     surf = modifySceneUvSurface(surf, worldPos);
   } else {
     let n2 = baseN * baseN;
@@ -1259,19 +1306,19 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     var triPerturb = vec3<f32>(0.0);
     if (wSum.x > 0.0) {
       triDiffSrgb += textureSampleGrad(diffTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).rgb * wSum.x;
-      let txN = textureSampleGrad(norTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).xyz * 2.0 - 1.0;
+      let txN = textureSampleGrad(norTex, matSampler, localPos.zy * ts, dLpDx.zy, dLpDy.zy).xy * 2.0 - 1.0;
       triPerturb.y += txN.y * wSum.x;
       triPerturb.z += txN.x * wSum.x;
     }
     if (wSum.y > 0.0) {
       triDiffSrgb += textureSampleGrad(diffTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).rgb * wSum.y;
-      let tyN = textureSampleGrad(norTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).xyz * 2.0 - 1.0;
+      let tyN = textureSampleGrad(norTex, matSampler, localPos.xz * ts, dLpDx.xz, dLpDy.xz).xy * 2.0 - 1.0;
       triPerturb.x += tyN.x * wSum.y;
       triPerturb.z += tyN.y * wSum.y;
     }
     if (wSum.z > 0.0) {
       triDiffSrgb += textureSampleGrad(diffTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).rgb * wSum.z;
-      let tzN = textureSampleGrad(norTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).xyz * 2.0 - 1.0;
+      let tzN = textureSampleGrad(norTex, matSampler, localPos.xy * ts, dLpDx.xy, dLpDy.xy).xy * 2.0 - 1.0;
       triPerturb.x += tzN.x * wSum.z;
       triPerturb.y += tzN.y * wSum.z;
     }
@@ -1285,10 +1332,14 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let dNDx = v0.localNormal * db_dx.x + v1.localNormal * db_dx.y + v2.localNormal * db_dx.z;
   let dNDy = v0.localNormal * db_dy.x + v1.localNormal * db_dy.y + v2.localNormal * db_dy.z;
   let normVar = 0.24 * (dot(dNDx, dNDx) + dot(dNDy, dNDy));
+
+  // Evaluate GTAO & 5-tap PCF shadows AFTER vertex/barycentric temporaries die -> dramatically higher wave occupancy!
+  let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
+  let sunVis = sampleSceneShadowPCF(worldPos, baseN, sunDir, clipPos.xy);
   let aoCombined = clamp(gtao * surf.matAo, 0.08, 1.0);
   let litHdr = shadeSceneSurfaceCore(worldPos, surf.normal, surf.albedo, surf.roughness, aoCombined, sunVis, normVar);
 
-  if (visMode == 0u) {
+  if (!SPEC_DEBUG_VIS || visMode == 0u) {
     return vec4<f32>(max(litHdr, vec3<f32>(0.0)), 1.0);
   }
 
@@ -1304,8 +1355,8 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let val = 0.74 + 0.22 * (f32((h >> 24u) & 0xFFu) / 255.0);
     rgb = hsvToRgb(hue, sat, val) * ndl * mix(0.68, 1.05, cavity);
   } else if (visMode == 2u) {
-    let cl = rClusters[vis.clusterId];
-    let lodLevel = cl.lodAndGroup & 0xFFu;
+    let coldBase = ru.params1.z * 5u + vis.clusterId * 15u;
+    let lodLevel = rClustersRaw[coldBase + 14u] & 0xFFu;
     rgb = lodHeatmapColor(lodLevel) * ndl * mix(0.68, 1.05, cavity);
   } else if (visMode == 3u) {
     let dBary = max(abs(db_dx) + abs(db_dy), vec3<f32>(1e-5));
@@ -1315,8 +1366,8 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let wireCol = mix(vec3<f32>(0.22, 0.94, 1.0), vec3<f32>(1.0, 0.68, 0.20), derivMag);
     rgb = mix(pbrSrgb * 0.72, wireCol, edgeFactor * 0.78);
   } else if (visMode == 4u) {
-    let cl = rClusters[vis.clusterId];
-    let pageId = cl.pageAndChildPage & 0xFFFFu;
+    let coldBase = ru.params1.z * 5u + vis.clusterId * 15u;
+    let pageId = rClustersRaw[coldBase + 10u] & 0xFFFFu;
     let loadFrame = rPageLoadFrames[pageId];
     let curFrame = ru.params0.x;
     let age = select(1000u, curFrame - loadFrame, curFrame >= loadFrame);

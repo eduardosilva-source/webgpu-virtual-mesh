@@ -63,7 +63,7 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let phase = henyeyGreenstein(cosTheta, 0.68) * 1.55 + 0.07;
 
   let jitter = ign(in.pos.xy);
-  let numSteps: i32 = 28;
+  let numSteps: i32 = 20;
   let dt = marchDist / f32(numSteps);
 
   // Pre-bake orthographic shadow UV + depth step ONCE outside the 28-step march loop!

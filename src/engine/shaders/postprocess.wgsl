@@ -1,5 +1,5 @@
 // Cinematic HDR Bloom + Filmic ACES Color Grading Post-Process Pipeline
-// Turns linear HDR sunset sky, golden Pacific glitter, & emissive car LEDs into crisp AAA visuals!
+// Applies soft-knee HDR bloom, folded 4-tap volumetric upsampling, and ACES filmic tone mapping.
 
 struct PostParams {
   invTexSize: vec2<f32>,
@@ -109,9 +109,8 @@ fn fs_tonemap_composite(in: VsOut) -> @location(0) vec4<f32> {
   col *= params.exposure;
   var mapped = acesFilmic(col);
 
-  // Subtle California golden-hour cinematic grade:
-  //   - Gentle S-curve micro-contrast so cliffs & shadows have rich depth (zero milky washout!)
-  //   - Subtle cool-teal depth in lowest shadows, warm sunlit lift in highlights
+  // Subtle cinematic color grade:
+  //   - Gentle S-curve micro-contrast so shadows & highlights retain rich depth (zero milky washout)
   let lum = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
   let satBoost = mix(vec3<f32>(lum), mapped, 1.12);
   mapped = clamp(satBoost, vec3<f32>(0.0), vec3<f32>(1.0));
