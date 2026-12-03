@@ -9,41 +9,6 @@ export interface DecodedVgmPage {
   payload: Uint8Array;
 }
 
-// Bit-exact double-precision octahedral quantization matching C++ packOctDeterministic()!
-function packOct(
-  x: number,
-  y: number,
-  z: number,
-  scale: number,
-  bias: number,
-  mask: number,
-  out: Int32Array
-): void {
-  const len = Math.sqrt(x * x + y * y + z * z);
-  if (len > 1e-12) {
-    x /= len;
-    y /= len;
-    z /= len;
-  } else {
-    x = 0;
-    y = 1;
-    z = 0;
-  }
-  const l1 = Math.abs(x) + Math.abs(y) + Math.abs(z);
-  let ox = l1 > 1e-12 ? x / l1 : 0;
-  let oy = l1 > 1e-12 ? y / l1 : 0;
-  if (z < 0) {
-    const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
-    const ty = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
-    ox = tx;
-    oy = ty;
-  }
-  const ix = Math.max(-scale, Math.min(scale, Math.floor(ox * scale + 0.5)));
-  const iy = Math.max(-scale, Math.min(scale, Math.floor(oy * scale + 0.5)));
-  out[0] = (ix + bias) & mask;
-  out[1] = (iy + bias) & mask;
-}
-
 function ceilLog2(n: number): number {
   if (n <= 1) return 0;
   return 32 - Math.clz32(n - 1);
@@ -57,6 +22,7 @@ const scCav = new Int32Array(256);
 const scU16 = new Int32Array(256);
 const scV16 = new Int32Array(256);
 const scIdx = new Uint8Array(384);
+const scRotIdx = new Uint8Array(384);
 const scGnx = new Float64Array(256);
 const scGny = new Float64Array(256);
 const scGnz = new Float64Array(256);
@@ -66,7 +32,6 @@ const scPredC = new Int16Array(256);
 const scFifoA = new Int16Array(16);
 const scFifoB = new Int16Array(16);
 const scFifoOpp = new Int16Array(16);
-const scOctOut = new Int32Array(2);
 
 interface StreamCursor {
   bytes: Uint8Array;
@@ -78,29 +43,6 @@ interface RawBitReader {
   pos: number;
   bitAcc: number;
   bitCnt: number;
-}
-
-// O(1) loop-free Exp+RawBits (sub=2) signed residual decoder!
-function readExpSigned(c: StreamCursor, rb: RawBitReader): number {
-  const sym = c.bytes[c.pos++];
-  let u: number;
-  if (sym < 16) {
-    u = sym;
-  } else {
-    const adj = sym - 16;
-    const bl = (adj >>> 2) + 4;
-    const extra = bl - 2; // 2..14
-    const top = 4 | (adj & 3);
-    while (rb.bitCnt < extra) {
-      rb.bitAcc |= rb.bytes[rb.pos++] << rb.bitCnt;
-      rb.bitCnt += 8;
-    }
-    const low = rb.bitAcc & ((1 << extra) - 1);
-    rb.bitAcc >>>= extra;
-    rb.bitCnt -= extra;
-    u = (top << extra) | low;
-  }
-  return (u >>> 1) ^ -(u & 1);
 }
 
 /**
@@ -150,12 +92,59 @@ function decodeClustersIntoGpuBitPack(
   let prevClU0 = 32768;
   let prevClV0 = 32768;
 
+  // Hoist all stream cursors & RawBitReader state into local variables so V8 TurboFan keeps them in registers!
+  const tcBytes = cTriCode.bytes;
+  const teBytes = cTriExtra.bytes;
+  const dxBytes = cDx.bytes;
+  const dyBytes = cDy.bytes;
+  const dzBytes = cDz.bytes;
+  const nxBytes = cNx.bytes;
+  const nyBytes = cNy.bytes;
+  const cavBytes = cCav.bytes;
+  const uvUBytes = cUvU.bytes;
+  const uvVBytes = cUvV.bytes;
+  const rbBytes = rb.bytes;
+
+  let tcPos = cTriCode.pos;
+  let tePos = cTriExtra.pos;
+  let dxPos = cDx.pos;
+  let dyPos = cDy.pos;
+  let dzPos = cDz.pos;
+  let nxPos = cNx.pos;
+  let nyPos = cNy.pos;
+  let cavPos = cCav.pos;
+  let uvUPos = cUvU.pos;
+  let uvVPos = cUvV.pos;
+  let rbPos = rb.pos;
+  let rbAcc = rb.bitAcc;
+  let rbCnt = rb.bitCnt;
+
+  const readExp = (sym: number): number => {
+    let u: number;
+    if (sym < 16) {
+      u = sym;
+    } else {
+      const adj = sym - 16;
+      const extra = (adj >>> 2) + 2; // 2..14
+      const top = 4 | (adj & 3);
+      while (rbCnt < extra) {
+        rbAcc |= rbBytes[rbPos++] << rbCnt;
+        rbCnt += 8;
+      }
+      const low = rbAcc & ((1 << extra) - 1);
+      rbAcc >>>= extra;
+      rbCnt -= extra;
+      u = (top << extra) | low;
+    }
+    return (u >>> 1) ^ -(u & 1);
+  };
+
   for (let c = 0; c < clCount; c++) {
     const hOff = clHdrBase + (clStartIdx + c) * 2;
     const nv = bytes[hOff + 0];
     const nt = bytes[hOff + 1];
 
-    // 1. Decode Edge-FIFO triangles & build parallelogram vertex predictors + track maxTriDelta
+    // 1. Decode Edge-FIFO triangles & build parallelogram vertex predictors + pre-rotate min-index CCW tris!
     scPredA.fill(-1, 0, nv);
     scPredB.fill(-1, 0, nv);
     scPredC.fill(-1, 0, nv);
@@ -165,11 +154,6 @@ function decodeClustersIntoGpuBitPack(
     let fifoHead = 0;
     let hwm = 0;
     let maxTriDelta = 1;
-
-    const tcBytes = cTriCode.bytes;
-    const teBytes = cTriExtra.bytes;
-    let tcPos = cTriCode.pos;
-    let tePos = cTriExtra.pos;
 
     for (let ti = 0; ti < nt; ti++) {
       const code = tcBytes[tcPos++];
@@ -202,9 +186,10 @@ function decodeClustersIntoGpuBitPack(
         n2 = d2 === 0 ? hwm++ : hwm - d2;
       }
 
-      scIdx[ti * 3 + 0] = n0;
-      scIdx[ti * 3 + 1] = n1;
-      scIdx[ti * 3 + 2] = n2;
+      const t3 = ti * 3;
+      scIdx[t3 + 0] = n0;
+      scIdx[t3 + 1] = n1;
+      scIdx[t3 + 2] = n2;
 
       let v0 = n0;
       let v1 = n1;
@@ -214,6 +199,9 @@ function decodeClustersIntoGpuBitPack(
       } else if (n2 < v0 && n2 < n1) {
         v0 = n2; v1 = n0; v2 = n1;
       }
+      scRotIdx[t3 + 0] = v0;
+      scRotIdx[t3 + 1] = v1;
+      scRotIdx[t3 + 2] = v2;
       const d1 = v1 - v0;
       const d2 = v2 - v0;
       if (d1 > maxTriDelta) maxTriDelta = d1;
@@ -236,8 +224,6 @@ function decodeClustersIntoGpuBitPack(
         fifoHead = (fifoHead + 1) & 15;
       }
     }
-    cTriCode.pos = tcPos;
-    cTriExtra.pos = tePos;
 
     // 2. Pass 1: Decode parallelogram-predicted lattice positions, 6-bit cavity & linear cluster-delta UVs
     let minX = posMax;
@@ -278,9 +264,9 @@ function decodeClustersIntoGpuBitPack(
         pv = scV16[pa];
       }
 
-      const gx = px + readExpSigned(cDx, rb);
-      const gy = py + readExpSigned(cDy, rb);
-      const gz = pz + readExpSigned(cDz, rb);
+      const gx = px + readExp(dxBytes[dxPos++]);
+      const gy = py + readExp(dyBytes[dyPos++]);
+      const gz = pz + readExp(dzBytes[dzPos++]);
       scGx[i] = gx;
       scGy[i] = gy;
       scGz[i] = gz;
@@ -293,11 +279,11 @@ function decodeClustersIntoGpuBitPack(
       if (gz > maxZ) maxZ = gz;
 
       if (!hasUvs) {
-        scCav[i] = (pcav + readExpSigned(cCav, rb)) & 0x3f;
+        scCav[i] = (pcav + readExp(cavBytes[cavPos++])) & 0x3f;
       } else {
         scCav[i] = 63;
-        const qu = (pu + readExpSigned(cUvU, rb)) & 0xffff;
-        const qv = (pv + readExpSigned(cUvV, rb)) & 0xffff;
+        const qu = (pu + readExp(uvUBytes[uvUPos++])) & 0xffff;
+        const qv = (pv + readExp(uvVBytes[uvVPos++])) & 0xffff;
         scU16[i] = qu;
         scV16[i] = qv;
         if (qu < minU) minU = qu;
@@ -389,9 +375,35 @@ function decodeClustersIntoGpuBitPack(
     const dMask = (1 << triDeltaBits) - 1;
 
     for (let i = 0; i < nv; i++) {
-      packOct(scGnx[i], scGny[i], scGnz[i], 127, 128, 0xff, scOctOut);
-      const nx = (scOctOut[0] + readExpSigned(cNx, rb)) & 0xff;
-      const ny = (scOctOut[1] + readExpSigned(cNy, rb)) & 0xff;
+      // Inlined bit-exact double-precision octahedral quantization (zero call / array overhead!)
+      let gnx = scGnx[i];
+      let gny = scGny[i];
+      let gnz = scGnz[i];
+      const nLen = Math.sqrt(gnx * gnx + gny * gny + gnz * gnz);
+      if (nLen > 1e-12) {
+        gnx /= nLen;
+        gny /= nLen;
+        gnz /= nLen;
+      } else {
+        gnx = 0;
+        gny = 1;
+        gnz = 0;
+      }
+      const l1 = Math.abs(gnx) + Math.abs(gny) + Math.abs(gnz);
+      let ox = l1 > 1e-12 ? gnx / l1 : 0;
+      let oy = l1 > 1e-12 ? gny / l1 : 0;
+      if (gnz < 0) {
+        const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+        const ty = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
+        ox = tx;
+        oy = ty;
+      }
+      let ix = Math.floor(ox * 127 + 0.5);
+      if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
+      let iy = Math.floor(oy * 127 + 0.5);
+      if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
+      const nx = (((ix + 128) & 0xff) + readExp(nxBytes[nxPos++])) & 0xff;
+      const ny = (((iy + 128) & 0xff) + readExp(nyBytes[nyPos++])) & 0xff;
 
       if (bx > 0) {
         const v = (scGx[i] - minX) & bxMask;
@@ -440,20 +452,14 @@ function decodeClustersIntoGpuBitPack(
       }
     }
 
-    // 6. Write bit-packed min-rotated CCW delta triangles seamlessly at exact `triBitOff`!
+    // 6. Write bit-packed pre-rotated CCW delta triangles seamlessly at exact `triBitOff` (zero branches!)
+    const d2Shift = idxBits + triDeltaBits;
     for (let ti = 0; ti < nt; ti++) {
-      const n0 = scIdx[ti * 3 + 0];
-      const n1 = scIdx[ti * 3 + 1];
-      const n2 = scIdx[ti * 3 + 2];
-      let v0 = n0;
-      let v1 = n1;
-      let v2 = n2;
-      if (n1 < v0 && n1 <= n2) {
-        v0 = n1; v1 = n2; v2 = n0;
-      } else if (n2 < v0 && n2 < n1) {
-        v0 = n2; v1 = n0; v2 = n1;
-      }
-      const packedTri = (v0 & idxMask) | (((v1 - v0) & dMask) << idxBits) | (((v2 - v0) & dMask) << (idxBits + triDeltaBits));
+      const t3 = ti * 3;
+      const v0 = scRotIdx[t3 + 0];
+      const v1 = scRotIdx[t3 + 1];
+      const v2 = scRotIdx[t3 + 2];
+      const packedTri = (v0 & idxMask) | (((v1 - v0) & dMask) << idxBits) | (((v2 - v0) & dMask) << d2Shift);
       wAcc |= packedTri << wBits;
       wBits += triBits;
       if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (packedTri >>> (triBits - wBits)) : 0; }
@@ -463,7 +469,18 @@ function decodeClustersIntoGpuBitPack(
     }
   }
 
-  // Align RawBitReader to byte boundary at end of page (matches C++ sRawBits.flush()!)
+  // Sync hoisted stream cursors back & align RawBitReader to byte boundary (matches C++ sRawBits.flush()!)
+  cTriCode.pos = tcPos;
+  cTriExtra.pos = tePos;
+  cDx.pos = dxPos;
+  cDy.pos = dyPos;
+  cDz.pos = dzPos;
+  cNx.pos = nxPos;
+  cNy.pos = nyPos;
+  cCav.pos = cavPos;
+  cUvU.pos = uvUPos;
+  cUvV.pos = uvVPos;
+  rb.pos = rbPos;
   rb.bitAcc = 0;
   rb.bitCnt = 0;
 

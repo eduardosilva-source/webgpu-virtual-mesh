@@ -928,5 +928,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "cycle37-zerogc-cpu-fastdecode",
+    "timestamp": "2026-12-03T14:56:18.974Z",
+    "steadyAvgGpuMs": 2.657,
+    "steadyAvgFps": 376.4,
+    "steadyPassAvg": {
+      "cullMs": 0.387,
+      "shadowMs": 0,
+      "prezMs": 1.481,
+      "gtaoMs": 0.218,
+      "mainMs": 0.404,
+      "volMs": 0.08,
+      "postMs": 0.088
+    },
+    "flightAvgGpuP50Ms": 2.35,
+    "flightAvgGpuP95Ms": 3.74,
+    "flightAvgGpuFps": 419,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 33.9,
+    "flightMaxRafMs": 34.9,
+    "flightAvgCpuP50Ms": 1.1,
+    "flightAvgCpuP95Ms": 1.9,
+    "flightMaxCpuMs": 2.7,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 108.62,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

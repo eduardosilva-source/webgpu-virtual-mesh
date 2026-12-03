@@ -57,10 +57,17 @@ export class StreamingManager {
 
   // Page-level demand derived strictly from visible missing groups + their narrow 1-2 ancestor cones!
   private pageDemandPriorities = new Map<number, number>();
-  private lastKnownPriorities = new Map<number, number>();
+  private lastKnownPriorities: Uint32Array;
   private readyToInstall = new Map<number, Uint8Array>();
   private readyDeferCounts = new Map<number, number>();
   private protectedAncestors = new Set<number>();
+
+  // Zero-GC flat-array scratch buffers for main-thread onGpuFeedback() (replaces per-frame Map hashing!)
+  private visitedGroupPrio: Uint32Array;
+  private visitedGroupList: number[] = [];
+  private rawPageDemandArr: Uint32Array;
+  private rawPageDemandList: number[] = [];
+  private newMissingScratch: Array<{ pageId: number; lod: number; prio: number }> = [];
 
   private totalNetworkBytes = 0;
   private totalWireBytes = 0;
@@ -80,6 +87,9 @@ export class StreamingManager {
     this.pool = pool;
     this.totalNetworkBytes = meta.initialBytesDownloaded;
     this.totalWireBytes = meta.initialWireBytes;
+    this.lastKnownPriorities = new Uint32Array(meta.header.totalPages);
+    this.visitedGroupPrio = new Uint32Array(meta.header.totalGroups);
+    this.rawPageDemandArr = new Uint32Array(meta.header.totalPages);
     if ('committedBlocksProvider' in pool && 'pageBlocks' in pool) {
       const p = pool as unknown as {
         pageBlocks: Uint16Array;
@@ -203,27 +213,73 @@ export class StreamingManager {
       return;
     }
 
-    // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone (O(V+E) memoized!)
-    const visitedGroupPrio = new Map<number, number>();
-    const rawPageDemand = new Map<number, number>();
+    // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone (zero-GC flat Uint32Array!)
+    const visitedPrio = this.visitedGroupPrio;
+    const visitedList = this.visitedGroupList;
+    const rawDemand = this.rawPageDemandArr;
+    const rawList = this.rawPageDemandList;
+    visitedList.length = 0;
+    rawList.length = 0;
     const protectedRes = new Set<number>();
     const totalGroups = this.meta.header.totalGroups;
 
-    for (let gid = 0; gid < totalGroups; gid++) {
-      const prio = groupRequests[gid];
-      if (prio === 0) continue;
-      if (this.pool.isGroupReady(gid)) continue;
-      this.addGroupDemandWithAncestors(gid, prio, visitedGroupPrio, rawPageDemand, protectedRes);
+    // 4-way unrolled sparse scan with exact early-exit once all reportedRequestedGroups are found!
+    const targetNonZero = reportedRequestedGroups > 0 ? reportedRequestedGroups : 0x7fffffff;
+    let foundNonZero = 0;
+    let gid = 0;
+    const end4 = totalGroups & ~3;
+    for (; gid < end4; gid += 4) {
+      const p0 = groupRequests[gid];
+      const p1 = groupRequests[gid + 1];
+      const p2 = groupRequests[gid + 2];
+      const p3 = groupRequests[gid + 3];
+      if ((p0 | p1 | p2 | p3) === 0) continue;
+      if (p0 !== 0) {
+        foundNonZero++;
+        if (!this.pool.isGroupReady(gid)) {
+          this.addGroupDemandWithAncestors(gid, p0, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
+        }
+      }
+      if (p1 !== 0) {
+        foundNonZero++;
+        if (!this.pool.isGroupReady(gid + 1)) {
+          this.addGroupDemandWithAncestors(gid + 1, p1, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
+        }
+      }
+      if (p2 !== 0) {
+        foundNonZero++;
+        if (!this.pool.isGroupReady(gid + 2)) {
+          this.addGroupDemandWithAncestors(gid + 2, p2, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
+        }
+      }
+      if (p3 !== 0) {
+        foundNonZero++;
+        if (!this.pool.isGroupReady(gid + 3)) {
+          this.addGroupDemandWithAncestors(gid + 3, p3, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
+        }
+      }
+      if (foundNonZero >= targetNonZero) break;
+    }
+    if (foundNonZero < targetNonZero) {
+      for (; gid < totalGroups; gid++) {
+        const prio = groupRequests[gid];
+        if (prio === 0) continue;
+        foundNonZero++;
+        if (!this.pool.isGroupReady(gid)) {
+          this.addGroupDemandWithAncestors(gid, prio, visitedPrio, visitedList, rawDemand, rawList, protectedRes);
+        }
+        if (foundNonZero >= targetNonZero) break;
+      }
     }
 
     this.protectedAncestors = protectedRes;
 
     // 2. Cancel completely stale in-flight batches FIRST so they don't eat capacity budget!
-    if (this.activeBatches.size > 0 && rawPageDemand.size > 0) {
+    if (this.activeBatches.size > 0 && rawList.length > 0) {
       for (const batch of this.activeBatches.values()) {
         let stillWanted = false;
         for (let i = 0; i < batch.pageIds.length; i++) {
-          if (rawPageDemand.has(batch.pageIds[i])) {
+          if (rawDemand[batch.pageIds[i]] !== 0) {
             stillWanted = true;
             break;
           }
@@ -240,7 +296,7 @@ export class StreamingManager {
     // Drop stale un-installed ready pages that are no longer demanded when pool is full
     if (this.readyToInstall.size > 0 && !this.pool.hasFreeSlots()) {
       for (const pid of this.readyToInstall.keys()) {
-        if (!rawPageDemand.has(pid)) {
+        if (rawDemand[pid] === 0) {
           this.readyToInstall.delete(pid);
           this.readyDeferCounts.delete(pid);
         }
@@ -249,9 +305,13 @@ export class StreamingManager {
 
     // 3. Exact-capacity admission planning: ONLY approve as many new pages as have verified slots!
     let alreadyCommitted = 0;
-    const newMissing: Array<{ pageId: number; lod: number; prio: number }> = [];
-    for (const [pid, prio] of rawPageDemand.entries()) {
-      this.lastKnownPriorities.set(pid, prio);
+    const newMissing = this.newMissingScratch;
+    newMissing.length = 0;
+    const lastKnown = this.lastKnownPriorities;
+    for (let i = 0; i < rawList.length; i++) {
+      const pid = rawList[i];
+      const prio = rawDemand[pid];
+      lastKnown[pid] = prio;
       if (this.pool.isResident(pid)) continue;
       if (this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
         alreadyCommitted++;
@@ -274,15 +334,24 @@ export class StreamingManager {
       protectedRes
     );
 
-    const nextPageDemand = new Map<number, number>();
-    for (const [pid, prio] of rawPageDemand.entries()) {
+    const demandMap = this.pageDemandPriorities;
+    demandMap.clear();
+    for (let i = 0; i < rawList.length; i++) {
+      const pid = rawList[i];
+      const prio = rawDemand[pid];
       if (admitted.has(pid) || this.inFlightPages.has(pid) || this.readyToInstall.has(pid)) {
-        nextPageDemand.set(pid, prio);
+        demandMap.set(pid, prio);
       }
+      rawDemand[pid] = 0; // O(demanded) sparse reset!
     }
+    for (let i = 0; i < visitedList.length; i++) {
+      visitedPrio[visitedList[i]] = 0; // O(visited) sparse reset!
+    }
+    rawList.length = 0;
+    visitedList.length = 0;
+    newMissing.length = 0;
 
-    this.lastDemandCount = nextPageDemand.size;
-    this.pageDemandPriorities = nextPageDemand;
+    this.lastDemandCount = demandMap.size;
 
     this.pumpNetworkQueue();
   }
@@ -290,18 +359,24 @@ export class StreamingManager {
   private addGroupDemandWithAncestors(
     gid: number,
     prio: number,
-    visitedGroupPrio: Map<number, number>,
-    pageDemand: Map<number, number>,
+    visitedGroupPrio: Uint32Array,
+    visitedGroupList: number[],
+    rawPageDemand: Uint32Array,
+    rawPageDemandList: number[],
     protectedResident: Set<number>
   ): void {
-    const prev = visitedGroupPrio.get(gid) ?? 0;
+    const prev = visitedGroupPrio[gid];
     if (prio <= prev) return; // O(V + E) memoization!
-    visitedGroupPrio.set(gid, prio);
+    if (prev === 0) visitedGroupList.push(gid);
+    visitedGroupPrio[gid] = prio;
 
     const g = this.meta.groups[gid];
     if (!this.pool.isResident(g.pageId)) {
-      const existingP = pageDemand.get(g.pageId) ?? 0;
-      if (prio > existingP) pageDemand.set(g.pageId, prio);
+      const existingP = rawPageDemand[g.pageId];
+      if (prio > existingP) {
+        if (existingP === 0) rawPageDemandList.push(g.pageId);
+        rawPageDemand[g.pageId] = prio;
+      }
     } else {
       protectedResident.add(g.pageId);
     }
@@ -315,7 +390,9 @@ export class StreamingManager {
           pg,
           Math.min(0x0fffffff, prio + 1),
           visitedGroupPrio,
-          pageDemand,
+          visitedGroupList,
+          rawPageDemand,
+          rawPageDemandList,
           protectedResident
         );
       } else {
@@ -348,7 +425,7 @@ export class StreamingManager {
         continue;
       }
       const payload = this.readyToInstall.get(pid)!;
-      const prio = this.pageDemandPriorities.get(pid) ?? this.lastKnownPriorities.get(pid) ?? 1;
+      const prio = this.pageDemandPriorities.get(pid) ?? (this.lastKnownPriorities[pid] || 1);
       toInstall.push({ pageId: pid, payload, priority: prio });
     }
 
@@ -624,7 +701,7 @@ export class StreamingManager {
     this.activeBatches.clear();
     this.inFlightPages.clear();
     this.pageDemandPriorities.clear();
-    this.lastKnownPriorities.clear();
+    this.lastKnownPriorities.fill(0);
     this.readyToInstall.clear();
     this.readyDeferCounts.clear();
     this.protectedAncestors.clear();
