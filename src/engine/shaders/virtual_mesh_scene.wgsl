@@ -29,6 +29,8 @@ struct SceneInstUniforms {
   visInstMeta: vec4<u32>,                // x = visInstCount, y = useCompactList (1 or 0), z = fullWgX, w = globalInstOffset
   visInstPack: array<vec4<u32>, 8>,      // 128 compact visible instance IDs packed 4x u8 per u32
   visInstMaxWgX: array<vec4<u32>, 16>,   // 128 exact conservative per-instance LOD cutoff wgX packed 2x u16 per u32
+  curView: mat4x4<f32>,                  // current-frame view matrix for Phase-2 / warmup Hi-Z occlusion culling
+  curProj: mat4x4<f32>,                  // current-frame proj matrix for Phase-2 / warmup Hi-Z occlusion culling
 };
 
 struct SceneLightUniforms {
@@ -87,8 +89,8 @@ struct GlobalVisControl {
   // 32..47: global atomic counters
   totalVisClusters: atomic<u32>,
   totalSurvTris: atomic<u32>,
-  pad0: u32,
-  pad1: u32,
+  p1VisCount: u32,
+  visStartIdx: u32,
   // 48..63: pad to 64 bytes
   pad2: u32,
   pad3: u32,
@@ -130,11 +132,8 @@ struct SceneControlBlock {
 
   // 128-bit GPU instance Hi-Z visibility mask at byte offset 96 (4 x u32 = 16 bytes)
   instHizMask: array<u32, 4>,
-  // Pad to 128-byte stride per group
-  pad2: u32,
-  pad3: u32,
-  pad4: u32,
-  pad5: u32,
+  // 128-bit GPU Phase-2 rescued instance mask at byte offset 112 (4 x u32 = 16 bytes -> exact 128B stride!)
+  instP2Mask: array<u32, 4>,
 };
 
 struct SceneAllControl {
@@ -169,6 +168,7 @@ struct SceneSurface {
 var<workgroup> smInstHizMask: array<atomic<u32>, 4>;
 
 @group(1) @binding(0) var cHizTex: texture_2d<f32>;
+@group(1) @binding(1) var cHizTexCur: texture_2d<f32>;
 
 fn getGroupState(gid: u32) -> u32 {
   let base = u.params1.y;
@@ -253,15 +253,21 @@ fn isOccludedByHiZEx(sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
   let isMotion = !forceCurrent && ((u.params0.z & 64u) != 0u);
   let rScale = select(1.03, 1.14, isMotion);
   let r = sphereIn.w * rScale;
-  let viewC = (u.prevView * vec4<f32>(sphereIn.xyz, 1.0)).xyz;
+  var vMat = u.prevView;
+  var pMat = u.prevProj;
+  if (forceCurrent) {
+    vMat = u.curView;
+    pMat = u.curProj;
+  }
+  let viewC = (vMat * vec4<f32>(sphereIn.xyz, 1.0)).xyz;
   let z = -viewC.z;
   let nearP = max(u.matExtra.z, 0.1);
   if (z - r <= nearP + 0.05) {
     return false;
   }
 
-  let p00 = u.prevProj[0][0];
-  let p11 = u.prevProj[1][1];
+  let p00 = pMat[0][0];
+  let p11 = pMat[1][1];
 
   let cx = viewC.x;
   let lx2 = cx * cx + z * z;
@@ -300,7 +306,7 @@ fn isOccludedByHiZEx(sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
   }
 
   // When camera is moving, spheres extending past the previous viewport edge could rotate into view;
-  // when stationary (prevView == curView), clamping NDC to [-1, 1] is 100% mathematically conservative!
+  // when stationary or testing against current-frame Hi-Z, clamping NDC to [-1, 1] is 100% mathematically conservative!
   if (isMotion && (minNdcX < -1.0 || maxNdcX > 1.0 || minNdcY < -1.0 || maxNdcY > 1.0)) {
     return false;
   }
@@ -314,7 +320,7 @@ fn isOccludedByHiZEx(sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
   }
 
   let zNearSphere = z - r;
-  let clipZ = u.prevProj[2][2] * (-zNearSphere) + u.prevProj[3][2];
+  let clipZ = pMat[2][2] * (-zNearSphere) + pMat[3][2];
   let ndcZMin = clipZ / zNearSphere;
 
   let rectW = (uvMaxX - uvMinX) * f32(hizW0);
@@ -329,11 +335,22 @@ fn isOccludedByHiZEx(sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
   let y0 = min(u32(floor(uvMinY * f32(mipH))), mipH - 1u);
   let y1 = min(u32(floor(uvMaxY * f32(mipH))), mipH - 1u);
 
-  // Fast 4-corner monotone early-out (visible clusters exit immediately in 4 loads!)
-  let d00 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y0)), i32(mip)).r;
-  let d10 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y0)), i32(mip)).r;
-  let d01 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y1)), i32(mip)).r;
-  let d11 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y1)), i32(mip)).r;
+  let mipI = i32(mip);
+  var d00: f32;
+  var d10: f32;
+  var d01: f32;
+  var d11: f32;
+  if (forceCurrent) {
+    d00 = textureLoad(cHizTexCur, vec2<i32>(i32(x0), i32(y0)), mipI).r;
+    d10 = textureLoad(cHizTexCur, vec2<i32>(i32(x1), i32(y0)), mipI).r;
+    d01 = textureLoad(cHizTexCur, vec2<i32>(i32(x0), i32(y1)), mipI).r;
+    d11 = textureLoad(cHizTexCur, vec2<i32>(i32(x1), i32(y1)), mipI).r;
+  } else {
+    d00 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y0)), mipI).r;
+    d10 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y0)), mipI).r;
+    d01 = textureLoad(cHizTex, vec2<i32>(i32(x0), i32(y1)), mipI).r;
+    d11 = textureLoad(cHizTex, vec2<i32>(i32(x1), i32(y1)), mipI).r;
+  }
   let maxCornerZ = max(max(d00, d10), max(d01, d11));
   if (ndcZMin <= (maxCornerZ + (1.0 - maxCornerZ) * 0.008 + 0.00001)) {
     return false;
@@ -343,7 +360,12 @@ fn isOccludedByHiZEx(sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
     for (var y = y0; y <= y1; y = y + 1u) {
       for (var x = x0; x <= x1; x = x + 1u) {
         if ((x == x0 || x == x1) && (y == y0 || y == y1)) { continue; }
-        let d = textureLoad(cHizTex, vec2<i32>(i32(x), i32(y)), i32(mip)).r;
+        var d: f32;
+        if (forceCurrent) {
+          d = textureLoad(cHizTexCur, vec2<i32>(i32(x), i32(y)), mipI).r;
+        } else {
+          d = textureLoad(cHizTex, vec2<i32>(i32(x), i32(y)), mipI).r;
+        }
         if (ndcZMin <= (d + (1.0 - d) * 0.008 + 0.00001)) {
           return false;
         }
@@ -388,6 +410,8 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
       allCtrl.global.visFirstInstance = 0u;
       atomicStore(&allCtrl.global.totalVisClusters, 0u);
       atomicStore(&allCtrl.global.totalSurvTris, 0u);
+      allCtrl.global.p1VisCount = 0u;
+      allCtrl.global.visStartIdx = 0u;
     }
 
     // firstInstance MUST be 0 for universal WebGPU 1.0 Core compatibility;
@@ -433,27 +457,57 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
   let aMin = u.aabbMinAndPageStride.xyz;
   let aExtQ = u.aabbExtentAndTotalClusters.xyz * invPosMax;
   let doInstHiZ = (u.matExtra.y <= 0.5) && ((u.params0.z & 16u) != 0u) && (u.hizInfo.w != 0u);
+  let runPhase2 = (u.matExtra.y <= 0.5) && ((u.params0.z & 512u) != 0u);
   for (var s = lid.x; s < visCount; s = s + 64u) {
     let idx = getVisibleInstIdx(s);
-    if (doInstHiZ && isOccludedByHiZ(instances[idx].worldSphere)) {
-      continue;
-    }
-    if (s < 128u) {
+    let occlPrev = doInstHiZ && isOccludedByHiZ(instances[idx].worldSphere);
+    if (!occlPrev && s < 128u) {
       atomicOr(&smInstHizMask[s >> 5u], 1u << (s & 31u));
     }
-    let m = instances[idx].model;
-    let mQuant = mat4x4<f32>(
-      m[0] * aExtQ.x,
-      m[1] * aExtQ.y,
-      m[2] * aExtQ.z,
-      m * vec4<f32>(aMin, 1.0)
-    );
-    cInstMvpNorm[globalInstOffset + idx] = u.viewProj * mQuant;
+    // Always populate cInstMvpNorm when not occluded OR when Phase-2 disocclusion rescue may revive this instance!
+    if (!occlPrev || runPhase2) {
+      let m = instances[idx].model;
+      let mQuant = mat4x4<f32>(
+        m[0] * aExtQ.x,
+        m[1] * aExtQ.y,
+        m[2] * aExtQ.z,
+        m * vec4<f32>(aMin, 1.0)
+      );
+      cInstMvpNorm[globalInstOffset + idx] = u.viewProj * mQuant;
+    }
   }
 
   workgroupBarrier();
   if (lid.x < 4u) {
     allCtrl.groups[groupIdx].instHizMask[lid.x] = atomicLoad(&smInstHizMask[lid.x]);
+    allCtrl.groups[groupIdx].instP2Mask[lid.x] = 0u;
+  }
+}
+
+@compute @workgroup_size(64)
+fn reset_scene_phase2(@builtin(local_invocation_id) lid: vec3<u32>) {
+  let groupIdx = bitcast<u32>(u.matExtra.w);
+  if (lid.x < 4u) {
+    atomicStore(&smInstHizMask[lid.x], 0u);
+  }
+  workgroupBarrier();
+
+  let visCount = min(u.visInstMeta.x, 128u);
+  for (var s = lid.x; s < visCount; s = s + 64u) {
+    let wIdx = s >> 5u;
+    let bit = 1u << (s & 31u);
+    if ((allCtrl.groups[groupIdx].instHizMask[wIdx] & bit) != 0u) {
+      continue;
+    }
+    let idx = getVisibleInstIdx(s);
+    if (!isOccludedByHiZEx(instances[idx].worldSphere, true)) {
+      atomicOr(&smInstHizMask[wIdx], bit);
+    }
+  }
+
+  workgroupBarrier();
+  if (lid.x < 4u) {
+    allCtrl.groups[groupIdx].instP2Mask[lid.x] = atomicLoad(&smInstHizMask[lid.x]);
   }
 }
 
@@ -742,7 +796,7 @@ fn cull_scene(
     return;
   }
   if (!isShadow && (flags & 16u) != 0u && isOccludedByHiZ(wCullSphere)) {
-    if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].occludedCulled, 1u); }
+    if (recordStats && (flags & 512u) == 0u) { atomicAdd(&allCtrl.groups[groupIdx].occludedCulled, 1u); }
     return;
   }
 
@@ -834,6 +888,221 @@ fn cull_scene(
     let globalInstIdx = u.visInstMeta.w + instIdx;
     let groupIdPlus1 = select(0u, (groupIdx + 1u) & 31u, !isShadow);
     visibleList[visIdx] = VisibleInstCluster(
+      cid,
+      ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
+      ((bv & 31u) << 25u) | (groupIdPlus1 << 20u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),
+      dataBaseWord,
+      h0,
+      h1,
+      h2Packed,
+      uvMin
+    );
+    if (recordStats) {
+      atomicAdd(&allCtrl.groups[groupIdx].visibleClusters, 1u);
+      atomicAdd(&allCtrl.groups[groupIdx].visibleTriangles, triCnt);
+      if (isFallback) {
+        atomicAdd(&allCtrl.groups[groupIdx].fallbackClusters, 1u);
+      }
+    }
+  }
+}
+
+// Phase-2 Exact Dis-Occlusion Rescue Pass (runs ONLY when camera is moving or pages installed):
+// Re-tests every instance & cluster skipped by prev-frame Hi-Z against the fresh current-frame Hi-Z pyramid
+// built from Phase-1 depth, rescuing 100% of newly dis-occluded geometry with zero duplicates and zero holes!
+@compute @workgroup_size(64)
+fn cull_scene_phase2(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>
+) {
+  let totalClusters = u.params1.z;
+  let visCount = u.visInstMeta.x;
+  let cid = gid.x;
+  let visSlot = gid.y;
+  if (cid >= totalClusters || visSlot >= visCount) { return; }
+
+  let groupIdx = bitcast<u32>(u.matExtra.w);
+  var inP1 = true;
+  var inP2 = false;
+  if (visSlot < 128u) {
+    let wIdx = visSlot >> 5u;
+    let bit = 1u << (visSlot & 31u);
+    inP1 = (allCtrl.groups[groupIdx].instHizMask[wIdx] & bit) != 0u;
+    inP2 = (allCtrl.groups[groupIdx].instP2Mask[wIdx] & bit) != 0u;
+    if (!inP1 && !inP2) { return; }
+  }
+  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
+  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
+  if (wid.x >= instMaxWgX) { return; }
+
+  let instIdx = getVisibleInstIdx(visSlot);
+  let flags = u.params0.z;
+  if (u.visInstMeta.y == 0u && (flags & 1u) != 0u && !sphereInFrustum(instances[instIdx].worldSphere)) { return; }
+
+  let model = instances[instIdx].model;
+  let sc = instances[instIdx].instInfo.x;
+  let cullCamPos = u.cullCamPosAndThresh.xyz;
+  let errorThreshold = u.cullCamPosAndThresh.w;
+  let projScale = u.camPosAndProjScale.w;
+
+  let hotBase = cid * 6u;
+  let parentErrRaw = bitcast<f32>(clustersRaw[hotBase + 4u]);
+  let lodAndGroup = clustersRaw[hotBase + 5u];
+  let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
+  let hasBypass = ((flags & 256u) != 0u) && (u.visInstMeta.y == 0u || (rawMaxWgX & 0x8000u) != 0u);
+  let isUniformScale = instances[instIdx].instInfo.z > 0.5;
+  var lCam = vec3<f32>(0.0);
+  if (isUniformScale) {
+    let invSc2 = 1.0 / (sc * sc);
+    let camD = cullCamPos - model[3].xyz;
+    lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
+  }
+  var parentErrPx: f32;
+  if (parentErrRaw > 1e20) {
+    parentErrPx = 1e20;
+  } else if (parentErrRaw < 0.0) {
+    parentErrPx = 0.0;
+  } else if (isUniformScale) {
+    let ps = vec4<f32>(
+      bitcast<f32>(clustersRaw[hotBase + 0u]),
+      bitcast<f32>(clustersRaw[hotBase + 1u]),
+      bitcast<f32>(clustersRaw[hotBase + 2u]),
+      bitcast<f32>(clustersRaw[hotBase + 3u])
+    );
+    let dist = max(length(ps.xyz - lCam) - ps.w, 0.08 / sc);
+    parentErrPx = (parentErrRaw * projScale) / dist;
+  } else {
+    let ps = vec4<f32>(
+      bitcast<f32>(clustersRaw[hotBase + 0u]),
+      bitcast<f32>(clustersRaw[hotBase + 1u]),
+      bitcast<f32>(clustersRaw[hotBase + 2u]),
+      bitcast<f32>(clustersRaw[hotBase + 3u])
+    );
+    let wPs = transformSphereMat(ps, model, sc);
+    parentErrPx = projectError(parentErrRaw * sc, wPs, cullCamPos, projScale);
+  }
+  if (parentErrPx <= errorThreshold) {
+    if (!hasBypass || !isForceRefine(ownGroupId)) { return; }
+  }
+
+  let coldBase = totalClusters * 6u + cid * 14u;
+  let pageId = clustersRaw[coldBase + 10u] & 0xFFFFu;
+  let slot = pageTable[pageId];
+  let ownGrpReady = isGroupReady(ownGroupId);
+  if (slot == PAGE_NOT_RESIDENT && ownGrpReady) { return; }
+  let isReady = (slot != PAGE_NOT_RESIDENT) && ownGrpReady;
+
+  let childGroupId = clustersRaw[coldBase + 11u];
+  let ownErrRaw = bitcast<f32>(clustersRaw[coldBase + 8u]);
+  var ownErrPx: f32;
+  if (ownErrRaw < 0.0) {
+    ownErrPx = 0.0;
+  } else if (ownErrRaw > 1e20) {
+    ownErrPx = 1e20;
+  } else {
+    let ownSphere = vec4<f32>(
+      bitcast<f32>(clustersRaw[coldBase + 4u]),
+      bitcast<f32>(clustersRaw[coldBase + 5u]),
+      bitcast<f32>(clustersRaw[coldBase + 6u]),
+      bitcast<f32>(clustersRaw[coldBase + 7u])
+    );
+    if (isUniformScale) {
+      let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
+      ownErrPx = (ownErrRaw * projScale) / dist;
+    } else {
+      let wOwn = transformSphereMat(ownSphere, model, sc);
+      ownErrPx = projectError(ownErrRaw * sc, wOwn, cullCamPos, projScale);
+    }
+  }
+  let wantsFiner =
+    (childGroupId != INVALID_GROUP) &&
+    ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(childGroupId)));
+
+  var isFallback = false;
+  if (isReady) {
+    if (wantsFiner) {
+      if (isGroupReady(childGroupId)) { return; }
+      isFallback = true;
+    }
+  } else {
+    if (wantsFiner) { return; }
+  }
+
+  let cullSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[coldBase + 0u]),
+    bitcast<f32>(clustersRaw[coldBase + 1u]),
+    bitcast<f32>(clustersRaw[coldBase + 2u]),
+    bitcast<f32>(clustersRaw[coldBase + 3u])
+  );
+  let wCullSphere = transformSphereMat(cullSphere, model, sc);
+  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) { return; }
+  let normalConePacked = clustersRaw[coldBase + 9u];
+  if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, instIdx, model[3].xyz, cullCamPos)) { return; }
+
+  // Exact Phase-2 complementarity:
+  //   - If instance was active in Phase 1, skip clusters that ALREADY passed prev-HiZ in Phase 1 (zero duplicates!)
+  //   - Re-test against CURRENT-FRAME Hi-Z (cHizTexCur): if still occluded, drop; otherwise rescue!
+  if (inP1 && !isOccludedByHiZ(wCullSphere)) {
+    return;
+  }
+  let recordStats = isReady && ((flags & 128u) != 0u);
+  if (isOccludedByHiZEx(wCullSphere, true)) {
+    if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].occludedCulled, 1u); }
+    return;
+  }
+
+  if (!isReady) {
+    let prio = u32(clamp(parentErrPx * 1024.0, 1.0, 268435455.0)) | 0x80000000u;
+    let prev = atomicMax(&groupRequests[ownGroupId], prio);
+    if (prev == 0u) {
+      atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u);
+    }
+    return;
+  }
+
+  let curF = u.params0.x;
+  if (pageLastUsed[pageId] != curF) {
+    pageLastUsed[pageId] = curF;
+  }
+  if (isFallback && childGroupId != INVALID_GROUP) {
+    let prio = u32(clamp(ownErrPx * 1024.0, 1.0, 268435455.0));
+    let prev = atomicMax(&groupRequests[childGroupId], prio);
+    if (prev == 0u) {
+      atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u);
+    }
+  }
+
+  let clusterDataOff = clustersRaw[coldBase + 12u];
+  let vertCountTriCnt = clustersRaw[coldBase + 13u];
+  let vertCnt = vertCountTriCnt & 0xFFFFu;
+  let triCnt = (vertCountTriCnt >> 16u) & 0x7FFFu;
+  let maxVis = u.params0.w;
+  let gi = atomicAdd(&allCtrl.global.totalVisClusters, 1u);
+  if (gi < maxVis) {
+    let pageStrideWords = bitcast<u32>(u.aabbMinAndPageStride.w);
+    let clusterBaseWord = slot * pageStrideWords + clusterDataOff;
+    let hasUvs = (u.params1.w & 1u) != 0u;
+    let h0 = cPagePool[clusterBaseWord + 0u];
+    let h1 = cPagePool[clusterBaseWord + 1u];
+    let h2 = cPagePool[clusterBaseWord + 2u];
+    var uvMin = 0u;
+    var bu = 0u;
+    var bv = 0u;
+    if (hasUvs) {
+      uvMin = cPagePool[clusterBaseWord + 3u];
+      let h4 = cPagePool[clusterBaseWord + 4u];
+      bu = h4 & 31u;
+      bv = (h4 >> 5u) & 31u;
+    }
+    let bx = (h1 >> 16u) & 31u;
+    let by = (h1 >> 21u) & 31u;
+    let bz = (h1 >> 26u) & 31u;
+    let vertBits = bx + by + bz + select(22u, 16u, hasUvs) + bu + bv;
+    let h2Packed = (h2 & 0xFFFF00FFu) | ((vertBits & 0xFFu) << 8u);
+    let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
+    let globalInstIdx = u.visInstMeta.w + instIdx;
+    let groupIdPlus1 = (groupIdx + 1u) & 31u;
+    visibleList[gi] = VisibleInstCluster(
       cid,
       ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
       ((bv & 31u) << 25u) | (groupIdPlus1 << 20u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),

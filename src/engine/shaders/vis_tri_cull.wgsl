@@ -39,8 +39,8 @@ struct GlobalVisControl {
   visFirstInstance: u32,
   totalVisClusters: atomic<u32>,
   totalSurvTris: atomic<u32>,
-  pad0: u32,
-  pad1: u32,
+  p1VisCount: u32,
+  visStartIdx: u32,
   pad2: u32,
   pad3: u32,
   pad4: u32,
@@ -66,7 +66,8 @@ struct DispatchIndirectArgs {
 // Compact 4 KB LDS vertex cache (up to 256 unique vertices/cluster -> full occupancy on all GPUs!)
 // When clip.w > 1e-4, stores vec4(ndc.xyz, clip.w); otherwise stores raw clip with w <= 1e-4.
 var<workgroup> smPos: array<vec4<f32>, 256>;
-var<workgroup> smTotalCl: u32;
+var<workgroup> smStartCl: u32;
+var<workgroup> smEndCl: u32;
 var<workgroup> smMask: array<atomic<u32>, 4>;
 var<workgroup> smGlobalBase: u32;
 
@@ -85,7 +86,27 @@ fn prepare_tri_cull() {
   tDispatchArgs.wgY = 1u;
   tDispatchArgs.wgZ = 1u;
   tDispatchArgs.pad = 0u;
+  tGlobalCtrl.p1VisCount = n;
+  tGlobalCtrl.visStartIdx = 0u;
   tGlobalCtrl.clampedVisClusters = n;
+  atomicStore(&tGlobalCtrl.visVertexCount, 0u);
+  tGlobalCtrl.visInstanceCount = 1u;
+  tGlobalCtrl.visFirstVertex = 0u;
+  tGlobalCtrl.visFirstInstance = 0u;
+  atomicStore(&tGlobalCtrl.totalSurvTris, 0u);
+}
+
+@compute @workgroup_size(1)
+fn prepare_tri_cull_p2() {
+  let startIdx = tGlobalCtrl.p1VisCount;
+  let endIdx = min(atomicLoad(&tGlobalCtrl.totalVisClusters), tc.maxGlobalVisCl);
+  let cnt = select(0u, endIdx - startIdx, endIdx > startIdx);
+  tDispatchArgs.wgX = min(cnt, 65535u);
+  tDispatchArgs.wgY = 1u;
+  tDispatchArgs.wgZ = 1u;
+  tDispatchArgs.pad = 0u;
+  tGlobalCtrl.visStartIdx = startIdx;
+  tGlobalCtrl.clampedVisClusters = endIdx;
   atomicStore(&tGlobalCtrl.visVertexCount, 0u);
   tGlobalCtrl.visInstanceCount = 1u;
   tGlobalCtrl.visFirstVertex = 0u;
@@ -105,18 +126,21 @@ fn tri_cull_scene(
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
   if (lid.x == 0u) {
-    smTotalCl = tGlobalCtrl.clampedVisClusters;
+    smStartCl = tGlobalCtrl.visStartIdx;
+    smEndCl = tGlobalCtrl.clampedVisClusters;
   }
-  let totalCl = workgroupUniformLoad(&smTotalCl);
+  let startCl = workgroupUniformLoad(&smStartCl);
+  let endCl = workgroupUniformLoad(&smEndCl);
+  let countCl = select(0u, endCl - startCl, endCl > startCl);
 
-  let doTriHiz = tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
+  let doTriHiz = (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
   let vpW = tc.viewportW;
   let vpH = tc.viewportH;
   let hizWF = f32(tc.hizW0);
   let hizHF = f32(tc.hizH0);
   let maxMipF = f32(tc.hizMaxMip);
 
-  for (var visIdx = wid.x; visIdx < totalCl; visIdx = visIdx + 65535u) {
+  for (var visIdx = startCl + wid.x; visIdx < endCl; visIdx = visIdx + 65535u) {
     // Direct workgroup-uniform scalar load into SGPRs -> saves 1 workgroupBarrier() + 24 VGPRs!
     let vis = tVisible[visIdx];
     if (lid.x < 4u) {
@@ -302,7 +326,7 @@ fn tri_cull_scene(
         tOutTris[dst] = vec2<u32>(packedVis, packedIdx);
       }
     }
-    if (totalCl > 65535u) {
+    if (countCl > 65535u) {
       workgroupBarrier();
     }
   }

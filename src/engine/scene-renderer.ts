@@ -40,7 +40,7 @@ fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
 }
 `;
 
-const INST_UNIFORM_BYTES = 832; // 208 floats exact (prevView, prevProj, hizInfo, visInstMeta + 128 u8 visInstPack + 128 u16 visInstMaxWgX!)
+const INST_UNIFORM_BYTES = 960; // 240 floats exact (prevView, prevProj, hizInfo, visInstMeta, visInstPack, visInstMaxWgX, curView, curProj)
 const INST_UNIFORM_STRIDE = 1024; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
 const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
@@ -49,8 +49,8 @@ const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
 const TRI_CULL_PARAM_BYTES = 32; // 8 words exact
 const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
 const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
-const MAX_GLOBAL_VIS_CLUSTERS = 131_072; // 4.0 MB shared visible cluster pool (2x headroom over heaviest aerial)
-const MAX_GLOBAL_SURV_TRIS = 3_000_000; // 12.0 MB shared surviving triangle list (2.8x headroom)
+const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (handles 4K/HiDPI & zero-cull bursts)
+const TARGET_MAX_GLOBAL_SURV_TRIS = 8_388_608; // up to 64 MB surviving triangle list (zero overflow on 4K/HiDPI transitions!)
 
 interface SceneAssetGroup {
   groupIndex: number;
@@ -122,12 +122,15 @@ interface ScreenTargets {
   tileIndirectBuf: GPUBuffer;
   tileListBuf: GPUBuffer;
   visClassifyBG: GPUBindGroup;
-  hizTex: GPUTexture;
-  hizFullView: GPUTextureView;
+  hizTexs: [GPUTexture, GPUTexture];
+  hizFullViews: [GPUTextureView, GPUTextureView];
   hizParamBufs: GPUBuffer[];
-  hizMip0BG: GPUBindGroup;
-  hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>;
-  computeHizBG1: GPUBindGroup;
+  hizMip0BGs: [GPUBindGroup, GPUBindGroup];
+  hizSteps: [
+    Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+    Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+  ];
+  computeHizBG1s: [GPUBindGroup, GPUBindGroup];
   aoTexA: GPUTexture;
   aoViewA: GPUTextureView;
   aoTexB: GPUTexture;
@@ -258,8 +261,9 @@ export class VirtualMeshSceneRenderer {
   private sceneOutTrisBuf: GPUBuffer | null = null;
   private triCullDispatchBuf: GPUBuffer | null = null;
   private prepareTriCullBG: GPUBindGroup | null = null;
-  private triCullBG: GPUBindGroup | null = null;
+  private triCullBGs: [GPUBindGroup, GPUBindGroup] | null = null;
   private visDrawBG: GPUBindGroup | null = null;
+  private maxGlobalSurvTris = TARGET_MAX_GLOBAL_SURV_TRIS;
   private feedbackRing: CoalescedFeedbackRing | null = null;
   private feedbackSources: CoalescedGroupSource[] = [];
   private installAssetCursor = 0;
@@ -315,9 +319,12 @@ export class VirtualMeshSceneRenderer {
 
   // Pipelines
   private resetPipeline!: GPUComputePipeline;
+  private resetPhase2Pipeline!: GPUComputePipeline;
   private cullPipeline!: GPUComputePipeline;
+  private cullPhase2Pipeline!: GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
   private prepareTriCullPipeline!: GPUComputePipeline;
+  private prepareTriCullP2Pipeline!: GPUComputePipeline;
   private triCullPipeline!: GPUComputePipeline;
   private finalizeTriCullPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
@@ -362,6 +369,7 @@ export class VirtualMeshSceneRenderer {
   private prevViewMat = new Float32Array(16);
   private prevProjMat = new Float32Array(16);
   private prevHizValid = false;
+  private prevHizIdx: 0 | 1 = 0;
   // Stationary converged idempotent cull & Hi-Z cache (exact parity with single-asset Studio pipeline:
   // skips bit-identical cull_scene + tri_cull_scene + build_hiz when camera, residency & settings are static,
   // while still running full VisBuffer raster, GTAO, PBR resolve, water/Aurora, volumetrics & post every frame!)
@@ -393,6 +401,14 @@ export class VirtualMeshSceneRenderer {
     this.device = device;
     this.scene = scene;
     this.activeBookmarkId = this.scene.bookmarks[0]?.id ?? '';
+    const maxStorageBytes = Math.min(
+      device.limits.maxStorageBufferBindingSize,
+      device.limits.maxBufferSize
+    );
+    this.maxGlobalSurvTris = Math.max(
+      2_000_000,
+      Math.min(TARGET_MAX_GLOBAL_SURV_TRIS, Math.floor(maxStorageBytes / 8))
+    );
     this.initPipelinesAndSharedResources();
   }
 
@@ -504,6 +520,11 @@ export class VirtualMeshSceneRenderer {
       entries: [
         {
           binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 1,
           visibility: GPUShaderStage.COMPUTE,
           texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
         },
@@ -780,10 +801,20 @@ export class VirtualMeshSceneRenderer {
       layout: resetLayout,
       compute: { module: sceneMod, entryPoint: 'reset_scene_indirect' },
     });
+    this.resetPhase2Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-reset-phase2',
+      layout: resetLayout,
+      compute: { module: sceneMod, entryPoint: 'reset_scene_phase2' },
+    });
     this.cullPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull',
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_scene' },
+    });
+    this.cullPhase2Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-phase2',
+      layout: computeLayout,
+      compute: { module: sceneMod, entryPoint: 'cull_scene_phase2' },
     });
     this.cullWarmupRequestsPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull-warmup-requests',
@@ -796,6 +827,11 @@ export class VirtualMeshSceneRenderer {
       label: 'vgm-scene-prepare-tri-cull',
       layout: prepareTriCullLayout,
       compute: { module: visTriCullMod, entryPoint: 'prepare_tri_cull' },
+    });
+    this.prepareTriCullP2Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-prepare-tri-cull-p2',
+      layout: prepareTriCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'prepare_tri_cull_p2' },
     });
     this.triCullPipeline = device.createComputePipeline({
       label: 'vgm-scene-tri-cull',
@@ -1212,7 +1248,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
     this.sceneOutTrisBuf = this.device.createBuffer({
       label: 'vgm-scene-global-surv-tris',
-      size: MAX_GLOBAL_SURV_TRIS * 8,
+      size: this.maxGlobalSurvTris * 8,
       usage: GPUBufferUsage.STORAGE,
     });
     this.triCullDispatchBuf = this.device.createBuffer({
@@ -1562,7 +1598,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     ) {
       this.visDrawBG = null;
       this.prepareTriCullBG = null;
-      this.triCullBG = null;
+      this.triCullBGs = null;
       return;
     }
     const pagePoolBuffer = this.groups[0].pool.pagePoolBuffer;
@@ -1586,21 +1622,23 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       ],
     });
     if (this.targets) {
-      this.triCullBG = this.device.createBindGroup({
-        label: 'vgm-scene-global-tri-cull-bg',
-        layout: this.triCullBGL,
-        entries: [
-          { binding: 0, resource: { buffer: this.triCullParamBuf } },
-          { binding: 1, resource: { buffer: this.sceneVisibleBuf } },
-          { binding: 2, resource: { buffer: pagePoolBuffer } },
-          { binding: 3, resource: { buffer: this.sceneInstMvpBuf } },
-          { binding: 4, resource: { buffer: this.allMainCtrlBuf, offset: 0, size: CTRL_GLOBAL_BYTES } },
-          { binding: 5, resource: { buffer: this.sceneOutTrisBuf } },
-          { binding: 6, resource: this.targets.hizFullView },
-        ],
-      });
+      const mkTriCullBG = (idx: 0 | 1) =>
+        this.device.createBindGroup({
+          label: `vgm-scene-global-tri-cull-bg-${idx}`,
+          layout: this.triCullBGL,
+          entries: [
+            { binding: 0, resource: { buffer: this.triCullParamBuf } },
+            { binding: 1, resource: { buffer: this.sceneVisibleBuf! } },
+            { binding: 2, resource: { buffer: pagePoolBuffer } },
+            { binding: 3, resource: { buffer: this.sceneInstMvpBuf! } },
+            { binding: 4, resource: { buffer: this.allMainCtrlBuf!, offset: 0, size: CTRL_GLOBAL_BYTES } },
+            { binding: 5, resource: { buffer: this.sceneOutTrisBuf! } },
+            { binding: 6, resource: this.targets!.hizFullViews[idx] },
+          ],
+        });
+      this.triCullBGs = [mkTriCullBG(0), mkTriCullBG(1)];
     } else {
-      this.triCullBG = null;
+      this.triCullBGs = null;
     }
   }
 
@@ -1762,20 +1800,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       ],
     });
 
-    const hizTex = this.device.createTexture({
-      label: 'vgm-scene-hiz-pyramid',
-      size: { width: hizW0, height: hizH0 },
-      mipLevelCount: hizMipCount,
-      format: 'r32float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-    });
-    const hizFullView = hizTex.createView({ baseMipLevel: 0, mipLevelCount: hizMipCount });
-    const hizMipViews: GPUTextureView[] = [];
-    const hizMipSizes: Array<{ w: number; h: number }> = [];
-    for (let m = 0; m < hizMipCount; m++) {
-      hizMipViews.push(hizTex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
-      hizMipSizes.push({ w: Math.max(1, hizW0 >>> m), h: Math.max(1, hizH0 >>> m) });
-    }
     const hizParamBufs: GPUBuffer[] = [];
     const mkHizP = (sw: number, sh: number, dw: number, dh: number) => {
       const b = this.device.createBuffer({
@@ -1786,62 +1810,112 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       hizParamBufs.push(b);
       return b;
     };
-    const hizMip0BG = this.device.createBindGroup({
-      layout: this.hizMip0BGL,
-      entries: [
-        { binding: 0, resource: { buffer: mkHizP(width, height, hizW0, hizH0) } },
-        { binding: 1, resource: depthView },
-        { binding: 2, resource: hizMipViews[0] },
-      ],
-    });
-    const hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
+    const hizMip0ParamBuf = mkHizP(width, height, hizW0, hizH0);
+    const hizMipSizes: Array<{ w: number; h: number }> = [];
+    for (let m = 0; m < hizMipCount; m++) {
+      hizMipSizes.push({ w: Math.max(1, hizW0 >>> m), h: Math.max(1, hizH0 >>> m) });
+    }
+    const hizReduceParamBufs: Array<GPUBuffer | null> = new Array(hizMipCount).fill(null);
     for (let m = 1; m < hizMipCount; ) {
       const dst1 = hizMipSizes[m];
       if (m + 3 < hizMipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
-        hizSteps.push({
-          is4Mip: true,
-          bg: this.device.createBindGroup({
-            layout: this.hizReduce4BGL,
-            entries: [
-              { binding: 2, resource: hizMipViews[m] },
-              { binding: 3, resource: hizMipViews[m - 1] },
-              { binding: 4, resource: hizMipViews[m + 1] },
-              { binding: 5, resource: hizMipViews[m + 2] },
-              { binding: 6, resource: hizMipViews[m + 3] },
-            ],
-          }),
-          wgX: dst1.w >>> 3,
-          wgY: dst1.h >>> 3,
-        });
         m += 4;
       } else {
-        hizSteps.push({
-          is4Mip: false,
-          bg: this.device.createBindGroup({
-            layout: this.hizReduceBGL,
-            entries: [
-              {
-                binding: 0,
-                resource: {
-                  buffer: mkHizP(hizMipSizes[m - 1].w, hizMipSizes[m - 1].h, dst1.w, dst1.h),
-                },
-              },
-              { binding: 2, resource: hizMipViews[m] },
-              { binding: 3, resource: hizMipViews[m - 1] },
-            ],
-          }),
-          wgX: Math.ceil(dst1.w / 8),
-          wgY: Math.ceil(dst1.h / 8),
-        });
+        hizReduceParamBufs[m] = mkHizP(hizMipSizes[m - 1].w, hizMipSizes[m - 1].h, dst1.w, dst1.h);
         m += 1;
       }
     }
-    const computeHizBG1 = this.device.createBindGroup({
-      label: 'vgm-scene-compute-hiz-bg1',
-      layout: this.computeHizBGL,
-      entries: [{ binding: 0, resource: hizFullView }],
-    });
+
+    const createHizPyramid = (idx: 0 | 1) => {
+      const tex = this.device.createTexture({
+        label: `vgm-scene-hiz-pyramid-${idx}`,
+        size: { width: hizW0, height: hizH0 },
+        mipLevelCount: hizMipCount,
+        format: 'r32float',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+      });
+      const fullView = tex.createView({ baseMipLevel: 0, mipLevelCount: hizMipCount });
+      const mipViews: GPUTextureView[] = [];
+      for (let m = 0; m < hizMipCount; m++) {
+        mipViews.push(tex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
+      }
+      const mip0BG = this.device.createBindGroup({
+        layout: this.hizMip0BGL,
+        entries: [
+          { binding: 0, resource: { buffer: hizMip0ParamBuf } },
+          { binding: 1, resource: depthView },
+          { binding: 2, resource: mipViews[0] },
+        ],
+      });
+      const steps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
+      for (let m = 1; m < hizMipCount; ) {
+        const dst1 = hizMipSizes[m];
+        if (m + 3 < hizMipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
+          steps.push({
+            is4Mip: true,
+            bg: this.device.createBindGroup({
+              layout: this.hizReduce4BGL,
+              entries: [
+                { binding: 2, resource: mipViews[m] },
+                { binding: 3, resource: mipViews[m - 1] },
+                { binding: 4, resource: mipViews[m + 1] },
+                { binding: 5, resource: mipViews[m + 2] },
+                { binding: 6, resource: mipViews[m + 3] },
+              ],
+            }),
+            wgX: dst1.w >>> 3,
+            wgY: dst1.h >>> 3,
+          });
+          m += 4;
+        } else {
+          steps.push({
+            is4Mip: false,
+            bg: this.device.createBindGroup({
+              layout: this.hizReduceBGL,
+              entries: [
+                { binding: 0, resource: { buffer: hizReduceParamBufs[m]! } },
+                { binding: 2, resource: mipViews[m] },
+                { binding: 3, resource: mipViews[m - 1] },
+              ],
+            }),
+            wgX: Math.ceil(dst1.w / 8),
+            wgY: Math.ceil(dst1.h / 8),
+          });
+          m += 1;
+        }
+      }
+      return { tex, fullView, mip0BG, steps };
+    };
+
+    const hiz0 = createHizPyramid(0);
+    const hiz1 = createHizPyramid(1);
+    const hizTexs: [GPUTexture, GPUTexture] = [hiz0.tex, hiz1.tex];
+    const hizFullViews: [GPUTextureView, GPUTextureView] = [hiz0.fullView, hiz1.fullView];
+    const hizMip0BGs: [GPUBindGroup, GPUBindGroup] = [hiz0.mip0BG, hiz1.mip0BG];
+    const hizSteps: [
+      Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+      Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
+    ] = [hiz0.steps, hiz1.steps];
+    const computeHizBG1s: [GPUBindGroup, GPUBindGroup] = [
+      this.device.createBindGroup({
+        label: 'vgm-scene-compute-hiz-bg1-p0',
+        layout: this.computeHizBGL,
+        entries: [
+          { binding: 0, resource: hizFullViews[0] },
+          { binding: 1, resource: hizFullViews[1] },
+        ],
+      }),
+      this.device.createBindGroup({
+        label: 'vgm-scene-compute-hiz-bg1-p1',
+        layout: this.computeHizBGL,
+        entries: [
+          { binding: 0, resource: hizFullViews[1] },
+          { binding: 1, resource: hizFullViews[0] },
+        ],
+      }),
+    ];
     this.prevHizValid = false;
+    this.prevHizIdx = 0;
     this.stationaryCullSettled = 0;
 
     const mkAo = (label: string) =>
@@ -1961,12 +2035,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       tileIndirectBuf,
       tileListBuf,
       visClassifyBG,
-      hizTex,
-      hizFullView,
+      hizTexs,
+      hizFullViews,
       hizParamBufs,
-      hizMip0BG,
+      hizMip0BGs,
       hizSteps,
-      computeHizBG1,
+      computeHizBG1s,
       aoTexA,
       aoViewA,
       aoTexB,
@@ -1986,13 +2060,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   private destroyScreenTargets(): void {
-    this.triCullBG = null;
+    this.triCullBGs = null;
     if (!this.targets) return;
     this.targets.depthTex.destroy();
     this.targets.visTex.destroy();
     this.targets.tileIndirectBuf.destroy();
     this.targets.tileListBuf.destroy();
-    this.targets.hizTex.destroy();
+    this.targets.hizTexs[0].destroy();
+    this.targets.hizTexs[1].destroy();
     for (const b of this.targets.hizParamBufs) b.destroy();
     this.targets.aoTexA.destroy();
     this.targets.aoTexB.destroy();
@@ -2000,6 +2075,23 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.targets.volHalfTex.destroy();
     this.targets = null;
     this.prevHizValid = false;
+  }
+
+  private encodeBuildHiZ(pass: GPUComputePassEncoder, targets: ScreenTargets, texIdx: 0 | 1): void {
+    pass.setPipeline(this.hizMip0Pipeline);
+    pass.setBindGroup(0, targets.hizMip0BGs[texIdx]);
+    pass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
+    let curPipe4: boolean | null = null;
+    const steps = targets.hizSteps[texIdx];
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i];
+      if (curPipe4 !== st.is4Mip) {
+        pass.setPipeline(st.is4Mip ? this.hizReduce4Pipeline : this.hizReducePipeline);
+        curPipe4 = st.is4Mip;
+      }
+      pass.setBindGroup(0, st.bg);
+      pass.dispatchWorkgroups(st.wgX, st.wgY);
+    }
   }
 
   rebuildPools(totalBudgetMB: number): void {
@@ -2068,11 +2160,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     };
     if (snap) {
       camera.setPoseImmediate(pose);
+      this.prevHizValid = false;
     } else {
       camera.animateToPose(pose);
     }
     this.freeFlyVel = [0, 0, 0];
-    this.prevHizValid = false;
     this.shadowDirty = true;
     this.notifyCameraChanged(true);
   }
@@ -2256,7 +2348,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     targets: ScreenTargets,
     useHiZ: boolean,
     hizViewMat: Mat4 = this.prevViewMat,
-    hizProjMat: Mat4 = this.prevProjMat
+    hizProjMat: Mat4 = this.prevProjMat,
+    curViewMat: Mat4 = hizViewMat,
+    curProjMat: Mat4 = hizProjMat
   ): { visCount: number; maxWgX: number } {
     const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
     const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
@@ -2437,6 +2531,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     u32[109] = useCompact;
     u32[110] = effectiveFullWgX;
     u32[111] = isShadow ? 0 : g.globalInstOffset;
+    f.set(curViewMat, 208);
+    f.set(curProjMat, 224);
     return { visCount, maxWgX };
   }
 
@@ -2638,13 +2734,17 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
     const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
+    const runPhase2 = useHiZ && !useFrozen && (cameraInMotion || totalPagesInstalled > 0);
+    const prevIdx: 0 | 1 = this.prevHizIdx;
+    const curIdx: 0 | 1 = prevIdx === 0 ? 1 : 0;
     const cullFlags =
       (settings.enableFrustumCulling ? 1 : 0) |
       (settings.enableBackfaceCulling ? 2 : 0) |
       (useHiZ ? 16 : 0) |
       (waitingHizWarmup ? 32 : 0) |
       (cameraInMotion ? 64 : 0) |
-      (willReadFeedback ? 128 : 0);
+      (willReadFeedback ? 128 : 0) |
+      (runPhase2 ? 512 : 0);
 
     // Update shared lighting uniform buffer (always uses activeShadowVP matching cached shadowMapTex!)
     const lf = this.lightUniformF32;
@@ -2775,7 +2875,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           targets,
           useHiZ,
           useHiZ ? this.prevViewMat : camera.viewMatrix,
-          useHiZ ? this.prevProjMat : camera.projMatrix
+          useHiZ ? this.prevProjMat : camera.projMatrix,
+          camera.viewMatrix,
+          camera.projMatrix
         );
         mainVisCounts[gi] = mr.visCount;
         mainMaxWgX[gi] = mr.maxWgX;
@@ -2849,11 +2951,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         useHiZ && !cameraInMotion && !useFrozen && this.frameIndex - this.lastInstallFrame >= 2 ? 1 : 0;
       this.triCullParamU32[5] = enableTriHiZ;
       this.triCullParamU32[6] = MAX_GLOBAL_VIS_CLUSTERS;
-      this.triCullParamU32[7] = MAX_GLOBAL_SURV_TRIS;
+      this.triCullParamU32[7] = this.maxGlobalSurvTris;
       uploadedBytes += TRI_CULL_PARAM_BYTES;
       this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
 
-      cullPass.setBindGroup(1, targets.computeHizBG1);
+      cullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
       cullPass.setPipeline(this.resetPipeline);
       for (const g of this.groups) {
         cullPass.setBindGroup(0, g.mainResetBG);
@@ -2888,12 +2990,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
       // GPU-driven per-cluster vertex-reuse + exact per-triangle frustum/backface/subpixel/Hi-Z compaction!
-      if (this.prepareTriCullBG && this.triCullBG && this.triCullDispatchBuf) {
+      if (this.prepareTriCullBG && this.triCullBGs && this.triCullDispatchBuf) {
         cullPass.setPipeline(this.prepareTriCullPipeline);
         cullPass.setBindGroup(0, this.prepareTriCullBG);
         cullPass.dispatchWorkgroups(1);
         cullPass.setPipeline(this.triCullPipeline);
-        cullPass.setBindGroup(0, this.triCullBG);
+        cullPass.setBindGroup(0, this.triCullBGs[prevIdx]);
         cullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
         cullPass.setPipeline(this.finalizeTriCullPipeline);
         cullPass.setBindGroup(0, this.prepareTriCullBG);
@@ -2951,6 +3053,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Front-to-back asset order maximizes GPU Early-Z rejection; 3 triangle-count
     // indirect buckets (192 / 288 / 384 verts) eliminate wasted degenerate VS lanes!
     // =========================================================================
+    const runP2Active = runPhase2 && !skipStaticCull && Boolean(this.visDrawBG && this.allMainCtrlBuf);
     const visPass = encoder.beginRenderPass({
       label: 'vgm-scene-visbuffer-pass',
       colorAttachments: [
@@ -2969,11 +3072,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       },
       ...(recordTs && querySet
         ? {
-            timestampWrites: {
-              querySet,
-              beginningOfPassWriteIndex: 8,
-              endOfPassWriteIndex: 9,
-            },
+            timestampWrites: runP2Active
+              ? { querySet, beginningOfPassWriteIndex: 8 }
+              : { querySet, beginningOfPassWriteIndex: 8, endOfPassWriteIndex: 9 },
           }
         : {}),
     });
@@ -2990,6 +3091,80 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     visPass.setBindGroup(1, this.floorDepthBG);
     visPass.draw(6);
     visPass.end();
+
+    // =========================================================================
+    // PASS 3B: TRUE TWO-PHASE HI-Z DIS-OCCLUSION RESCUE (MOVING / INSTALL ONLY!)
+    // Builds current-frame Hi-Z from Phase-1 depth into hizTexs[curIdx], re-tests
+    // every instance & cluster skipped by prev-frame Hi-Z, and draws rescued tris
+    // into visView + depthView with zero holes and zero stationary overhead!
+    // =========================================================================
+    if (runPhase2 && !skipStaticCull) {
+      const hizP1Pass = encoder.beginComputePass({ label: 'vgm-scene-hiz-p1' });
+      this.encodeBuildHiZ(hizP1Pass, targets, curIdx);
+      hizP1Pass.end();
+
+      const p2CullPass = encoder.beginComputePass({ label: 'vgm-scene-cull-p2' });
+      p2CullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
+      p2CullPass.setPipeline(this.resetPhase2Pipeline);
+      const sortedVisGroups = this.visSortEntries;
+      const mainVisCounts = this.mainVisCountsScratch;
+      const mainMaxWgX = this.mainMaxWgXScratch;
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        p2CullPass.setBindGroup(0, entry.g.mainResetBG);
+        p2CullPass.dispatchWorkgroups(1);
+      }
+      p2CullPass.setPipeline(this.cullPhase2Pipeline);
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        const g = entry.g;
+        const mvc = mainVisCounts[g.groupIndex];
+        const mwg = mainMaxWgX[g.groupIndex];
+        if (mvc > 0 && mwg > 0) {
+          p2CullPass.setBindGroup(0, g.mainComputeBG);
+          p2CullPass.dispatchWorkgroups(mwg, mvc, 1);
+        }
+      }
+      if (this.prepareTriCullBG && this.triCullBGs && this.triCullDispatchBuf) {
+        p2CullPass.setPipeline(this.prepareTriCullP2Pipeline);
+        p2CullPass.setBindGroup(0, this.prepareTriCullBG);
+        p2CullPass.dispatchWorkgroups(1);
+        p2CullPass.setPipeline(this.triCullPipeline);
+        p2CullPass.setBindGroup(0, this.triCullBGs[curIdx]);
+        p2CullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
+        p2CullPass.setPipeline(this.finalizeTriCullPipeline);
+        p2CullPass.setBindGroup(0, this.prepareTriCullBG);
+        p2CullPass.dispatchWorkgroups(1);
+      }
+      p2CullPass.end();
+
+      if (this.visDrawBG && this.allMainCtrlBuf) {
+        const visPassP2 = encoder.beginRenderPass({
+          label: 'vgm-scene-visbuffer-p2-pass',
+          colorAttachments: [
+            {
+              view: targets.visView,
+              loadOp: 'load',
+              storeOp: 'store',
+            },
+          ],
+          depthStencilAttachment: {
+            view: targets.depthView,
+            depthLoadOp: 'load',
+            depthStoreOp: 'store',
+          },
+          ...(recordTs && querySet && runP2Active
+            ? { timestampWrites: { querySet, endOfPassWriteIndex: 9 } }
+            : {}),
+        });
+        visPassP2.setPipeline(this.visMeshPipeline);
+        visPassP2.setBindGroup(0, this.visDrawBG);
+        visPassP2.drawIndirect(this.allMainCtrlBuf, 16);
+        visPassP2.end();
+      }
+    }
 
     // =========================================================================
     // PASS 4: HALF-RES GTAO + HI-Z PYRAMID + 16x16 VISIBILITY TILE CLASSIFY!
@@ -3030,43 +3205,26 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     gtaoPass.setPipeline(this.visClassifyTilesPipeline);
     gtaoPass.dispatchWorkgroups(targets.tilesX, targets.tilesY, 1);
 
-    // Build full Hi-Z occlusion pyramid right from the fresh VisBuffer depth (skipped when stationary cull is cached!)
-    if (settings.enableOcclusionCulling && !settings.freezeLodCamera) {
-      if (!skipStaticCull) {
-        gtaoPass.setPipeline(this.hizMip0Pipeline);
-        gtaoPass.setBindGroup(0, targets.hizMip0BG);
-        gtaoPass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
-        let curPipe4: boolean | null = null;
-        for (let i = 0; i < targets.hizSteps.length; i++) {
-          const st = targets.hizSteps[i];
-          if (curPipe4 !== st.is4Mip) {
-            gtaoPass.setPipeline(st.is4Mip ? this.hizReduce4Pipeline : this.hizReducePipeline);
-            curPipe4 = st.is4Mip;
-          }
-          gtaoPass.setBindGroup(0, st.bg);
-          gtaoPass.dispatchWorkgroups(st.wgX, st.wgY);
-        }
-        this.prevViewMat.set(camera.viewMatrix);
-        this.prevProjMat.set(camera.projMatrix);
-        this.prevHizValid = true;
-      }
+    // Build full Hi-Z occlusion pyramid right from the final complete VisBuffer depth (skipped when stationary cull is cached!)
+    const builtFinalHiz = settings.enableOcclusionCulling && !settings.freezeLodCamera && !skipStaticCull;
+    if (builtFinalHiz) {
+      this.encodeBuildHiZ(gtaoPass, targets, curIdx);
     } else if (!settings.enableOcclusionCulling) {
       this.prevHizValid = false;
       this.stationaryCullSettled = 0;
     }
     gtaoPass.end();
 
-    // Camera-cut Hi-Z warmup & same-frame post-install disocclusion request pass:
-    // on !prevHizValid frames OR stationary frames that just installed pages (shrinking coarse silhouettes!),
-    // immediately emit 100% Hi-Z-culled requests against the freshly built Hi-Z pyramid (~0.04ms -> saves 1 full frame!)
+    // Camera-cut Hi-Z warmup request pass:
+    // on !prevHizValid camera-cut frames, immediately emit 100% Hi-Z-culled requests against hizTexs[curIdx] (~0.04ms)!
     const runPostHizRequests =
-      (waitingHizWarmup || (totalPagesInstalled > 0 && !moved && !cameraInMotion && useHiZ)) &&
-      !skipStaticCull &&
+      waitingHizWarmup &&
+      builtFinalHiz &&
       willReadFeedback &&
       !settings.freezeLodCamera;
     if (runPostHizRequests) {
       const warmupReqPass = encoder.beginComputePass({ label: 'vgm-scene-warmup-req' });
-      warmupReqPass.setBindGroup(1, targets.computeHizBG1);
+      warmupReqPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
       warmupReqPass.setPipeline(this.cullWarmupRequestsPipeline);
       const sortedVisGroups = this.visSortEntries;
       const mainVisCounts = this.mainVisCountsScratch;
@@ -3083,6 +3241,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
       warmupReqPass.end();
+    }
+
+    if (builtFinalHiz) {
+      this.prevHizIdx = curIdx;
+      this.prevViewMat.set(camera.viewMatrix);
+      this.prevProjMat.set(camera.projMatrix);
+      this.prevHizValid = true;
     }
 
     // =========================================================================
@@ -3391,7 +3556,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.triCullDispatchBuf?.destroy();
     this.triCullDispatchBuf = null;
     this.prepareTriCullBG = null;
-    this.triCullBG = null;
+    this.triCullBGs = null;
     this.visDrawBG = null;
     for (const g of this.groups) {
       g.streaming.destroy();

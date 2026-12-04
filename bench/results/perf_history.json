@@ -1978,5 +1978,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "perf-check",
+    "timestamp": "2026-12-04T03:59:07.808Z",
+    "steadyAvgGpuMs": 1.368,
+    "steadyAvgFps": 731,
+    "steadyPassAvg": {
+      "cullMs": 0,
+      "shadowMs": 0,
+      "prezMs": 0.483,
+      "gtaoMs": 0.094,
+      "mainMs": 0.357,
+      "volMs": 0.074,
+      "postMs": 0.1
+    },
+    "flightAvgGpuP50Ms": 1.66,
+    "flightAvgGpuP95Ms": 2.27,
+    "flightAvgGpuFps": 609.1,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 33.9,
+    "flightMaxRafMs": 36,
+    "flightAvgCpuP50Ms": 0.9,
+    "flightAvgCpuP95Ms": 1.7,
+    "flightMaxCpuMs": 4.1,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 64.2,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]
