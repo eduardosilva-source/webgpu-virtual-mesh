@@ -1888,5 +1888,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "c52a-final",
+    "timestamp": "2026-12-04T00:55:37.371Z",
+    "steadyAvgGpuMs": 1.452,
+    "steadyAvgFps": 688.5,
+    "steadyPassAvg": {
+      "cullMs": 0,
+      "shadowMs": 0,
+      "prezMs": 0.62,
+      "gtaoMs": 0.094,
+      "mainMs": 0.379,
+      "volMs": 0.075,
+      "postMs": 0.108
+    },
+    "flightAvgGpuP50Ms": 1.47,
+    "flightAvgGpuP95Ms": 2.1,
+    "flightAvgGpuFps": 668.4,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 33.93,
+    "flightMaxRafMs": 37,
+    "flightAvgCpuP50Ms": 0.93,
+    "flightAvgCpuP95Ms": 1.53,
+    "flightMaxCpuMs": 4.5,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 77.37,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

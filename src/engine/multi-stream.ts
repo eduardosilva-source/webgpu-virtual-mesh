@@ -1,6 +1,13 @@
 import { getSharedDecodePool } from './decode-pool.ts';
 import type { Vec3 } from './math.ts';
-import { decodeVgm2BatchPacked, decodeVzb5Batch, VGM2_MAGIC, VZB5_MAGIC } from './meshlet-decoder.ts';
+import {
+  decodeVgm2BatchPacked,
+  decodeVzb5Batch,
+  VGM2_MAGIC,
+  VGM7_MAGIC,
+  VZB5_MAGIC,
+  VZB7_MAGIC,
+} from './meshlet-decoder.ts';
 import type { NetworkSimulationConfig, StreamingManager, TransportMode } from './streaming-manager.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
@@ -392,7 +399,8 @@ export class MultiAssetStreamCoordinator {
       const wireBytesTotal = Number.isFinite(totalWire) ? totalWire : buf.byteLength;
 
       const dv = new DataView(buf);
-      if (buf.byteLength >= 8 && dv.getUint32(0, true) === VGM2_MAGIC) {
+      const topMagic = buf.byteLength >= 8 ? dv.getUint32(0, true) : 0;
+      if (topMagic === VGM2_MAGIC || topMagic === VGM7_MAGIC) {
         const extents: Record<string, Vec3> = {};
         for (let i = 0; i < items.length; i++) {
           const id = items[i].member.assetId;
@@ -449,7 +457,8 @@ export class MultiAssetStreamCoordinator {
         if (!member) continue;
         const wireShare =
           sumSubLen > 0 ? Math.round((wireBytesTotal * p.subLen) / sumSubLen) : wireBytesTotal;
-        if (p.subLen >= 4 && dv.getUint32(p.subOff, true) === VZB5_MAGIC) {
+        const subMagic = p.subLen >= 4 ? dv.getUint32(p.subOff, true) : 0;
+        if (subMagic === VZB5_MAGIC || subMagic === VZB7_MAGIC) {
           const decoded = decodeVzb5Batch(
             buf,
             member.streaming.meta.header.aabbExtent,

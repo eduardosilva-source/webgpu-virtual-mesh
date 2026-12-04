@@ -56,9 +56,12 @@ export {
   decodeVmz5SinglePage,
   decodeVzb5Batch,
   VGM2_MAGIC,
+  VGM7_MAGIC,
   VMZ5_MAGIC,
   VMZ6_MAGIC,
+  VMZ7_MAGIC,
   VZB5_MAGIC,
+  VZB7_MAGIC,
   type DecodedVgmPage,
 } from './meshlet-decoder.ts';
 export { getSharedDecodePool } from './decode-pool.ts';

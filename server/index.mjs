@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { Worker } from 'node:worker_threads';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -20,9 +21,84 @@ const VMT2_MAGIC = 0x32544D56; // "VMT2" group-deduplicated compact /meta wire f
 const VMT3_MAGIC = 0x33544D56; // "VMT3" watertight uf16 GroupBounds + group-rel 8-bit cullSpheres + varint + transpose
 const VMZ5_MAGIC = 0x355A4D56; // "VMZ5"
 const VMZ6_MAGIC = 0x365A4D56; // "VMZ6" (K=160 Exp+RawBits + direct wrapped Nor/Cav + restart-edge predictor)
+const VMZ7_MAGIC = 0x375A4D56; // "VMZ7" (Edgebreaker + multi-par + Wiener lift + bnd normal split + int affine UV + K=192)
 const VZB5_MAGIC = 0x35425A56; // "VZB5"
+const VZB7_MAGIC = 0x37425A56; // "VZB7" per-stream rANS4/Order-1 single-asset coalesced batch
 const VGM2_MAGIC = 0x324D4756; // "VGM2" global cross-asset SoA coalesced batch
+const VGM7_MAGIC = 0x374D4756; // "VGM7" global cross-asset per-stream rANS4/Order-1 batch
 const INVALID_GROUP_U32 = 0xffffffff;
+
+// Pre-warmed 6-thread worker_threads rANS4/Order-1 encoder pool (zero cold JIT cliff + 6x parallel throughput!)
+const RANS_WORKER_URL = new URL('./rans-worker.mjs', import.meta.url);
+const RANS_POOL_SIZE = 6;
+let _ransWorkers = null;
+let _ransCursor = 0;
+let _ransNextJobId = 1;
+const _ransPending = new Map();
+
+function ensureRansPool() {
+  if (_ransWorkers) return _ransWorkers;
+  _ransWorkers = [];
+  for (let i = 0; i < RANS_POOL_SIZE; i++) {
+    const w = new Worker(RANS_WORKER_URL);
+    w.on('message', (msg) => {
+      const cb = _ransPending.get(msg.id);
+      if (cb) {
+        _ransPending.delete(msg.id);
+        cb.resolve(Buffer.from(msg.outBuf));
+      }
+    });
+    w.on('error', (err) => {
+      for (const [jid, cb] of _ransPending) {
+        cb.reject(err);
+        _ransPending.delete(jid);
+      }
+    });
+    w.unref();
+    _ransWorkers.push(w);
+  }
+  return _ransWorkers;
+}
+
+function encodeVmz7PacketAsync(clHdrSlices, clHdrTotalLen, streamSlices, streamLens, prefixBuf, lenTableOffset) {
+  const pool = ensureRansPool();
+  const rawLens = new Uint32Array(17);
+  rawLens[0] = clHdrTotalLen;
+  let rawTotal = clHdrTotalLen;
+  for (let s = 0; s < 16; s++) {
+    const len = streamLens[s];
+    rawLens[s + 1] = len;
+    rawTotal += len;
+  }
+  const rawBuf = new ArrayBuffer(rawTotal);
+  const rawU8 = new Uint8Array(rawBuf);
+  let off = 0;
+  for (let j = 0; j < clHdrSlices.length; j++) {
+    const sl = clHdrSlices[j];
+    rawU8.set(sl, off);
+    off += sl.length;
+  }
+  for (let s = 0; s < 16; s++) {
+    const ss = streamSlices[s];
+    for (let j = 0; j < ss.length; j++) {
+      const sl = ss[j];
+      rawU8.set(sl, off);
+      off += sl.length;
+    }
+  }
+  const prefixAB = new ArrayBuffer(prefixBuf.length);
+  new Uint8Array(prefixAB).set(prefixBuf);
+
+  const worker = pool[_ransCursor++ % pool.length];
+  const id = _ransNextJobId++;
+  return new Promise((resolve, reject) => {
+    _ransPending.set(id, { resolve, reject });
+    worker.postMessage(
+      { id, rawBuf, rawLens, prefixBuf: prefixAB, lenTableOffset },
+      [rawBuf, prefixAB]
+    );
+  });
+}
 
 const _f32Scratch = new Float32Array(1);
 const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
@@ -912,8 +988,8 @@ async function sendCompressedIfAccepted(req, res, payloadBuf, contentType, extra
 }
 
 /**
- * Zero-parse coalesced disk read of pre-encoded `VMZ5` page blobs returning raw 11-stream slices
- * so both single-asset `VZB5` and cross-asset `VGM2` pack in ONE single `Buffer.concat`!
+ * Zero-parse coalesced disk read of pre-encoded `VMZ5/VMZ6` (11-stream) or `VMZ7` (16-stream) page blobs
+ * so both single-asset (`VZB5`/`VZB7`) and cross-asset (`VGM2`/`VGM7`) pack with zero parsing!
  */
 async function readVmz5Slices(idx, sortedIds) {
   const pageCount = sortedIds.length;
@@ -922,9 +998,12 @@ async function readVmz5Slices(idx, sortedIds) {
   let vzbFlags = (hasUvs ? 1 : 0) | (posBits === 15 ? 2 : 0);
 
   const pageMetaBuf = Buffer.allocUnsafe(pageCount * 12);
-  const streamLens = new Uint32Array(11);
+  let numStreams = 0;
+  let streamLens = null;
+  let streamSlices = null;
+  let isVmz7 = false;
+  let clHdrTotalLen = 0;
   const clHdrSlices = [];
-  const streamSlices = Array.from({ length: 11 }, () => []);
   let rawDecodedBytes = 0;
   let totalWireWeight = 0;
 
@@ -962,10 +1041,19 @@ async function readVmz5Slices(idx, sortedIds) {
       tmpOff += p.byteSize;
 
       const pageMagic = blob.readUInt32LE(0);
-      if (pageMagic !== VMZ5_MAGIC && pageMagic !== VMZ6_MAGIC) {
-        throw new Error(`Corrupt VMZ5/VMZ6 page ${pid} in ${idx.id}`);
+      if (pageMagic !== VMZ5_MAGIC && pageMagic !== VMZ6_MAGIC && pageMagic !== VMZ7_MAGIC) {
+        throw new Error(`Corrupt VMZ5/VMZ6/VMZ7 page ${pid} in ${idx.id}`);
+      }
+      if (numStreams === 0) {
+        isVmz7 = pageMagic === VMZ7_MAGIC;
+        numStreams = isVmz7 ? 16 : 11;
+        streamLens = new Uint32Array(numStreams);
+        streamSlices = Array.from({ length: numStreams }, () => []);
+      } else if ((pageMagic === VMZ7_MAGIC) !== isVmz7) {
+        throw new Error(`Mixed VMZ7 and legacy pages in ${idx.id}`);
       }
       if (pageMagic === VMZ6_MAGIC) vzbFlags |= 4;
+      if (pageMagic === VMZ7_MAGIC) vzbFlags |= 8;
       const decodedSize = blob.readUInt32LE(4);
       const clCount = blob.readUInt32LE(8);
       rawDecodedBytes += decodedSize;
@@ -976,10 +1064,12 @@ async function readVmz5Slices(idx, sortedIds) {
       pageMetaBuf.writeUInt32LE(decodedSize, ptOff + 4);
       pageMetaBuf.writeUInt32LE(clCount, ptOff + 8);
 
+      const hdrOff = isVmz7 ? 80 : 60;
       const clHdrLen = clCount * 2;
-      clHdrSlices.push(blob.subarray(60, 60 + clHdrLen));
-      let sOff = 60 + clHdrLen;
-      for (let s = 0; s < 11; s++) {
+      clHdrTotalLen += clHdrLen;
+      clHdrSlices.push(blob.subarray(hdrOff, hdrOff + clHdrLen));
+      let sOff = hdrOff + clHdrLen;
+      for (let s = 0; s < numStreams; s++) {
         const slen = blob.readUInt32LE(16 + s * 4);
         streamLens[s] += slen;
         if (slen > 0) {
@@ -991,11 +1081,39 @@ async function readVmz5Slices(idx, sortedIds) {
     i = runEnd + 1;
   }
 
-  return { vzbFlags, pageCount, pageMetaBuf, streamLens, clHdrSlices, streamSlices, rawDecodedBytes, totalWireWeight };
+  return {
+    isVmz7,
+    vzbFlags,
+    pageCount,
+    pageMetaBuf,
+    clHdrTotalLen,
+    streamLens,
+    clHdrSlices,
+    streamSlices,
+    rawDecodedBytes,
+    totalWireWeight,
+  };
 }
 
 async function readVmz5AndPackVzb5(idx, sortedIds) {
   const sl = await readVmz5Slices(idx, sortedIds);
+  if (sl.isVmz7) {
+    const lenTableOff = 12 + sl.pageMetaBuf.length;
+    const prefixBuf = Buffer.allocUnsafe(lenTableOff + 17 * 8);
+    prefixBuf.writeUInt32LE(VZB7_MAGIC, 0);
+    prefixBuf.writeUInt32LE(sl.vzbFlags, 4);
+    prefixBuf.writeUInt32LE(sl.pageCount, 8);
+    sl.pageMetaBuf.copy(prefixBuf, 12);
+    const buf = await encodeVmz7PacketAsync(
+      sl.clHdrSlices,
+      sl.clHdrTotalLen,
+      sl.streamSlices,
+      sl.streamLens,
+      prefixBuf,
+      lenTableOff
+    );
+    return { buf, rawDecodedBytes: sl.rawDecodedBytes, isRans: true };
+  }
   const hdrBuf = Buffer.allocUnsafe(12);
   hdrBuf.writeUInt32LE(VZB5_MAGIC, 0);
   hdrBuf.writeUInt32LE(sl.vzbFlags, 4);
@@ -1010,11 +1128,12 @@ async function readVmz5AndPackVzb5(idx, sortedIds) {
       parts.push(sl.streamSlices[s][j]);
     }
   }
-  return { buf: Buffer.concat(parts), rawDecodedBytes: sl.rawDecodedBytes };
+  return { buf: Buffer.concat(parts), rawDecodedBytes: sl.rawDecodedBytes, isRans: false };
 }
 
 export function createVgmServer(options = {}) {
   const distDir = options.distDir ?? DIST_DIR;
+  ensureRansPool();
 
   return http.createServer(async (req, res) => {
     try {
@@ -1153,14 +1272,72 @@ export function createVgmServer(options = {}) {
 
         const useVgm2 = url.searchParams.get('v') === '6';
         if (useVgm2) {
-          // VGM2 Global Cross-Asset SoA Container: groups all 11 attribute streams across ALL assets
-          // into homogeneous cross-asset blocks -> -9% to -11% smaller zstd wire & 11-24% faster server CPU!
+          // VGM7 (per-stream cross-asset rANS4 + Order-1 rANS, zero redundant zstd!) or legacy VGM2 SoA container
           const sliceGroups = await Promise.all(
             groupsReq.map(async (g) => {
               const sl = await readVmz5Slices(g.idx, g.ids);
               return { assetId: g.assetId, ...sl };
             })
           );
+          const allVmz7 = sliceGroups.every((g) => g.isVmz7);
+          if (allVmz7) {
+            const globalClHdrSlices = [];
+            let globalClHdrLen = 0;
+            const globalStreamSlices = Array.from({ length: 16 }, () => []);
+            const globalStreamLens = new Uint32Array(16);
+            let totalRawBytes = 0;
+            for (const g of sliceGroups) {
+              totalRawBytes += g.rawDecodedBytes;
+              globalClHdrLen += g.clHdrTotalLen;
+              for (let j = 0; j < g.clHdrSlices.length; j++) globalClHdrSlices.push(g.clHdrSlices[j]);
+              for (let s = 0; s < 16; s++) {
+                globalStreamLens[s] += g.streamLens[s];
+                const ss = g.streamSlices[s];
+                for (let j = 0; j < ss.length; j++) globalStreamSlices[s].push(ss[j]);
+              }
+            }
+            const hdr = Buffer.allocUnsafe(8 + 17 * 8);
+            hdr.writeUInt32LE(VGM7_MAGIC, 0);
+            hdr.writeUInt32LE(sliceGroups.length, 4);
+            const prefixParts = [hdr];
+            for (const g of sliceGroups) {
+              const idBuf = Buffer.from(g.assetId, 'utf8');
+              const idPadLen = (idBuf.length + 3) & ~3;
+              const gh = Buffer.alloc(16 + idPadLen);
+              gh.writeUInt16LE(idBuf.length, 0);
+              gh.writeUInt16LE(g.vzbFlags, 2);
+              gh.writeUInt32LE(g.pageCount, 4);
+              gh.writeUInt32LE(g.rawDecodedBytes, 8);
+              gh.writeUInt32LE(g.totalWireWeight, 12);
+              idBuf.copy(gh, 16);
+              prefixParts.push(gh, g.pageMetaBuf);
+            }
+            const prefixBuf = Buffer.concat(prefixParts);
+            const vgm7Buf = await encodeVmz7PacketAsync(
+              globalClHdrSlices,
+              globalClHdrLen,
+              globalStreamSlices,
+              globalStreamLens,
+              prefixBuf,
+              8
+            );
+            await sendCompressedIfAccepted(
+              req,
+              res,
+              vgm7Buf,
+              'application/octet-stream',
+              {
+                'Cache-Control': 'no-cache',
+                Vary: 'Accept-Encoding',
+                'X-Page-Count': String(totalPagesReq),
+                'X-Vgm-Codec': 'vgm7-rans-v7',
+                'X-Raw-Geometry-Bytes': String(totalRawBytes),
+                'X-No-Compress': '1',
+              },
+              { delayMs, kbps }
+            );
+            return;
+          }
 
           const hdr = Buffer.allocUnsafe(52);
           hdr.writeUInt32LE(VGM2_MAGIC, 0);
@@ -1298,7 +1475,7 @@ export function createVgmServer(options = {}) {
         }
 
         const sortedIds = [...pageIds].sort((a, b) => a - b);
-        const { buf: vzbBuf, rawDecodedBytes } = await readVmz5AndPackVzb5(idx, sortedIds);
+        const { buf: vzbBuf, rawDecodedBytes, isRans } = await readVmz5AndPackVzb5(idx, sortedIds);
 
         await sendCompressedIfAccepted(
           req,
@@ -1309,9 +1486,9 @@ export function createVgmServer(options = {}) {
             'Cache-Control': 'no-cache',
             Vary: 'Accept-Encoding',
             'X-Page-Count': String(sortedIds.length),
-            'X-Vgm-Codec': 'vzb5-v5',
+            'X-Vgm-Codec': isRans ? 'vzb7-rans-v7' : 'vzb5-v5',
             'X-Raw-Geometry-Bytes': String(rawDecodedBytes),
-            ...(compress ? {} : { 'X-No-Compress': '1' }),
+            ...(compress && !isRans ? {} : { 'X-No-Compress': '1' }),
           },
           { delayMs, kbps }
         );

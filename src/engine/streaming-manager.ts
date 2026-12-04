@@ -4,6 +4,7 @@ import {
   decodeVmz5SinglePage,
   decodeVzb5Batch,
   VZB5_MAGIC,
+  VZB7_MAGIC,
 } from './meshlet-decoder.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 
@@ -50,7 +51,7 @@ export class StreamingManager {
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
   maxConcurrentBatches = 6;
   maxPagesPerBatch = 72;
-  bulkMaxPagesPerBatch = 144;
+  bulkMaxPagesPerBatch = 72;
   maxInstallsPerFrame = 512;
 
   private inFlightPages = new Set<number>();
@@ -1312,8 +1313,10 @@ export class StreamingManager {
       const divisor = initialFreeSlots >= 2 && this.activeNetBatches < this.maxConcurrentBatches
         ? remSlots
         : this.maxConcurrentBatches;
+      const minBatchBytes = this.fastLinkDetected ? 180 * 1024 : 240 * 1024;
+      const minBatchPages = this.fastLinkDetected ? 16 : 24;
       const targetBytes = useByteBalance
-        ? Math.max(360 * 1024, Math.ceil(remBytes / divisor))
+        ? Math.max(minBatchBytes, Math.ceil(remBytes / divisor))
         : 0x7fffffff;
 
       const batchIds: number[] = [];
@@ -1321,7 +1324,7 @@ export class StreamingManager {
       while (batchIds.length < batchLimit && cursor < candidates.length) {
         const pid = candidates[cursor].pageId;
         const pBytes = this.meta.pages[pid].byteSize;
-        if (batchIds.length >= 24 && batchBytes + pBytes > targetBytes) {
+        if (batchIds.length >= minBatchPages && batchBytes + pBytes > targetBytes) {
           break;
         }
         cursor++;
@@ -1413,8 +1416,9 @@ export class StreamingManager {
       this.totalNetworkBytes += Number.isFinite(rawBytes) ? rawBytes : buf.byteLength;
 
       const dv = new DataView(buf);
-      if (buf.byteLength < 4 || dv.getUint32(0, true) !== VZB5_MAGIC) {
-        throw new Error(`Invalid VZB5 batch magic`);
+      const magic = buf.byteLength >= 4 ? dv.getUint32(0, true) : 0;
+      if (magic !== VZB5_MAGIC && magic !== VZB7_MAGIC) {
+        throw new Error(`Invalid VZB5/VZB7 batch magic`);
       }
       const decoded = decodeVzb5Batch(buf, this.meta.header.aabbExtent);
       for (let i = 0; i < decoded.length; i++) {
