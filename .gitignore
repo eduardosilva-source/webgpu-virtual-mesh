@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-static/
 data_cache/
+.cache/
 tools/vgm-builder/vgm-builder
 assets/*.vgm
 assets/*.bin

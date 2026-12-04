@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildVmt3MetaBuffer, listAssets } from '../server/index.mjs';
 
@@ -29,9 +30,12 @@ const OUT_DIR = path.join(ROOT, 'dist-static');
 const STATIC_DIR = path.join(OUT_DIR, 'static-assets');
 const META_DIR = path.join(STATIC_DIR, 'meta');
 const VGS_DIR = path.join(STATIC_DIR, 'vgs');
+const TEX_DIR = path.join(STATIC_DIR, 'tex');
+const TEX_CACHE_DIR = path.join(ROOT, '.cache', 'tex-avif');
 
 const VMS1_MAGIC = 0x31534d56; // "VMS1"
 const WMT1_MAGIC = 0x31544d57; // "WMT1"
+const WTX1_MAGIC = 0x31585457; // "WTX1"
 const VMZ8_MAGIC = 0x385a4d56; // "VMZ8"
 
 const RANS4_BITS = 11;
@@ -720,11 +724,49 @@ async function copyDirRecursive(src, dst) {
   }
 }
 
+function extractWorldTextures(sceneFile) {
+  const src = fs.readFileSync(path.join(ROOT, 'src/world', sceneFile), 'utf8');
+  const urls = new Set();
+  for (const m of src.matchAll(/(\/assets\/[a-zA-Z0-9_.-]+\.(?:jpg|jpeg|png|webp))/g)) {
+    urls.add(m[1]);
+  }
+  const floorNorMatch = src.match(/floorNorUrl:\s*['"](\/assets\/[^'"]+)['"]/);
+  return {
+    urls: Array.from(urls).sort(),
+    floorNorUrl: floorNorMatch ? floorNorMatch[1] : null,
+  };
+}
+
+function buildWtx1Bundle(worldId, urls, compressedMap) {
+  const parts = [];
+  const hdr = Buffer.alloc(12);
+  hdr.writeUInt32LE(WTX1_MAGIC, 0);
+  hdr.writeUInt32LE(urls.length, 4);
+  hdr.writeUInt32LE(0, 8);
+  parts.push(hdr);
+  for (const url of urls) {
+    const fname = path.basename(url);
+    const info = compressedMap[fname];
+    if (!info) throw new Error(`Missing compressed texture for ${url} in world ${worldId}`);
+    const urlBuf = Buffer.from(url, 'utf8');
+    const dataBuf = fs.readFileSync(info.outPath);
+    const eh = Buffer.alloc(8);
+    eh.writeUInt16LE(urlBuf.length, 0);
+    eh.writeUInt16LE(info.mimeCode, 2);
+    eh.writeUInt32LE(dataBuf.length, 4);
+    parts.push(eh, urlBuf, dataBuf);
+  }
+  const buf = Buffer.concat(parts);
+  fs.writeFileSync(path.join(TEX_DIR, `world_${worldId}.wtex`), buf);
+  return buf.length;
+}
+
 async function main() {
   const t0 = Date.now();
   await fsp.rm(OUT_DIR, { recursive: true, force: true });
   await fsp.mkdir(META_DIR, { recursive: true });
   await fsp.mkdir(VGS_DIR, { recursive: true });
+  await fsp.mkdir(TEX_DIR, { recursive: true });
   await fsp.mkdir(path.join(OUT_DIR, 'assets'), { recursive: true });
 
   // 1. Copy production Vite bundle from dist/ (excluding source maps to keep static deploy lean!)
@@ -742,23 +784,11 @@ async function main() {
     }
   }
 
-  // 2. Copy PBR textures (.jpg)
-  let texBytes = 0;
-  let texCount = 0;
-  for (const f of fs.readdirSync(ASSETS_DIR).sort()) {
-    if (f.endsWith('.jpg') || f.endsWith('.webp') || f.endsWith('.png')) {
-      const src = path.join(ASSETS_DIR, f);
-      await fsp.copyFile(src, path.join(OUT_DIR, 'assets', f));
-      texBytes += fs.statSync(src).size;
-      texCount++;
-    }
-  }
-
-  // 3. Write static catalog.json (identical schema to `/api/assets`)
+  // 2. Write static catalog.json (identical schema to `/api/assets`)
   const catalog = await listAssets();
   fs.writeFileSync(path.join(STATIC_DIR, 'catalog.json'), JSON.stringify(catalog, null, 2));
 
-  // 4. Discover exact referenced assets across the 5 showcase worlds + 2 Studio assets (zero dead weight!)
+  // 3. Discover exact referenced assets & textures across the 5 showcase worlds + 2 Studio assets (zero dead weight!)
   const worldDefs = [
     ['sanctum_canyon', 'canyon-scene.ts'],
     ['rimefrost_fjord', 'fjord-scene.ts'],
@@ -768,11 +798,66 @@ async function main() {
   ];
   const studioIds = new Set(['basalt_citadel', 'obsidian_reliquary']);
   const worldAssetMap = new Map();
+  const worldTexMap = new Map();
+  const floorNorFiles = new Set();
+  const neededTexFiles = new Set();
   const neededIds = new Set(studioIds);
   for (const [wid, sceneFile] of worldDefs) {
     const ids = extractWorldAssets(sceneFile);
     worldAssetMap.set(wid, ids);
     for (const id of ids) neededIds.add(id);
+    const texInfo = extractWorldTextures(sceneFile);
+    worldTexMap.set(wid, texInfo.urls);
+    if (texInfo.floorNorUrl) floorNorFiles.add(path.basename(texInfo.floorNorUrl));
+    for (const u of texInfo.urls) neededTexFiles.add(path.basename(u));
+  }
+
+  // 4. Compress ONLY active PBR textures to artifact-minimized BT.709 AVIF 4:4:4 (+ Cb-nulling on 2-ch nor/arm)
+  //    and pack 1-request immutable `world_<id>.wtex` bundles (cached in `.cache/tex-avif/`)!
+  const texItems = Array.from(neededTexFiles).sort().map((file) => {
+    let kind = 'diff';
+    if (file.includes('_arm')) kind = 'arm_xy';
+    else if (file.includes('_nor')) kind = floorNorFiles.has(file) ? 'nor_xyz' : 'nor_xy';
+    return { file, kind };
+  });
+  console.log(`[pack-static] Compressing ${texItems.length} active PBR textures (BT.709 AVIF 4:4:4, cached)...`);
+  const compJson = execFileSync(
+    'python3',
+    [path.join(__dirname, 'compress-textures.py')],
+    {
+      input: JSON.stringify({ assetsDir: ASSETS_DIR, cacheDir: TEX_CACHE_DIR, items: texItems }),
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+    }
+  );
+  const compressedMap = JSON.parse(compJson);
+  let origTexBytes = 0;
+  let compTexBytes = 0;
+  const psnrByKind = { diff: [], nor_xy: [], nor_xyz: [], arm_xy: [] };
+  const angVals = [];
+  let cacheHits = 0;
+  for (const [fname, info] of Object.entries(compressedMap)) {
+    origTexBytes += info.origBytes;
+    compTexBytes += info.outBytes;
+    if (info.cached) cacheHits++;
+    if (psnrByKind[info.kind]) psnrByKind[info.kind].push(info.psnrDb);
+    if (typeof info.angMeanDeg === 'number') angVals.push(info.angMeanDeg);
+  }
+  const avgArr = (a) => (a.length ? (a.reduce((s, x) => s + x, 0) / a.length).toFixed(2) : 'n/a');
+  console.log(
+    `[pack-static] PBR AVIF 4:4:4: ${(origTexBytes / 1048576).toFixed(2)} MB -> ${(compTexBytes / 1048576).toFixed(2)} MB ` +
+      `(-${((1 - compTexBytes / origTexBytes) * 100).toFixed(1)}%, ${cacheHits}/${texItems.length} cached) | ` +
+      `PSNR diff=${avgArr(psnrByKind.diff)}dB nor=${avgArr(psnrByKind.nor_xy)}dB(ang=${avgArr(angVals)}°) floorNor=${avgArr(psnrByKind.nor_xyz)}dB arm=${avgArr(psnrByKind.arm_xy)}dB`
+  );
+
+  let texBytes = 0;
+  const texCount = worldDefs.length;
+  console.log('[pack-static] World-Level 1-Request Texture Bundles (WTX1, AVIF 4:4:4):');
+  for (const [wid] of worldDefs) {
+    const urls = worldTexMap.get(wid);
+    const b = buildWtx1Bundle(wid, urls, compressedMap);
+    texBytes += b;
+    console.log(`  world_${wid}.wtex : ${(b / 1048576).toFixed(2)} MB (${urls.length} textures bundled)`);
   }
 
   const assetList = Array.from(neededIds).sort();
@@ -809,6 +894,10 @@ async function main() {
   Access-Control-Allow-Headers: Range
 
 /static-assets/meta/*
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
+
+/static-assets/tex/*
   Cache-Control: public, max-age=31536000, immutable
   Access-Control-Allow-Origin: *
 

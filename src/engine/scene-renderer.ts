@@ -26,7 +26,11 @@ import { MultiAssetStreamCoordinator } from './multi-stream.ts';
 import { StreamingManager } from './streaming-manager.ts';
 import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
 import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
-import { fetchStaticWorldMetas, isStaticSourceMode } from './static-range-source.ts';
+import {
+  fetchStaticWorldMetas,
+  fetchStaticWorldTextures,
+  isStaticSourceMode,
+} from './static-range-source.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 import {
   buildInstanceMat4,
@@ -159,17 +163,21 @@ export interface FreeFlyInputs {
   fast: boolean;
 }
 
-async function loadMipmappedTexture2D(
+async function uploadBaseMipTexture2D(
   device: GPUDevice,
   url: string,
-  cache: Map<string, GPUTexture>
-): Promise<GPUTexture> {
+  cache: Map<string, GPUTexture>,
+  preloadedBlob?: Blob
+): Promise<{ tex: GPUTexture; needsMips: boolean }> {
   const existing = cache.get(url);
-  if (existing) return existing;
+  if (existing) return { tex: existing, needsMips: false };
 
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
-  const blob = await resp.blob();
+  let blob = preloadedBlob;
+  if (!blob) {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
+    blob = await resp.blob();
+  }
   const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
 
   const size = Math.min(1024, Math.max(bmp.width, bmp.height));
@@ -189,28 +197,94 @@ async function loadMipmappedTexture2D(
       GPUTextureUsage.RENDER_ATTACHMENT,
   });
 
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d')!;
-  let w = pot;
-  let h = pot;
-  for (let mip = 0; mip < mipCount; mip++) {
-    canvas.width = w;
-    canvas.height = h;
+  if (bmp.width === pot && bmp.height === pot) {
+    // Fast zero-canvas GPU upload directly from decoded ImageBitmap -> mip 0!
+    device.queue.copyExternalImageToTexture(
+      { source: bmp },
+      { texture: tex, mipLevel: 0 },
+      [pot, pot]
+    );
+  } else {
+    const canvas = document.createElement('canvas');
+    canvas.width = pot;
+    canvas.height = pot;
+    const ctx = canvas.getContext('2d')!;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(bmp, 0, 0, w, h);
+    ctx.drawImage(bmp, 0, 0, pot, pot);
     device.queue.copyExternalImageToTexture(
       { source: canvas },
-      { texture: tex, mipLevel: mip },
-      [w, h]
+      { texture: tex, mipLevel: 0 },
+      [pot, pot]
     );
-    w = Math.max(1, w >> 1);
-    h = Math.max(1, h >> 1);
   }
   bmp.close();
   cache.set(url, tex);
-  return tex;
+  return { tex, needsMips: mipCount > 1 };
+}
+
+function generateMipmapsBatchGpu(
+  device: GPUDevice,
+  textures: GPUTexture[],
+  linearSampler: GPUSampler
+): void {
+  if (textures.length === 0) return;
+  const bgl = device.createBindGroupLayout({
+    label: 'vgm-scene-mipgen-bgl',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    ],
+  });
+  const mod = device.createShaderModule({
+    label: 'vgm-scene-mipgen-mod',
+    code: `
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var linSamp: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs_mip(@builtin(vertex_index) vi: u32) -> VsOut {
+  let x = f32((vi << 1u) & 2u);
+  let y = f32(vi & 2u);
+  return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
+}
+@fragment fn fs_mip(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(srcTex, linSamp, in.uv, 0.0);
+}
+`,
+  });
+  const pipe = device.createRenderPipeline({
+    label: 'vgm-scene-mipgen-pipe',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    vertex: { module: mod, entryPoint: 'vs_mip' },
+    fragment: { module: mod, entryPoint: 'fs_mip', targets: [{ format: 'rgba8unorm' }] },
+  });
+  const enc = device.createCommandEncoder({ label: 'vgm-scene-mipgen-enc' });
+  for (const tex of textures) {
+    for (let m = 1; m < tex.mipLevelCount; m++) {
+      const bg = device.createBindGroup({
+        layout: bgl,
+        entries: [
+          { binding: 0, resource: tex.createView({ baseMipLevel: m - 1, mipLevelCount: 1 }) },
+          { binding: 1, resource: linearSampler },
+        ],
+      });
+      const pass = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: tex.createView({ baseMipLevel: m, mipLevelCount: 1 }),
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          },
+        ],
+      });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, bg);
+      pass.draw(3);
+      pass.end();
+    }
+  }
+  device.queue.submit([enc.finish()]);
 }
 
 // 12 edges of an NDC frustum box ([x, y, z] corners in WebGPU NDC z in [0, 1])
@@ -1094,9 +1168,56 @@ export class VirtualMeshSceneRenderer {
       }
     }
 
-    await Promise.all(
-      Array.from(uniqueUrls).map((url) => loadMipmappedTexture2D(this.device, url, this.texCache))
-    );
+    // Launch world metadata + PBR textures IN PARALLEL (eliminates sequential waterfall on WAN!):
+    // In static mode, ONE `world_<id>.wtex` AVIF 4:4:4 pack downloads alongside ONE `world_<id>.wmeta.gz`!
+    type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex | null };
+    const staticMode = isStaticSourceMode();
+    const metaPromise: Promise<LoadedMetaEntry[]> = staticMode
+      ? fetchStaticWorldMetas(
+          this.scene.id,
+          activeSpecs.map((s) => s.id)
+        ).then((staticMap) => {
+          const out: LoadedMetaEntry[] = [];
+          for (const spec of activeSpecs) {
+            const loaded = staticMap.get(spec.id);
+            if (loaded) out.push({ spec, meta: loaded.meta, vgsIndex: loaded.vgsIndex });
+          }
+          return out;
+        })
+      : Promise.all(
+          activeSpecs.map(async (spec): Promise<LoadedMetaEntry | null> => {
+            const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta?v=6`);
+            if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
+            const clHeader = resp.headers.get('content-length');
+            const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
+            const buf = await resp.arrayBuffer();
+            if (this.destroyed) return null;
+            return { spec, meta: parseVgmMetaPrefix(spec.id, buf, wireLen), vgsIndex: null };
+          })
+        ).then((arr) => arr.filter((x): x is LoadedMetaEntry => x !== null));
+
+    const texPromise = (async () => {
+      const wtexMap = staticMode ? await fetchStaticWorldTextures(this.scene.id) : null;
+      if (this.destroyed) return;
+      const urls = Array.from(uniqueUrls);
+      const uploaded: GPUTexture[] = [];
+      // Parallel decode when backed by 1-request WTX1 pack; bounded concurrency=12 for individual HTTP fallback!
+      const concurrency = wtexMap ? urls.length : 12;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < urls.length && !this.destroyed) {
+          const url = urls[cursor++];
+          const r = await uploadBaseMipTexture2D(this.device, url, this.texCache, wtexMap?.get(url));
+          if (r.needsMips) uploaded.push(r.tex);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, runWorker));
+      if (!this.destroyed && uploaded.length > 0) {
+        generateMipmapsBatchGpu(this.device, uploaded, this.clampSampler);
+      }
+    })();
+
+    const [validMetas] = await Promise.all([metaPromise, texPromise]);
     if (this.destroyed) return;
 
     // GPU-pack (nor.xy, arm.rg) into ONE mipmapped rgba8unorm texture per UV material:
@@ -1190,35 +1311,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.floorDiffTex = this.texCache.get(this.scene.floorDiffUrl)!;
     this.floorNorTex = this.texCache.get(this.scene.floorNorUrl)!;
 
-    // Fetch all metadata prefixes (1 single bundled WMT1 request in static mode, or parallel /meta in server mode!)
-    type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex | null };
-    let validMetas: LoadedMetaEntry[];
-    if (isStaticSourceMode()) {
-      const staticMap = await fetchStaticWorldMetas(
-        this.scene.id,
-        activeSpecs.map((s) => s.id)
-      );
-      if (this.destroyed) return;
-      validMetas = [];
-      for (const spec of activeSpecs) {
-        const loaded = staticMap.get(spec.id);
-        if (loaded) validMetas.push({ spec, meta: loaded.meta, vgsIndex: loaded.vgsIndex });
-      }
-    } else {
-      const fetchedMetas = await Promise.all(
-        activeSpecs.map(async (spec): Promise<LoadedMetaEntry | null> => {
-          const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta?v=6`);
-          if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
-          const clHeader = resp.headers.get('content-length');
-          const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
-          const buf = await resp.arrayBuffer();
-          if (this.destroyed) return null;
-          return { spec, meta: parseVgmMetaPrefix(spec.id, buf, wireLen), vgsIndex: null };
-        })
-      );
-      if (this.destroyed) return;
-      validMetas = fetchedMetas.filter((x): x is LoadedMetaEntry => x !== null);
-    }
     // Unified 4 KB-granular cross-asset GPU page arena: 100% of VRAM dynamically shared across all assets!
     const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
     this.sharedArena = arena;

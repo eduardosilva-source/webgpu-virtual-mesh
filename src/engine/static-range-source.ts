@@ -141,6 +141,54 @@ export async function fetchStaticWorldMetas(
   return out;
 }
 
+const WTX1_MAGIC = 0x31585457; // "WTX1" 1-request world PBR texture pack
+const WTX1_MIMES = ['image/avif', 'image/webp', 'image/jpeg', 'image/png'] as const;
+const _wtxDecoder = new TextDecoder();
+
+/**
+ * Parse a `WTX1` 1-request world texture pack into a map of original URL -> zero-copy encoded Blob.
+ * Format: Header(12B: magic, count, reserved) + repeated [u16 urlLen, u16 mimeCode, u32 dataLen, urlUtf8, rawImgBytes].
+ */
+export function parseWtx1Bundle(buf: ArrayBuffer): Map<string, Blob> {
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  if (buf.byteLength < 12 || dv.getUint32(0, true) !== WTX1_MAGIC) {
+    throw new Error('Invalid WTX1 world texture pack magic');
+  }
+  const count = dv.getUint32(4, true);
+  const out = new Map<string, Blob>();
+  let off = 12;
+  for (let i = 0; i < count; i++) {
+    const urlLen = dv.getUint16(off, true);
+    const mimeCode = dv.getUint16(off + 2, true);
+    const dataLen = dv.getUint32(off + 4, true);
+    off += 8;
+    const url = _wtxDecoder.decode(u8.subarray(off, off + urlLen));
+    off += urlLen;
+    const mime = WTX1_MIMES[mimeCode] ?? 'image/avif';
+    out.set(url, new Blob([u8.subarray(off, off + dataLen)], { type: mime }));
+    off += dataLen;
+  }
+  return out;
+}
+
+/**
+ * Fetch an ENTIRE multi-asset world's AVIF 4:4:4 PBR textures in ONE SINGLE immutable HTTP/2 request
+ * (`<base>/tex/world_<worldId>.wtex`), eliminating 30-40 per-file WAN TTFB stalls!
+ * Returns null cleanly if no pack exists so the caller falls back to individual URL fetches.
+ */
+export async function fetchStaticWorldTextures(worldId: string): Promise<Map<string, Blob> | null> {
+  const url = `${_staticBasePath}/tex/world_${encodeURIComponent(worldId)}.wtex`;
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    const buf = await resp.arrayBuffer();
+    return parseWtx1Bundle(buf);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Bounded compressed RAM cache (8 MB default) for opportunistically bridged 3D-Hilbert gap pages!
  * When a coalesced HTTP Range spans a tiny unrequested spatial neighbor page, we cache its ~4 KB
