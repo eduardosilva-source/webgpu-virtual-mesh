@@ -281,6 +281,51 @@ async function bootstrap() {
   const compareDivider = document.getElementById('compare-divider') as HTMLDivElement;
   const compareMetricsPill = document.getElementById('compare-metrics-pill') as HTMLDivElement;
 
+  // Mobile compact HUD & single-sheet drawer controls (active <= 860px / coarse landscape)
+  const mBtnStats = document.getElementById('m-btn-stats') as HTMLButtonElement;
+  const mCompactStats = document.getElementById('m-compact-stats') as HTMLSpanElement;
+  const mBtnClean = document.getElementById('m-btn-clean') as HTMLButtonElement;
+  const mBtnWorlds = document.getElementById('m-btn-worlds') as HTMLButtonElement;
+  const mBtnRestore = document.getElementById('m-btn-restore') as HTMLButtonElement;
+  const mBtnTour = document.getElementById('m-btn-tour') as HTMLButtonElement;
+  const mBtnViews = document.getElementById('m-btn-views') as HTMLButtonElement;
+  const mBtnXray = document.getElementById('m-btn-xray') as HTMLButtonElement;
+  const mBtnCut = document.getElementById('m-btn-cut') as HTMLButtonElement;
+
+  type MobileSheet = 'none' | 'stats' | 'views' | 'xray' | 'worlds';
+  let activeMobileSheet: MobileSheet = 'none';
+  let mobileCleanHud = false;
+
+  const isMobileLayout = () =>
+    window.matchMedia('(max-width: 860px), ((max-height: 540px) and (pointer: coarse))').matches;
+
+  const setMobileSheet = (sheet: MobileSheet) => {
+    activeMobileSheet = sheet;
+    document.body.classList.toggle('m-sheet-stats', sheet === 'stats');
+    document.body.classList.toggle('m-sheet-views', sheet === 'views');
+    document.body.classList.toggle('m-sheet-xray', sheet === 'xray');
+    document.body.classList.toggle('m-sheet-worlds', sheet === 'worlds');
+    mBtnStats.classList.toggle('active', sheet === 'stats');
+    mBtnViews.classList.toggle('active', sheet === 'views');
+    mBtnXray.classList.toggle('active', sheet === 'xray' || renderer.settings.visMode !== 0);
+    mBtnWorlds.classList.toggle('active', sheet === 'worlds');
+    if (sheet === 'worlds') {
+      panelBody.classList.remove('hidden');
+      btnCollapse.textContent = '×';
+    } else if (isMobileLayout()) {
+      btnCollapse.textContent = '+';
+    }
+  };
+
+  const setMobileCleanHud = (clean: boolean) => {
+    mobileCleanHud = clean;
+    if (clean) setMobileSheet('none');
+    document.body.classList.toggle('m-clean-hud', clean);
+    mBtnRestore.classList.toggle('hidden', !clean);
+  };
+
+  const VIS_SHORT_LABELS = ['X-Ray', 'Mosaic', 'LOD', 'Wire', 'Radar', 'Normals'];
+
   let compareActive = false;
   let splitRatio = 0.5;
   let autoOrbit = false;
@@ -298,6 +343,8 @@ async function bootstrap() {
       btn.classList.toggle('active', Number(btn.dataset.vis) === mode);
     }
     lodLegend.classList.toggle('hidden', mode !== 2);
+    mBtnXray.textContent = `${VIS_SHORT_LABELS[mode] ?? 'X-Ray'} ▴`;
+    mBtnXray.classList.toggle('active', activeMobileSheet === 'xray' || mode !== 0);
   };
 
   const populateCanyonBookmarks = () => {
@@ -321,6 +368,13 @@ async function bootstrap() {
     }
     btnCanyonTour.classList.toggle('active', tourOn);
     btnCanyonTour.textContent = tourOn ? '❚❚ Pause Tour' : '▶ Guided Tour';
+    if (renderer.isSceneMode) {
+      mBtnTour.classList.toggle('active', tourOn);
+      mBtnTour.textContent = tourOn ? '❚❚ Tour' : '▶ Tour';
+    } else {
+      mBtnTour.classList.toggle('active', autoOrbit);
+      mBtnTour.textContent = autoOrbit ? '❚❚ Orbit' : '⟳ Orbit';
+    }
   };
 
   const syncFreezeUi = (frozen: boolean) => {
@@ -329,6 +383,8 @@ async function bootstrap() {
     btnCanyonFreeze.textContent = frozen
       ? '▶ Return to World View (F)'
       : '⚡ Freeze Camera & Inspect Cut (F)';
+    mBtnCut.classList.toggle('active', frozen);
+    mBtnCut.textContent = frozen ? '▶ Live' : '⚡ Cut';
     const worldTitle = renderer.sceneRenderer?.scene.badgeTitle ?? 'VIRTUALIZED WORLD';
     freezeCopy.innerHTML = `<strong>FROZEN ${worldTitle} CUT</strong> — Everything outside the cyan cone was <b>culled live on the GPU</b> from 100M+ virtualized triangles. Drag to orbit!`;
     btnResumeDrive.textContent = 'Resume View (F)';
@@ -387,6 +443,7 @@ async function bootstrap() {
         } else if (p.pose) {
           renderer.camera.animateToPose(p.pose);
         }
+        if (isMobileLayout()) setMobileSheet('none');
       });
       presetsWrap.appendChild(b);
     }
@@ -431,10 +488,12 @@ async function bootstrap() {
       ? 'Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray'
       : 'Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · <code>F</code> Freeze LOD · <code>Space</code> Auto-Orbit';
 
-    // Keep hero showcases clean and full-bleed on load; open Inspector automatically on studio sculpts
+    // Keep hero showcases clean and full-bleed on load; open Inspector automatically on studio sculpts (desktop only)
     if (!benchMode) {
-      setPanelCollapsed(isScene);
+      setPanelCollapsed(isScene || isMobileLayout());
     }
+    mBtnViews.classList.toggle('hidden', !isScene);
+    if (isMobileLayout()) setMobileSheet('none');
     syncFreezeUi(false);
     syncCanyonBookmarkButtons();
   };
@@ -444,6 +503,7 @@ async function bootstrap() {
 
   // Wire UI controls
   selAsset.addEventListener('change', () => {
+    if (isMobileLayout()) setMobileSheet('none');
     void selectAsset(selAsset.value);
   });
 
@@ -451,6 +511,7 @@ async function bootstrap() {
     const target = (ev.target as HTMLElement).closest('button');
     if (!target) return;
     setVisMode(Number(target.dataset.vis) as VisMode);
+    if (isMobileLayout()) setMobileSheet('none');
   });
 
   canyonBookmarks.addEventListener('click', (ev) => {
@@ -459,6 +520,44 @@ async function bootstrap() {
     if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
     renderer.sceneRenderer.applyBookmark(btn.dataset.bm!, renderer.camera, false);
     syncCanyonBookmarkButtons();
+    if (isMobileLayout()) setMobileSheet('none');
+  });
+
+  // Wire mobile compact top & bottom dock buttons
+  mBtnStats.addEventListener('click', () => {
+    setMobileSheet(activeMobileSheet === 'stats' ? 'none' : 'stats');
+  });
+  mBtnWorlds.addEventListener('click', () => {
+    setMobileSheet(activeMobileSheet === 'worlds' ? 'none' : 'worlds');
+  });
+  mBtnClean.addEventListener('click', () => {
+    setMobileCleanHud(!mobileCleanHud);
+  });
+  mBtnRestore.addEventListener('click', () => {
+    setMobileCleanHud(false);
+  });
+  mBtnTour.addEventListener('click', () => {
+    if (renderer.isSceneMode && renderer.sceneRenderer) {
+      if (renderer.settings.freezeLodCamera) toggleFreezeAndFlyUp(false);
+      renderer.sceneRenderer.tourActive = !renderer.sceneRenderer.tourActive;
+      if (!renderer.sceneRenderer.tourActive) renderer.camera.clearDirectLookAt();
+      syncCanyonBookmarkButtons();
+    } else {
+      autoOrbit = !autoOrbit;
+      btnOrbit.classList.toggle('active', autoOrbit);
+      if (autoOrbit && compareActive) closeCompare();
+      syncCanyonBookmarkButtons();
+    }
+  });
+  mBtnViews.addEventListener('click', () => {
+    setMobileSheet(activeMobileSheet === 'views' ? 'none' : 'views');
+  });
+  mBtnXray.addEventListener('click', () => {
+    setMobileSheet(activeMobileSheet === 'xray' ? 'none' : 'xray');
+  });
+  mBtnCut.addEventListener('click', () => {
+    if (isMobileLayout()) setMobileSheet('none');
+    toggleFreezeAndFlyUp();
   });
 
   btnCanyonTour.addEventListener('click', () => {
@@ -536,7 +635,11 @@ async function bootstrap() {
   });
 
   panelHeader.addEventListener('click', () => {
-    setPanelCollapsed(!panelBody.classList.contains('hidden'));
+    if (isMobileLayout()) {
+      setMobileSheet('none');
+    } else {
+      setPanelCollapsed(!panelBody.classList.contains('hidden'));
+    }
   });
 
   btnCompare.addEventListener('click', async () => {
@@ -599,27 +702,68 @@ async function bootstrap() {
     draggingDivider = false;
   });
 
-  // Mouse / Wheel Orbit & Pan interactions (automatically switches to Free Orbit if dragged in Open World!)
+  // Mouse, Wheel & Multi-Touch Orbit / Pan / Pinch-to-Zoom interactions
+  // (1-finger drag = orbit, 2-finger pinch = zoom + pan; tapping canvas auto-closes open mobile sheets!)
   let dragMode: 'none' | 'orbit' | 'pan' = 'none';
   let lastX = 0;
   let lastY = 0;
+  const activePointers = new Map<number, { x: number; y: number }>();
+  let lastPinchDist = 0;
+  let lastPinchMidX = 0;
+  let lastPinchMidY = 0;
 
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  canvas.addEventListener('pointerdown', (ev) => {
+  const stopAutoMotion = () => {
     if (compareActive) closeCompare();
     autoOrbit = false;
     btnOrbit.classList.remove('active');
     if (renderer.isSceneMode && renderer.sceneRenderer && renderer.sceneRenderer.tourActive) {
       renderer.sceneRenderer.tourActive = false;
       renderer.camera.clearDirectLookAt();
-      syncCanyonBookmarkButtons();
     }
-    dragMode = ev.button === 2 || ev.shiftKey ? 'pan' : 'orbit';
-    lastX = ev.clientX;
-    lastY = ev.clientY;
+    syncCanyonBookmarkButtons();
+  };
+
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('pointerdown', (ev) => {
+    if (activeMobileSheet !== 'none') {
+      setMobileSheet('none');
+    }
+    stopAutoMotion();
+    activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
     canvas.setPointerCapture(ev.pointerId);
+
+    if (activePointers.size === 1) {
+      dragMode = ev.button === 2 || ev.shiftKey ? 'pan' : 'orbit';
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+    } else if (activePointers.size === 2) {
+      dragMode = 'none';
+      const [p1, p2] = Array.from(activePointers.values());
+      lastPinchDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      lastPinchMidX = (p1.x + p2.x) * 0.5;
+      lastPinchMidY = (p1.y + p2.y) * 0.5;
+    }
   });
   canvas.addEventListener('pointermove', (ev) => {
+    if (!activePointers.has(ev.pointerId)) return;
+    activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+    if (activePointers.size === 2) {
+      const [p1, p2] = Array.from(activePointers.values());
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const midX = (p1.x + p2.x) * 0.5;
+      const midY = (p1.y + p2.y) * 0.5;
+      if (lastPinchDist > 8 && dist > 8) {
+        const ratio = Math.max(0.75, Math.min(1.33, lastPinchDist / dist));
+        renderer.camera.zoomFactor(ratio);
+      }
+      renderer.camera.panDelta(midX - lastPinchMidX, midY - lastPinchMidY);
+      lastPinchDist = dist;
+      lastPinchMidX = midX;
+      lastPinchMidY = midY;
+      return;
+    }
+
     if (dragMode === 'none') return;
     const dx = ev.clientX - lastX;
     const dy = ev.clientY - lastY;
@@ -631,9 +775,19 @@ async function bootstrap() {
       renderer.camera.panDelta(dx, dy);
     }
   });
-  canvas.addEventListener('pointerup', () => {
-    dragMode = 'none';
-  });
+  const releasePointer = (ev: PointerEvent) => {
+    activePointers.delete(ev.pointerId);
+    if (activePointers.size === 1) {
+      const [rem] = Array.from(activePointers.values());
+      lastX = rem.x;
+      lastY = rem.y;
+      dragMode = 'orbit';
+    } else if (activePointers.size === 0) {
+      dragMode = 'none';
+    }
+  };
+  canvas.addEventListener('pointerup', releasePointer);
+  canvas.addEventListener('pointercancel', releasePointer);
   canvas.addEventListener(
     'wheel',
     (ev) => {
@@ -805,6 +959,7 @@ async function bootstrap() {
         elStreamSub.textContent = renderer.isSceneMode
           ? `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} · ${wireRatio.toFixed(1)}× wire · ${t.streaming.droppedPages} drop · ${t.validationErrorCount} errs`
           : `CPU→GPU ${fmtBytes(t.steadyStateBytesPerFrame)}/f · ${wireRatio.toFixed(1)}× wire · ${t.validationErrorCount} errs`;
+        mCompactStats.textContent = `${fmtCount(t.gpuStats.visibleTriangles)}/${fmtCount(t.sourceTriangles)} · ${Math.round(t.fps)} FPS`;
       }
     }
 

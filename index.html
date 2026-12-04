@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <link rel="icon" href="data:," />
     <title>webgpu-virtual-mesh — Virtualized Geometry for WebGPU</title>
     <link rel="stylesheet" href="/src/demo/styles.css" />
@@ -31,6 +31,30 @@
           <strong>FROZEN CAMERA CUT</strong> — Everything outside the cyan cone was <b>culled live on the GPU</b>. Drag to orbit!
         </div>
         <button id="btn-resume-drive" class="btn-cyan-sm">Resume View (F)</button>
+      </div>
+
+      <!-- Mobile Compact Top & Bottom Bars (<= 860px only; keeps ~88% of screen pure unobstructed 3D!) -->
+      <div id="mobile-top-bar" aria-label="Mobile HUD">
+        <button id="m-btn-stats" class="m-pill m-stats-pill" title="Toggle live telemetry">
+          <span class="brand-dot"></span>
+          <span id="m-compact-stats">Loading…</span>
+          <span class="m-chev" id="m-stats-chev">▾</span>
+        </button>
+        <div class="m-top-actions">
+          <button id="m-btn-clean" class="m-pill m-icon-pill" title="Hide / show overlays" aria-label="Toggle clean view">👁</button>
+          <button id="m-btn-worlds" class="m-pill m-worlds-pill" title="Worlds &amp; Inspector">
+            <span>Worlds &amp; ⚙</span>
+          </button>
+        </div>
+      </div>
+
+      <button id="m-btn-restore" class="m-pill hidden" title="Show HUD">Show HUD</button>
+
+      <div id="mobile-bottom-dock" aria-label="Mobile controls">
+        <button id="m-btn-tour" class="m-dock-btn m-dock-amber">▶ Tour</button>
+        <button id="m-btn-views" class="m-dock-btn">Views ▴</button>
+        <button id="m-btn-xray" class="m-dock-btn">X-Ray ▴</button>
+        <button id="m-btn-cut" class="m-dock-btn m-dock-cyan">⚡ Cut</button>
       </div>
 
       <!-- Top-Left Brand & Plain-English Live Telemetry HUD -->
