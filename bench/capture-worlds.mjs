@@ -48,6 +48,26 @@ const WORLDS = [
       { bm: 'canopy_aerial', file: 'cloister_05_canopy_aerial.png' },
     ],
   },
+  {
+    id: 'spire_archipelago',
+    shots: [
+      { bm: 'archipelago_harbor', file: 'archipelago_01_bay_hero.png' },
+      { bm: 'athena_macro', file: 'archipelago_02_athena_macro.png' },
+      { bm: 'triton_strait', file: 'archipelago_03_triton_strait.png' },
+      { bm: 'mercury_arch', file: 'archipelago_04_mercury_arch.png' },
+      { bm: 'aegean_aerial', file: 'archipelago_05_aegean_aerial.png' },
+    ],
+  },
+  {
+    id: 'amberwood_forest',
+    shots: [
+      { bm: 'amberwood_nave', file: 'amberwood_01_nave_hero.png' },
+      { bm: 'retable_macro', file: 'amberwood_02_retable_macro.png' },
+      { bm: 'greyhounds_glade', file: 'amberwood_03_hounds_glade.png' },
+      { bm: 'abbey_portal', file: 'amberwood_04_abbey_portal.png' },
+      { bm: 'alpine_aerial', file: 'amberwood_05_alpine_aerial.png' },
+    ],
+  },
 ];
 
 async function run() {

@@ -740,17 +740,29 @@ const ASSET_DISPLAY_NAMES = {
     defaultCamera: { distance: 38.0, azimuth: 0.05, elevation: -0.06, target: [0.0, 5.6, -24.0] },
     featuredOrder: 2,
   },
+  spire_archipelago: {
+    title: 'Aurelian Spire Archipelago (118M+ Tris Aegean Sea-Spires & Sunset)',
+    subtitle: '100% real CC0 coastal limestone headlands, timber pier & cliff trees + museum laser scans (Athena, Triton, Griffin-Sphinx, Mercury) · Coral Sunset · Turquoise Reef Ocean',
+    defaultCamera: { distance: 36.6, azimuth: -0.07, elevation: -0.07, target: [0.0, 6.8, -20.0] },
+    featuredOrder: 3,
+  },
+  amberwood_forest: {
+    title: 'Amberwood Alpine Cathedral (112M+ Tris 3D-Needle Conifers & Granite Abbey)',
+    subtitle: '100% real CC0 solid 3D-needle alpine firs, lichen-granite cliffs & abbey portal + museum laser scans (St. Anna Retable, Pan, Centaur, Townley Greyhounds) · Autumn Leaf Floor · Alpine Sky',
+    defaultCamera: { distance: 35.3, azimuth: 0.05, elevation: -0.06, target: [0.0, 5.6, -20.0] },
+    featuredOrder: 4,
+  },
   basalt_citadel: {
     title: 'Basalt Citadel & Carved Caldera',
     subtitle: '3.15M-triangle volcanic monolith with stepped terraces & micro-chiseled strata (Ground-Truth Studio Reference)',
     defaultCamera: { distance: 11.8, azimuth: 0.72, elevation: 0.26, target: [0, 1.45, 0] },
-    featuredOrder: 3,
+    featuredOrder: 5,
   },
   obsidian_reliquary: {
     title: 'Obsidian Carved Reliquary',
     subtitle: '2.36M-triangle genus-1 braided ceremonial ring with recessed diamond filigree (Ground-Truth Studio Reference)',
     defaultCamera: { distance: 10.6, azimuth: 0.65, elevation: 0.50, target: [0, 0.0, 0] },
-    featuredOrder: 4,
+    featuredOrder: 6,
   },
 };
 
@@ -884,6 +896,8 @@ async function listAssets() {
     cs_: { id: 'sanctum_canyon', marker: 'cs_statue_zenobia', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 108_000_000, dagTris: 210_000_000, aabbMin: [-160, -8, -270], aabbMax: [160, 95, 40] },
     rf_: { id: 'rimefrost_fjord', marker: 'rf_statue_neptune', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 120_000_000, dagTris: 235_000_000, aabbMin: [-140, -5, -240], aabbMax: [140, 85, 60] },
     ec_: { id: 'emerald_cloister', marker: 'ec_ta_prohm', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 115_000_000, dagTris: 225_000_000, aabbMin: [-120, -4, -180], aabbMax: [120, 75, 50] },
+    sa_: { id: 'spire_archipelago', marker: 'sa_statue_athena', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 118_000_000, dagTris: 230_000_000, aabbMin: [-150, -5, -250], aabbMax: [150, 85, 60] },
+    af_: { id: 'amberwood_forest', marker: 'af_statue_retable', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 112_000_000, dagTris: 218_000_000, aabbMin: [-120, -4, -180], aabbMax: [120, 75, 50] },
   };
 
   for (const f of files.sort()) {

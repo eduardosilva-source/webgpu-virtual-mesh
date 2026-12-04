@@ -17,6 +17,7 @@ static void printUsage(const char* prog) {
               << "  --input <path.obj>                                 Load Wavefront OBJ mesh\n"
               << "  --res <N>                                          Override grid resolution\n"
               << "  --page-bytes <bytes>                               Max page size in bytes (default 32768)\n"
+              << "  --merge-disconnected                               Allow spatial LOD collapsing for multi-component meshes (e.g. 3D foliage)\n"
               << "  --out <path.vgm>                                   Output .vgm file path\n";
 }
 
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
     std::string outPath = "assets/basalt_citadel.vgm";
     uint32_t resOverride = 0;
     uint32_t pageBytes = vgm::DEFAULT_MAX_PAGE_BYTES;
+    bool allowDisconnectedLod = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
@@ -47,6 +49,8 @@ int main(int argc, char** argv) {
             resOverride = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (std::strcmp(argv[i], "--page-bytes") == 0 && i + 1 < argc) {
             pageBytes = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (std::strcmp(argv[i], "--merge-disconnected") == 0) {
+            allowDisconnectedLod = true;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             printUsage(argv[0]);
             return 0;
@@ -113,7 +117,7 @@ int main(int argc, char** argv) {
                   << mesh.positions.size() << " verts (" << std::fixed << std::setprecision(2)
                   << genSec << " s)\n";
 
-        vgm::DagBuildStats stats = vgm::buildAndWriteVgm(std::move(mesh), outPath, pageBytes, headerFlags);
+        vgm::DagBuildStats stats = vgm::buildAndWriteVgm(std::move(mesh), outPath, pageBytes, headerFlags, allowDisconnectedLod);
 
         auto tEnd = std::chrono::steady_clock::now();
         double totalSec = std::chrono::duration<double>(tEnd - t0).count();

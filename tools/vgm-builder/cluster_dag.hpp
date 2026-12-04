@@ -180,7 +180,8 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
     const std::vector<uint32_t>& groupTris, // 3 * inTris global vertex indices
     const std::vector<uint8_t>& globalVertexLocked,
     const QuantGrid& quantGrid,
-    uint32_t targetTris
+    uint32_t targetTris,
+    bool allowDisconnectedLod = false
 ) {
     SimplifiedGroupOutput out;
     const uint32_t inTris = static_cast<uint32_t>(groupTris.size() / 3);
@@ -606,6 +607,43 @@ inline SimplifiedGroupOutput simplifyGroupBoundaryLocked(
         }
     }
 
+    // Optional disconnected-component LOD fallback (e.g., 3D solid-needle foliage / multi-plank props):
+    // When edge collapses stall because thousands of tiny disconnected micro-shells have no shared edges,
+    // prune the smallest-area unlocked triangles evenly across the group while accounting for their geometric span.
+    if (allowDisconnectedLod && aliveTris > targetTris) {
+        struct PruneCand {
+            float key;
+            float span;
+            uint32_t t;
+        };
+        std::vector<PruneCand> cands;
+        cands.reserve(aliveTris);
+        for (uint32_t t = 0; t < inTris; ++t) {
+            if (!tris[t].alive) continue;
+            uint32_t a = tris[t].v[0], b = tris[t].v[1], c = tris[t].v[2];
+            if (a == b || b == c || c == a) continue;
+            if (verts[a].locked || verts[b].locked || verts[c].locked) continue;
+            Vec3 cr = cross(verts[b].pos - verts[a].pos, verts[c].pos - verts[a].pos);
+            float crLen = length(cr);
+            float area = 0.5f * crLen;
+            float span = std::sqrt(std::max(crLen, 1e-12f));
+            // Deterministic hash keeps evenly distributed needle/plank density instead of balding one side
+            uint32_t h = (t * 2654435761u) ^ (a * 2246822519u);
+            h ^= h >> 16;
+            float h01 = static_cast<float>(h & 0xffffu) * (1.0f / 65535.0f);
+            cands.push_back({area * (0.65f + 0.70f * h01), span, t});
+        }
+        std::sort(cands.begin(), cands.end(), [](const PruneCand& x, const PruneCand& y) {
+            return x.key < y.key;
+        });
+        for (const auto& pc : cands) {
+            if (aliveTris <= targetTris) break;
+            tris[pc.t].alive = false;
+            aliveTris--;
+            maxCollapseWorldErr = std::max(maxCollapseWorldErr, static_cast<double>(pc.span) * 0.55);
+        }
+    }
+
     // 4. Exact Area-Weighted Least-Squares Attribute Projection (L2-Optimal Normal & Cavity Transfer)
     //    Finds the mathematically minimum-MSE piecewise-linear normal & cavity field on the simplified mesh
     //    matching the finer surface via 3-point degree-2 Hammer-Stroud quadrature, with Dirichlet-locked
@@ -913,7 +951,8 @@ inline std::vector<std::vector<uint32_t>> groupLevelClusters(
     const std::vector<ClusterBuild>& clusters,
     const Vec3& aabbMin,
     const Vec3& invExtent,
-    uint32_t targetGroupSize = 4
+    uint32_t targetGroupSize = 4,
+    bool allowDisconnectedLod = false
 ) {
     const uint32_t nc = static_cast<uint32_t>(clusters.size());
     if (nc == 0) return {};
@@ -1040,9 +1079,33 @@ inline std::vector<std::vector<uint32_t>> groupLevelClusters(
     // Remove emptied groups
     std::vector<std::vector<uint32_t>> compactGroups;
     compactGroups.reserve(groups.size());
-    for (auto& g : groups) {
-        if (!g.empty()) compactGroups.push_back(std::move(g));
+    if (!allowDisconnectedLod) {
+        for (auto& g : groups) {
+            if (!g.empty()) compactGroups.push_back(std::move(g));
+        }
+        return compactGroups;
     }
+
+    // Spatial Morton-order batching for stranded disconnected small groups (e.g., 3D needle foliage & planks)
+    std::vector<uint32_t> pending;
+    uint32_t pendingTris = 0;
+    for (auto& g : groups) {
+        if (g.empty()) continue;
+        uint32_t gTris = 0;
+        for (uint32_t c : g) gTris += static_cast<uint32_t>(clusters[c].localIndices.size() / 3);
+        if (g.size() >= targetGroupSize || gTris >= targetGroupTris) {
+            compactGroups.push_back(std::move(g));
+            continue;
+        }
+        if (!pending.empty() && (pending.size() + g.size() > maxGroupClusters || pendingTris + gTris > targetGroupTris)) {
+            compactGroups.push_back(std::move(pending));
+            pending.clear();
+            pendingTris = 0;
+        }
+        for (uint32_t c : g) pending.push_back(c);
+        pendingTris += gTris;
+    }
+    if (!pending.empty()) compactGroups.push_back(std::move(pending));
     return compactGroups;
 }
 
@@ -1062,7 +1125,8 @@ inline DagBuildStats buildAndWriteVgm(
     SourceMesh mesh,
     const std::string& outPath,
     uint32_t maxPageBytes = DEFAULT_MAX_PAGE_BYTES,
-    uint32_t headerFlags = 0u
+    uint32_t headerFlags = 0u,
+    bool allowDisconnectedLod = false
 ) {
     const bool hasUvs = mesh.hasUvs && (mesh.uvs.size() == mesh.positions.size());
     headerFlags |= VGM_FLAG_BITPACKED;
@@ -1131,7 +1195,7 @@ inline DagBuildStats buildAndWriteVgm(
         // Partition clusters at curLod into groups of ~6 (reduces locked boundary vertex ratio by ~20%
         // so LOD-1 interior triangles stay far more uniform & higher-fidelity!)
         uint32_t targetG = (nc <= 10) ? nc : 8u;
-        auto localGroups = groupLevelClusters(curClusters, quantGrid.minB, quantGrid.invExtent, targetG);
+        auto localGroups = groupLevelClusters(curClusters, quantGrid.minB, quantGrid.invExtent, targetG, allowDisconnectedLod);
         const uint32_t ng = static_cast<uint32_t>(localGroups.size());
 
         // Assign groupId to each cluster in curClusters and detect ALL exterior boundary vertices
@@ -1174,7 +1238,7 @@ inline DagBuildStats buildAndWriteVgm(
 
             groupOuts[lg] = simplifyGroupBoundaryLocked(
                 mesh.positions, mesh.normals, mesh.uvs, hasUvs, mesh.cavity,
-                mergedTris, vertLocked, quantGrid, targetTris
+                mergedTris, vertLocked, quantGrid, targetTris, allowDisconnectedLod
             );
         }
 

@@ -4,6 +4,8 @@ import {
   type VgmCatalogEntry,
   type VisMode,
 } from '../engine/index.ts';
+import { buildAmberwoodScene } from '../world/amberwood-scene.ts';
+import { buildArchipelagoScene } from '../world/archipelago-scene.ts';
 import { buildSanctumOfTheSunCanyonScene } from '../world/canyon-scene.ts';
 import { buildEmeraldCloisterScene } from '../world/cloister-scene.ts';
 import { buildRimefrostFjordScene } from '../world/fjord-scene.ts';
@@ -14,7 +16,13 @@ interface CameraPreset {
   canyonBookmarkId?: string;
 }
 
-const SHOWCASE_WORLD_IDS = new Set(['sanctum_canyon', 'rimefrost_fjord', 'emerald_cloister']);
+const SHOWCASE_WORLD_IDS = new Set([
+  'sanctum_canyon',
+  'rimefrost_fjord',
+  'emerald_cloister',
+  'spire_archipelago',
+  'amberwood_forest',
+]);
 
 const ASSET_PRESETS: Record<string, CameraPreset[]> = {
   sanctum_canyon: [
@@ -40,6 +48,22 @@ const ASSET_PRESETS: Record<string, CameraPreset[]> = {
     { name: 'Strangler Gate', canyonBookmarkId: 'root_archway' },
     { name: 'Inner Sanctum', canyonBookmarkId: 'inner_sanctum' },
     { name: 'Canopy Vista', canyonBookmarkId: 'canopy_aerial' },
+  ],
+  spire_archipelago: [
+    { name: 'Aurelian Bay', canyonBookmarkId: 'archipelago_harbor' },
+    { name: 'Athena Macro', canyonBookmarkId: 'athena_macro' },
+    { name: 'Triton Strait', canyonBookmarkId: 'triton_strait' },
+    { name: 'Sphinx Jetty', canyonBookmarkId: 'sphinx_pier' },
+    { name: 'Mercury Arch', canyonBookmarkId: 'mercury_arch' },
+    { name: 'Aegean Vista', canyonBookmarkId: 'aegean_aerial' },
+  ],
+  amberwood_forest: [
+    { name: 'Cathedral Nave', canyonBookmarkId: 'amberwood_nave' },
+    { name: 'Retable Macro', canyonBookmarkId: 'retable_macro' },
+    { name: 'Hounds Glade', canyonBookmarkId: 'greyhounds_glade' },
+    { name: 'Abbey Portal', canyonBookmarkId: 'abbey_portal' },
+    { name: 'High Sanctuary', canyonBookmarkId: 'high_sanctuary' },
+    { name: 'Alpine Vista', canyonBookmarkId: 'alpine_aerial' },
   ],
   basalt_citadel: [
     {
@@ -152,6 +176,8 @@ async function bootstrap() {
   renderer.registerSceneFactory('sanctum_canyon', buildSanctumOfTheSunCanyonScene);
   renderer.registerSceneFactory('rimefrost_fjord', buildRimefrostFjordScene);
   renderer.registerSceneFactory('emerald_cloister', buildEmeraldCloisterScene);
+  renderer.registerSceneFactory('spire_archipelago', buildArchipelagoScene);
+  renderer.registerSceneFactory('amberwood_forest', buildAmberwoodScene);
 
   const gpuBadge = document.getElementById('gpu-badge') as HTMLSpanElement;
   gpuBadge.textContent =

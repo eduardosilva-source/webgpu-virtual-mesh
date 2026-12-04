@@ -8,6 +8,7 @@
     "build:compiler": "g++ -O3 -std=c++20 -fopenmp -Wall -Wextra tools/vgm-builder/main.cpp -o tools/vgm-builder/vgm-builder",
     "build:canyon": "python3 tools/fetch_canyon_sanctum.py && npm run build:compiler && for f in data_cache/canyon/cs_*.vmesh2; do base=$(basename \"$f\" .vmesh2); ./tools/vgm-builder/vgm-builder --vmesh2 \"$f\" --out \"assets/${base}.vgm\"; done",
     "build:worlds": "python3 tools/fetch_new_worlds.py && npm run build:compiler && for f in data_cache/worlds/*.vmesh2; do base=$(basename \"$f\" .vmesh2); [ \"$base\" = \"ec_moss_mound\" ] && continue; ./tools/vgm-builder/vgm-builder --vmesh2 \"$f\" --out \"assets/${base}.vgm\"; done",
+    "build:more-worlds": "python3 tools/fetch_more_worlds.py && npm run build:compiler && for f in data_cache/more_worlds/*.vmesh2; do base=$(basename \"$f\" .vmesh2); extra=\"\"; case \"$base\" in af_fir_tree_*|af_abbey_portal|sa_wood_pier|sa_coastal_tree) extra=\"--merge-disconnected\" ;; esac; ./tools/vgm-builder/vgm-builder --vmesh2 \"$f\" $extra --out \"assets/${base}.vgm\"; done",
     "build:assets": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset citadel --out assets/basalt_citadel.vgm && ./tools/vgm-builder/vgm-builder --preset reliquary --out assets/obsidian_reliquary.vgm",
     "build:web": "vite build",
     "dev": "vite",
