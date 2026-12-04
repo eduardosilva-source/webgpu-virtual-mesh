@@ -3328,5 +3328,46 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "issues-1-2-3-honest-metrics",
+    "timestamp": "2026-12-04T07:59:32.123Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "bitIdenticalViews": 1,
+      "totalViews": 6,
+      "avgFinitePsnrFull": 39.8,
+      "avgFinitePsnrMasked": 36.74,
+      "pooledPsnrFull": 37.65,
+      "pooledPsnrMasked": 32.58,
+      "avgSsim": 0.9921,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 15.23,
+      "avgResidentMB": 8.31,
+      "avgWireStreamedMB": 4.14,
+      "avgGpuTotalMs": 0.249,
+      "avgRefGpuTotalMs": 1.144,
+      "gpuSpeedupVsRef": 4.59,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 560,
+      "avgConvergeMs": 224,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.42,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 148,
+      "midFlightFallbackClusters": 1234,
+      "midFlightInteriorCrackPx": 2,
+      "midFlightPsnr": 21.97,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

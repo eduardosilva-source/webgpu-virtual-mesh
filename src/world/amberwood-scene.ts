@@ -62,7 +62,7 @@ const AMBERWOOD_TOUR_KEYFRAMES: SceneTourKeyframe[] = [
 
 /**
  * World 5 — "Amberwood Alpine Cathedral":
- *   ~112M+ effective virtualized triangles built 100% from real Poly Haven CC0 solid 3D-needle alpine
+ *   41.37M effective virtualized triangles built 100% from real Poly Haven CC0 solid 3D-needle alpine
  *   firs, soaring lichen-granite cliffs, massive gnarled forest root buttresses, bleached timber snags
  *   & arched abbey portal + ThreeDScans multi-million-triangle museum laser scans
  *   (St. Anna Retable 2.25M tris, Townley Greyhounds 2.53M tris, Pan & Bacchus 2.19M tris, Centaur 522K tris)!
@@ -453,7 +453,7 @@ export function buildAmberwoodScene(): VirtualMeshSceneDefinition {
 
   return {
     id: 'amberwood_forest',
-    title: 'Amberwood Alpine Cathedral (112M+ Tris 3D-Needle Conifers & Granite Abbey)',
+    title: 'Amberwood Alpine Cathedral — 3D-Needle Conifers & Granite Abbey',
     badgeTitle: 'AMBERWOOD ALPINE CATHEDRAL',
     vis0Label: '1 · Alpine Woods',
     subtitle:

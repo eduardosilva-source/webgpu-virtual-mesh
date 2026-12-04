@@ -64,7 +64,7 @@ const FJORD_TOUR_KEYFRAMES: SceneTourKeyframe[] = [
 
 /**
  * World 2 — "Rimefrost Fjord Sanctuary":
- *   ~120M+ effective virtualized triangles built 100% from real Poly Haven CC0 dark coastal basalt
+ *   34.88M effective virtualized triangles built 100% from real Poly Haven CC0 dark coastal basalt
  *   sea-cliffs & volcanic sea-stacks + ThreeDScans multi-million-triangle museum laser scans
  *   (Neptune 2.69M tris, Oceanus 2.00M tris, Striding Storm-Eagle 541K tris)!
  *   Framed by polar twilight, live shimmering Aurora Borealis, and mirror-reflective glacial water.
@@ -367,7 +367,7 @@ export function buildRimefrostFjordScene(): VirtualMeshSceneDefinition {
 
   return {
     id: 'rimefrost_fjord',
-    title: 'Rimefrost Fjord Sanctuary (120M+ Tris Arctic Basalt & Aurora)',
+    title: 'Rimefrost Fjord Sanctuary — Arctic Basalt & Aurora',
     badgeTitle: 'RIMEFROST FJORD SANCTUARY',
     vis0Label: '1 · Frost Fjord',
     subtitle:

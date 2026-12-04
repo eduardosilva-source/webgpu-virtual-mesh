@@ -63,7 +63,7 @@ const CLOISTER_TOUR_KEYFRAMES: SceneTourKeyframe[] = [
 
 /**
  * World 3 — "Emerald Canopy Cloister":
- *   ~90M+ effective virtualized triangles built 100% from real Poly Haven CC0 moss-blanketed jungle
+ *   44.00M effective virtualized triangles built 100% from real Poly Haven CC0 moss-blanketed jungle
  *   boulders, natural overhanging rainforest cliffs, gnarled tree stumps & fallen giant trunks +
  *   real ThreeDScans multi-million-triangle Khmer / Angkor temple laser scans
  *   (Ta Prohm Pediment 2.10M tris, Lolei Gatekeeper 1.98M tris, Prasat Krahom Vishnu Lintel 990K tris,
@@ -448,7 +448,7 @@ export function buildEmeraldCloisterScene(): VirtualMeshSceneDefinition {
 
   return {
     id: 'emerald_cloister',
-    title: 'Emerald Canopy Cloister (90M+ Tris Overgrown Angkor Rainforest)',
+    title: 'Emerald Canopy Cloister — Overgrown Angkor Rainforest',
     badgeTitle: 'EMERALD CANOPY CLOISTER',
     vis0Label: '1 · Jade Cloister',
     subtitle:

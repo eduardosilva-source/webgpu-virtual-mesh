@@ -40,7 +40,7 @@
     <div class="hero-inner">
       <div class="eyebrow-row">
         <span class="chip gold">54 Autonomous Hill-Climb Cycles</span>
-        <span class="chip cyan">253 Hardware WebGPU Benchmark Runs</span>
+        <span class="chip cyan">255 Hardware WebGPU Benchmark Runs</span>
         <span class="chip emerald">Zero Backend Server · HTTP/2 Range 206 · 0 Drops · 1.00× Waste</span>
         <span class="chip violet">AMD Radeon 8060S · RDNA 3.5 · Vulkan RADV</span>
       </div>
@@ -93,16 +93,16 @@
           </div>
         </div>
         <div class="kpi-card" style="--accent: var(--emerald);">
-          <div class="kpi-label">Studio Ground-Truth PSNR</div>
-          <div class="kpi-value num">49.66 dB</div>
+          <div class="kpi-label">Studio Ground-Truth Fidelity</div>
+          <div class="kpi-value num">0.9921 SSIM</div>
           <div class="kpi-sub">
-            <span>29.61 dB / 17 cracks → 0 cracks</span>
-            <span class="delta-pill">+20.05 dB</span>
+            <span>39.80 dB (5 views) + 1/6 exact · 0 cracks</span>
+            <span class="delta-pill">37.65 dB pooled</span>
           </div>
         </div>
         <div class="kpi-card" style="--accent: var(--violet);">
           <div class="kpi-label">Studio &amp; Flight Wire (Static)</div>
-          <div class="kpi-value num">4.15 / 60.7 MB</div>
+          <div class="kpi-value num">4.14 / 60.7 MB</div>
           <div class="kpi-sub">
             <span>Beat C53 Server (4.32 / 64.4 MB)!</span>
             <span class="delta-pill violet">-92.0% / -52%</span>
@@ -110,9 +110,9 @@
         </div>
         <div class="kpi-card" style="--accent: var(--gold);">
           <div class="kpi-label">4G Convergence (S4 / S5 / S6)</div>
-          <div class="kpi-value num">510 / 527 / 558 ms</div>
+          <div class="kpi-value num">503 / 526 / 573 ms</div>
           <div class="kpi-sub">
-            <span>S4 beat C53 (543→510) · S3 0 EndFB</span>
+            <span>S4 beat C53 (543→503) · S3 0 EndFB</span>
             <span class="delta-pill gold">0 backend CPU</span>
           </div>
         </div>
@@ -321,10 +321,10 @@
       <div class="section-header">
         <div>
           <div class="section-kicker">04 · Pixel-Exact Ground-Truth Verification (<code>npm run bench</code>)</div>
-          <h2>+20.05 dB Perceptual PSNR &amp; 0 Interior Cracks vs Full LOD-0</h2>
+          <h2>0.9921 SSIM, 1/6 Bit-Identical &amp; 0 Interior Cracks vs Full LOD-0</h2>
           <p class="section-desc">
             Every Studio viewpoint is rendered pixel-for-pixel against an uncompressed, full-fidelity 100% LOD-0 ground-truth reference
-            (<code>basalt_citadel</code> 3.15M tris &amp; <code>obsidian_reliquary</code> 2.36M tris, τ = 1.0 px).
+            (<code>basalt_citadel</code> 3.15M tris &amp; <code>obsidian_reliquary</code> 2.36M tris, τ = 1.0 px). Zero-MSE bit-identical views are reported separately rather than averaged via a 99 dB placeholder.
           </p>
         </div>
       </div>
@@ -333,8 +333,8 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">Perceptual PSNR, Masked PSNR &amp; Crack Elimination (Cycles 0 → 53)</h3>
-              <p class="card-sub">16-bit global lattice killed all cracks at C6/7; Perceptual QEM hit 40.44 dB at C24; FEM L² + G=8 jumped to 49.66 dB at C51A</p>
+              <h3 class="card-title">Windowed SSIM &amp; Interior Crack Elimination (Cycles 0 → 54)</h3>
+              <p class="card-sub">16-bit global lattice killed all cracks at C6/7; Perceptual QEM reached 0.9897 SSIM at C24; FEM L² + G=8 hit 0.9921 SSIM &amp; 1/6 exact at C51A</p>
             </div>
           </div>
           <div class="chart-wrap">
@@ -345,8 +345,8 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">Inside the Loop: Cycle 51A Scientific Ablation</h3>
-              <p class="card-sub">Real keep/revert experiments from <code>history.json</code> — failed hypotheses immediately reverted</p>
+              <h3 class="card-title">Inside the Loop: Cycle 51A Scientific Ablation (SSIM)</h3>
+              <p class="card-sub">Real keep/revert experiments from <code>history.json</code> — ranked by sentinel-free windowed SSIM</p>
             </div>
           </div>
           <div class="chart-wrap">
@@ -359,7 +359,7 @@
         <div class="card-head">
           <div>
             <h3 class="card-title">Cycle 54 Pure-Static Ground-Truth Per-Viewpoint Scorecard (<code>latest.json</code>)</h3>
-            <p class="card-sub">Bit-exact 99.00 dB / 1.0000 SSIM on close-up at 4.15 MB avg wire, 8.33 MB VRAM, and 560 B/f steady bus</p>
+            <p class="card-sub">39.80 dB finite-view mean (5 views) + 1/6 bit-identical close-up (MSE=0) · 37.65 dB pooled-MSE PSNR · 4.14 MB wire · 8.31 MB VRAM</p>
           </div>
         </div>
         <div class="table-wrap">
@@ -570,8 +570,8 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h3 class="card-title">Flight Smoothness (AvgFB / EndFB), Early PSNR@250ms &amp; Drops</h3>
-              <p class="card-sub">S2 AvgFB 5,873 → 348 (-94%), S3 EndFB 7,851 → 0 (-100%), S4 PSNR@250ms 23.2 → 72.5 dB, 0 drops since C41</p>
+              <h3 class="card-title">Flight Smoothness (AvgFB / EndFB) &amp; Zero-Drop Reliability</h3>
+              <p class="card-sub">S2 AvgFB 5,873 → 377 (-94%), S3 EndFB 7,851 → 0 (-100%), S1 6/6 exact @300ms, 0 drops since C41</p>
             </div>
           </div>
           <div class="chart-wrap">
@@ -637,7 +637,7 @@
 
   <footer>
     <strong>webgpu-virtual-mesh</strong> · 54-Cycle Multi-Axis Autoresearch &amp; Zero-Server Static Report · Commit <span class="mono">f0f6160</span> ·
-    Measured on AMD Radeon 8060S (RDNA 3.5 / Vulkan RADV) across 253 automated WebGPU hardware benchmark runs ·
+    Measured on AMD Radeon 8060S (RDNA 3.5 / Vulkan RADV) across 255 automated WebGPU hardware benchmark runs ·
     <a href="../">Launch Live 5-World Demo</a> · <a href="https://github.com/ericflo/webgpu-virtual-mesh" target="_blank" rel="noopener">GitHub</a>
   </footer>
 

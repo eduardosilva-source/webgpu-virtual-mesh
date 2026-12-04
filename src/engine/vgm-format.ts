@@ -17,6 +17,9 @@ export interface VgmCatalogEntry {
   subtitle: string;
   defaultCamera: CameraPose;
   fileSizeBytes: number;
+  vgsPackBytes?: number;
+  metaPackBytes?: number;
+  rawVgmBytes?: number;
   sourceTriangleCount: number;
   sourceVertexCount: number;
   totalDagTriangles: number;

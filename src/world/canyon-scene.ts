@@ -36,7 +36,7 @@ function makeRng(seed: number): () => number {
 
 /**
  * Artistically compose "Sanctum of the Sun Canyon":
- *   ~105M+ effective virtualized triangles built 100% from real Poly Haven Namaqualand
+ *   107.48M effective virtualized triangles built 100% from real Poly Haven Namaqualand
  *   red-rock desert canyon photogrammetry + ThreeDScans multi-million-triangle museum laser scans!
  *   - ZERO heightmaps, ZERO procedural trees, ZERO open-bottom ceiling artifacts!
  *   - All overhead cavern roofs & natural canyon rock arches use 100% closed 360-degree solid boulders!
@@ -570,7 +570,7 @@ export function buildSanctumOfTheSunCanyonScene(): VirtualMeshSceneDefinition {
     {
       id: 'valley_aerial',
       label: '6 · Sun Canyon Valley',
-      // Unobstructed epic cinema vista sweeping down the 108M+ tri ancient red-rock canyon amphitheater!
+      // Unobstructed epic cinema vista sweeping down the 107.48M-tri ancient red-rock canyon amphitheater!
       eye: [13.5, 22.0, -32.0],
       target: [-1.0, 12.0, -156.0],
       fovYDeg: 48,
@@ -579,7 +579,7 @@ export function buildSanctumOfTheSunCanyonScene(): VirtualMeshSceneDefinition {
 
   return {
     id: 'sanctum_canyon',
-    title: 'Sanctum of the Sun Canyon (100M+ Tris Real Photogrammetry & Laser Scans)',
+    title: 'Sanctum of the Sun Canyon — Desert Photogrammetry & Laser Scans',
     badgeTitle: 'SANCTUM OF THE SUN CANYON',
     vis0Label: '1 · Sun Canyon',
     subtitle:

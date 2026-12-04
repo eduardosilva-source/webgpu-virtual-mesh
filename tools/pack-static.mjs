@@ -16,10 +16,11 @@
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import module from 'node:module';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildVmt3MetaBuffer, listAssets } from './vgm-meta.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -761,6 +762,57 @@ function buildWtx1Bundle(worldId, urls, compressedMap) {
   return buf.length;
 }
 
+let sceneHooksRegistered = false;
+async function loadWorldSceneMetrics(sceneFile) {
+  if (!sceneHooksRegistered) {
+    module.registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier.endsWith('?raw')) {
+          return { url: 'data:text/javascript,export default "";', shortCircuit: true };
+        }
+        if (specifier.includes('../engine/')) {
+          return { url: 'data:text/javascript,export const evaluateKeyframedTour = () => ({});', shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    sceneHooksRegistered = true;
+  }
+  const mod = await import(pathToFileURL(path.join(ROOT, 'src/world', sceneFile)).href);
+  const buildFn = Object.values(mod).find((v) => typeof v === 'function' && v.name.startsWith('build'));
+  if (!buildFn) throw new Error(`No build*Scene() export found in src/world/${sceneFile}`);
+  const scene = buildFn();
+  const instCounts = new Map();
+  for (const inst of scene.instances) {
+    instCounts.set(inst.assetId, (instCounts.get(inst.assetId) || 0) + 1);
+  }
+  let sourceTriangleCount = 0;
+  let sourceVertexCount = 0;
+  let totalDagTriangles = 0;
+  let totalClusters = 0;
+  let totalPages = 0;
+  for (const a of scene.assets) {
+    const hdr = Buffer.alloc(64);
+    const fd = fs.openSync(path.join(ASSETS_DIR, `${a.id}.vgm`), 'r');
+    fs.readSync(fd, hdr, 0, 64, 0);
+    fs.closeSync(fd);
+    const nInst = instCounts.get(a.id) || 0;
+    totalClusters += hdr.readUInt32LE(12);
+    totalPages += hdr.readUInt32LE(16);
+    sourceVertexCount += hdr.readUInt32LE(24) * nInst;
+    sourceTriangleCount += hdr.readUInt32LE(28) * nInst;
+    totalDagTriangles += hdr.readUInt32LE(32) * nInst;
+  }
+  return {
+    assetIds: scene.assets.map((a) => a.id),
+    sourceTriangleCount,
+    sourceVertexCount,
+    totalDagTriangles,
+    totalClusters,
+    totalPages,
+  };
+}
+
 async function main() {
   const t0 = Date.now();
   await fsp.rm(OUT_DIR, { recursive: true, force: true });
@@ -774,11 +826,10 @@ async function main() {
     await copyDirRecursive(DIST_DIR, OUT_DIR);
   }
 
-  // 2. Write static catalog.json
+  // 2. Load base asset catalog (populated with exact scene tris & hosted static sizes after packing!)
   const catalog = await listAssets();
-  fs.writeFileSync(path.join(STATIC_DIR, 'catalog.json'), JSON.stringify(catalog, null, 2));
 
-  // 3. Discover exact referenced assets & textures across the 5 showcase worlds + 2 Studio assets (zero dead weight!)
+  // 3. Discover exact referenced assets, instance-weighted tri counts & textures across all 5 worlds + 2 Studio assets
   const worldDefs = [
     ['sanctum_canyon', 'canyon-scene.ts'],
     ['rimefrost_fjord', 'fjord-scene.ts'],
@@ -788,14 +839,16 @@ async function main() {
   ];
   const studioIds = new Set(['basalt_citadel', 'obsidian_reliquary']);
   const worldAssetMap = new Map();
+  const worldMetricsMap = new Map();
   const worldTexMap = new Map();
   const floorNorFiles = new Set();
   const neededTexFiles = new Set();
   const neededIds = new Set(studioIds);
   for (const [wid, sceneFile] of worldDefs) {
-    const ids = extractWorldAssets(sceneFile);
-    worldAssetMap.set(wid, ids);
-    for (const id of ids) neededIds.add(id);
+    const metrics = await loadWorldSceneMetrics(sceneFile);
+    worldMetricsMap.set(wid, metrics);
+    worldAssetMap.set(wid, metrics.assetIds);
+    for (const id of metrics.assetIds) neededIds.add(id);
     const texInfo = extractWorldTextures(sceneFile);
     worldTexMap.set(wid, texInfo.urls);
     if (texInfo.floorNorUrl) floorNorFiles.add(path.basename(texInfo.floorNorUrl));
@@ -852,11 +905,13 @@ async function main() {
 
   const assetList = Array.from(neededIds).sort();
   const vmsMap = new Map();
+  const packedAssetStats = new Map();
   let sumRaw = 0, sumVgs = 0, sumMeta = 0, inlinedCount = 0, maxVgs = 0, maxVgsName = '';
 
   for (const id of assetList) {
     const res = packSingleAsset(id, studioIds.has(id));
     vmsMap.set(id, res.vms1Buf);
+    packedAssetStats.set(id, res);
     sumRaw += res.rawVgmBytes;
     sumVgs += res.inlined ? 0 : res.vgsBytes;
     sumMeta += res.metaGzBytes;
@@ -869,13 +924,49 @@ async function main() {
 
   // 5. Build 1-request World-Level Meta Bundles (WMT1) for all 5 showcase worlds!
   let sumWmeta = 0;
+  const worldWmetaBytes = new Map();
   console.log('\n[pack-static] World-Level 1-Request Meta Bundles (WMT1 + gzip-9):');
   for (const [wid] of worldDefs) {
     const ids = worldAssetMap.get(wid);
     const bytes = buildWmt1Bundle(wid, ids, vmsMap);
+    worldWmetaBytes.set(wid, bytes);
     sumWmeta += bytes;
     console.log(`  world_${wid}.wmeta.gz : ${(bytes / 1048576).toFixed(2)} MB (${ids.length} assets bundled)`);
   }
+
+  // 5b. Populate catalog.json with exact scene triangle counts and actual hosted static pack sizes (VGS1 + meta.gz)!
+  for (const entry of catalog) {
+    if (worldMetricsMap.has(entry.id)) {
+      const m = worldMetricsMap.get(entry.id);
+      let vgsPackBytes = 0;
+      let rawVgmBytes = 0;
+      for (const id of m.assetIds) {
+        const ps = packedAssetStats.get(id);
+        if (!ps) continue;
+        if (!ps.inlined) vgsPackBytes += ps.vgsBytes;
+        rawVgmBytes += ps.rawVgmBytes;
+      }
+      const metaPackBytes = worldWmetaBytes.get(entry.id) || 0;
+      entry.sourceTriangleCount = m.sourceTriangleCount;
+      entry.sourceVertexCount = m.sourceVertexCount;
+      entry.totalDagTriangles = m.totalDagTriangles;
+      entry.totalClusters = m.totalClusters;
+      entry.totalPages = m.totalPages;
+      entry.vgsPackBytes = vgsPackBytes;
+      entry.metaPackBytes = metaPackBytes;
+      entry.rawVgmBytes = rawVgmBytes;
+      entry.fileSizeBytes = vgsPackBytes + metaPackBytes;
+    } else if (packedAssetStats.has(entry.id)) {
+      const ps = packedAssetStats.get(entry.id);
+      const vgsPackBytes = ps.inlined ? 0 : ps.vgsBytes;
+      const metaPackBytes = ps.metaGzBytes;
+      entry.vgsPackBytes = vgsPackBytes;
+      entry.metaPackBytes = metaPackBytes;
+      entry.rawVgmBytes = ps.rawVgmBytes;
+      entry.fileSizeBytes = vgsPackBytes + metaPackBytes;
+    }
+  }
+  fs.writeFileSync(path.join(STATIC_DIR, 'catalog.json'), JSON.stringify(catalog, null, 2));
 
   // 6. Copy linked autoresearch report sub-page (`report/` -> `dist-static/report/`)
   const reportSrc = path.join(ROOT, 'report');

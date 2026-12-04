@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { PNG } from 'pngjs';
 import { createStaticServer } from '../tools/static-server.mjs';
-import { mean, percentile } from './metrics.mjs';
+import { mean, mseToPsnr, percentile, summarizePsnr } from './metrics.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -46,11 +46,13 @@ function comparePngBuffers(bufA, bufB) {
     if (ab > 18) changedPx++; // > 6/255 mean channel delta
   }
   const mse = mseSum / Math.max(1, n * 3);
-  const psnr = mse <= 1e-9 ? 99.0 : 10 * Math.log10((255 * 255) / mse);
+  const psnr = mseToPsnr(mse);
   const mae = absSum / Math.max(1, n * 3);
   const changedPct = (changedPx / Math.max(1, n)) * 100;
   return {
-    psnr: Number(psnr.toFixed(2)),
+    psnr,
+    mse: Number(mse.toFixed(6)),
+    bitIdentical: mse <= 1e-9,
     mae: Number(mae.toFixed(3)),
     changedPct: Number(changedPct.toFixed(2)),
   };
@@ -111,11 +113,14 @@ async function getCanyonDetailedStats(page, baseline = null) {
     let totalWireBytes = 0;
     let totalNetworkBytes = 0;
     let totalAssetFileBytes = 0;
+    let totalRawVgmBytes = 0;
     const perAsset = [];
     if (r.isSceneMode && r.sceneRenderer) {
       const worldId = r.sceneRenderer.scene?.id ?? 'sanctum_canyon';
       const cat = window.__vgmBench.catalog.find((c) => c.id === worldId);
-      totalAssetFileBytes = cat?.fileSizeBytes ?? 126171528;
+      // Hosted static geometry pack size (VGS1 + WMT1 meta.gz) — apples-to-apples with totalWireBytes!
+      totalAssetFileBytes = cat?.fileSizeBytes ?? 30 * 1024 * 1024;
+      totalRawVgmBytes = cat?.rawVgmBytes ?? totalAssetFileBytes;
       for (const g of r.sceneRenderer.groups) {
         const ps = g.pool.getStats();
         const ss = g.streaming.getStats();
@@ -137,7 +142,8 @@ async function getCanyonDetailedStats(page, baseline = null) {
       }
     } else if (r.pool && r.streaming && r.meta) {
       const cat = window.__vgmBench.catalog.find((c) => c.id === r.meta.assetId);
-      totalAssetFileBytes = cat?.fileSizeBytes ?? 60 * 1024 * 1024;
+      totalAssetFileBytes = cat?.fileSizeBytes ?? 16 * 1024 * 1024;
+      totalRawVgmBytes = cat?.rawVgmBytes ?? totalAssetFileBytes;
       const ps = r.pool.getStats();
       const ss = r.streaming.getStats();
       totalInstalls = ps.totalInstalls;
@@ -153,6 +159,7 @@ async function getCanyonDetailedStats(page, baseline = null) {
       wireMB: Number((totalWireBytes / 1048576).toFixed(2)),
       netMB: Number((totalNetworkBytes / 1048576).toFixed(2)),
       assetMB: Number((totalAssetFileBytes / 1048576).toFixed(2)),
+      rawVgmMB: Number((totalRawVgmBytes / 1048576).toFixed(2)),
       wireVsAssetPct: Number(((totalWireBytes / Math.max(1, totalAssetFileBytes)) * 100).toFixed(1)),
       vramMB: Number(((t?.pool?.residentGeometryBytes ?? 0) / 1048576).toFixed(2)),
       budgetMB: Number(((t?.pool?.poolAllocatedBytes ?? 0) / 1048576).toFixed(2)),
@@ -310,7 +317,11 @@ async function run() {
       convergeMs: Number(convergedAtMs.toFixed(0)),
       frames,
       psnr120ms: m120.psnr,
+      mse120ms: m120.mse,
+      exact120ms: m120.bitIdentical,
       psnr300ms: m300.psnr,
+      mse300ms: m300.mse,
+      exact300ms: m300.bitIdentical,
       changed300Pct: m300.changedPct,
       flickerMae: mFlicker.mae,
       stayWireDeltaMB,
@@ -321,9 +332,11 @@ async function run() {
       fallbackClusters: statsAfter.fallbackClusters,
     };
     stopResults.push(row);
+    const p120s = row.exact120ms ? 'exact' : `${row.psnr120ms.toFixed(1)}dB`;
+    const p300s = row.exact300ms ? 'exact' : `${row.psnr300ms.toFixed(1)}dB`;
     console.log(
       `  ${row.id.padEnd(16)} | conv=${String(row.convergeMs).padStart(4)}ms (${row.converged ? 'OK' : 'TMO'}) | ` +
-        `PSNR@120ms=${row.psnr120ms.toFixed(1)}dB @300ms=${row.psnr300ms.toFixed(1)}dB | ` +
+        `PSNR@120ms=${p120s} @300ms=${p300s} | ` +
         `flicker=${row.flickerMae.toFixed(3)} stayWire=+${row.stayWireDeltaMB}MB | ` +
         `wire=${row.wireMB}MB vram=${row.vramMB}MB evict=${row.evictions} drop=${row.droppedPages} fb=${row.fallbackClusters}`
     );
@@ -472,12 +485,16 @@ async function run() {
     const shotEnd = await page.screenshot({ type: 'png' });
     if (!shot250) shot250 = shotEnd;
     s4ConvMs.push(convMs);
-    s4Psnr250.push(comparePngBuffers(shot250, shotEnd).psnr);
+    s4Psnr250.push(comparePngBuffers(shot250, shotEnd));
   }
   const s4Stats = await getCanyonDetailedStats(page, s4Base);
+  const s4P250Stats = summarizePsnr(s4Psnr250, 'psnr', 'mse');
+  const s4P250Str = s4P250Stats.pooledPsnr === null
+    ? `exact (${s4P250Stats.bitIdenticalCount}/${s4P250Stats.totalCount})`
+    : `${s4P250Stats.pooledPsnr.toFixed(1)}dB pooled (${s4P250Stats.bitIdenticalCount}/${s4P250Stats.totalCount} exact)`;
   console.log(
-    `  Wire=${s4Stats.wireMB}/${s4Stats.assetMB}MB (${s4Stats.wireVsAssetPct}%) | ` +
-      `AvgConv=${mean(s4ConvMs).toFixed(0)}ms | AvgPSNR@250ms=${mean(s4Psnr250).toFixed(1)}dB | ` +
+    `  Wire=${s4Stats.wireMB}/${s4Stats.assetMB}MB hosted static (${s4Stats.wireVsAssetPct}%) | ` +
+      `AvgConv=${mean(s4ConvMs).toFixed(0)}ms | PSNR@250ms=${s4P250Str} | ` +
       `Drop=${s4Stats.droppedPages} Waste=${s4Stats.wasteRatio}x Evict=${s4Stats.evictions}`
   );
 
@@ -577,16 +594,22 @@ async function run() {
       `Drop=${s6Stats.droppedPages} Waste=${s6Stats.wasteRatio}x Evict=${s6Stats.evictions} | VRAM=${s6Stats.vramMB}/${s6Stats.budgetMB}MB`
   );
 
+  const s1P120Stats = summarizePsnr(stopResults, 'psnr120ms', 'mse120ms');
+  const s1P300Stats = summarizePsnr(stopResults, 'psnr300ms', 'mse300ms');
+
   const summary = {
     label: EXP_LABEL,
     timestamp: new Date().toISOString(),
     scenario1_canyonTeleports: {
       avgConvergeMs: Number(mean(stopResults.map((r) => r.convergeMs)).toFixed(0)),
-      avgPsnr120ms: Number(mean(stopResults.map((r) => r.psnr120ms)).toFixed(2)),
-      avgPsnr300ms: Number(mean(stopResults.map((r) => r.psnr300ms)).toFixed(2)),
+      pooledPsnr120ms: s1P120Stats.pooledPsnr,
+      exactAt120ms: s1P120Stats.bitIdenticalCount,
+      pooledPsnr300ms: s1P300Stats.pooledPsnr,
+      exactAt300ms: s1P300Stats.bitIdenticalCount,
       maxFlickerMae: Number(Math.max(...stopResults.map((r) => r.flickerMae)).toFixed(3)),
       maxStayWireDeltaMB: Number(Math.max(...stopResults.map((r) => r.stayWireDeltaMB)).toFixed(3)),
       totalWireMB: s1Stats.wireMB,
+      hostedStaticMB: s1Stats.assetMB,
       wireVsAssetPct: s1Stats.wireVsAssetPct,
       droppedPages: s1Stats.droppedPages,
       wasteRatio: s1Stats.wasteRatio,
@@ -595,6 +618,7 @@ async function run() {
     },
     scenario2_canyonFlight4G: {
       wireMB: s2Stats.wireMB,
+      hostedStaticMB: s2Stats.assetMB,
       wireVsAssetPct: s2Stats.wireVsAssetPct,
       pagesStreamed: s2Stats.pagesStreamed,
       pagesInstalled: s2Stats.pagesInstalled,
@@ -610,6 +634,7 @@ async function run() {
     },
     scenario3_canyonTightThrash4G: {
       wireMB: s3Stats.wireMB,
+      hostedStaticMB: s3Stats.assetMB,
       wireVsAssetPct: s3Stats.wireVsAssetPct,
       pagesStreamed: s3Stats.pagesStreamed,
       pagesInstalled: s3Stats.pagesInstalled,
@@ -622,15 +647,19 @@ async function run() {
     },
     scenario4_citadel4G: {
       wireMB: s4Stats.wireMB,
+      hostedStaticMB: s4Stats.assetMB,
       wireVsAssetPct: s4Stats.wireVsAssetPct,
       avgConvergeMs: Number(mean(s4ConvMs).toFixed(0)),
-      avgPsnr250ms: Number(mean(s4Psnr250).toFixed(2)),
+      pooledPsnr250ms: s4P250Stats.pooledPsnr,
+      avgFinitePsnr250ms: s4P250Stats.finiteMean,
+      exactAt250ms: s4P250Stats.bitIdenticalCount,
       droppedPages: s4Stats.droppedPages,
       wasteRatio: s4Stats.wasteRatio,
       evictions: s4Stats.evictions,
     },
     scenario5_fjord4G: {
       wireMB: s5Stats.wireMB,
+      hostedStaticMB: s5Stats.assetMB,
       wireVsAssetPct: s5Stats.wireVsAssetPct,
       avgConvergeMs: Number(mean(s5ConvMs).toFixed(0)),
       avgEndFallbacks: Number(mean(s5Fallbacks).toFixed(1)),
@@ -642,6 +671,7 @@ async function run() {
     },
     scenario6_cloisterTight36_4G: {
       wireMB: s6Stats.wireMB,
+      hostedStaticMB: s6Stats.assetMB,
       wireVsAssetPct: s6Stats.wireVsAssetPct,
       avgConvergeMs: Number(mean(s6ConvMs).toFixed(0)),
       avgEndFallbacks: Number(mean(s6Fallbacks).toFixed(1)),
@@ -674,23 +704,30 @@ async function run() {
   console.log(JSON.stringify({
     label: summary.label,
     s1_convMs: summary.scenario1_canyonTeleports.avgConvergeMs,
-    s1_psnr120: summary.scenario1_canyonTeleports.avgPsnr120ms,
-    s1_psnr300: summary.scenario1_canyonTeleports.avgPsnr300ms,
+    s1_psnr120_pooled: summary.scenario1_canyonTeleports.pooledPsnr120ms,
+    s1_exact300: `${summary.scenario1_canyonTeleports.exactAt300ms}/6`,
     s1_flicker: summary.scenario1_canyonTeleports.maxFlickerMae,
     s1_wireMB: summary.scenario1_canyonTeleports.totalWireMB,
+    s1_pctHosted: summary.scenario1_canyonTeleports.wireVsAssetPct,
     s1_drop: summary.scenario1_canyonTeleports.droppedPages,
     s2_flight4G_wireMB: summary.scenario2_canyonFlight4G.wireMB,
+    s2_flight4G_pctHosted: summary.scenario2_canyonFlight4G.wireVsAssetPct,
     s2_flight4G_drop: summary.scenario2_canyonFlight4G.droppedPages,
     s2_flight4G_avgFB: summary.scenario2_canyonFlight4G.avgFallbacks,
     s3_tight32_wireMB: summary.scenario3_canyonTightThrash4G.wireMB,
+    s3_tight32_pctHosted: summary.scenario3_canyonTightThrash4G.wireVsAssetPct,
     s3_tight32_drop: summary.scenario3_canyonTightThrash4G.droppedPages,
     s3_tight32_waste: summary.scenario3_canyonTightThrash4G.wasteRatio,
     s4_citadel4G_wireMB: summary.scenario4_citadel4G.wireMB,
+    s4_citadel4G_pctHosted: summary.scenario4_citadel4G.wireVsAssetPct,
     s4_citadel4G_convMs: summary.scenario4_citadel4G.avgConvergeMs,
+    s4_citadel4G_p250_pooled: summary.scenario4_citadel4G.pooledPsnr250ms,
     s5_fjord4G_wireMB: summary.scenario5_fjord4G.wireMB,
+    s5_fjord4G_pctHosted: summary.scenario5_fjord4G.wireVsAssetPct,
     s5_fjord4G_convMs: summary.scenario5_fjord4G.avgConvergeMs,
     s5_fjord4G_drop: summary.scenario5_fjord4G.droppedPages,
     s6_cloister36_wireMB: summary.scenario6_cloisterTight36_4G.wireMB,
+    s6_cloister36_pctHosted: summary.scenario6_cloisterTight36_4G.wireVsAssetPct,
     s6_cloister36_convMs: summary.scenario6_cloisterTight36_4G.avgConvergeMs,
     s6_cloister36_drop: summary.scenario6_cloisterTight36_4G.droppedPages,
     valErrs: summary.validationErrors,

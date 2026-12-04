@@ -58,22 +58,24 @@
     'Steady GPU FPS',
     'Flight GPU FPS',
     'Zero-Hitch CPU',
-    'Perceptual PSNR',
+    'Perceptual SSIM',
     'Studio Wire Eff.',
     'Flight Wire Eff.',
     '4G Convergence',
     'Stream Reliability',
   ];
 
-  // Normalization helper: maps empirical metric to [5..100] (higher = strictly better)
+  // Normalization helper: maps empirical metric to [5..100] (higher = strictly better; zero 99 dB sentinels!)
   function scoreEra(e) {
     const steady = clamp(((e.steadyFps - 96.0) / (787.2 - 96.0)) * 95 + 5, 5, 100);
     const flight = clamp(((e.flightFps - 115.1) / (712.0 - 115.1)) * 95 + 5, 5, 100);
     // Frame pacing combines CPU p95 reduction (12.5 -> 1.53) + hitch penalty
     const cpuPart = clamp(((12.5 - e.cpuP95) / (12.5 - 1.53)) * 85 + 15, 5, 100);
     const pacing = e.hitch40 > 0 ? clamp(cpuPart * 0.35, 5, 45) : cpuPart;
-    const psnr = clamp(((e.psnr - 29.61) / (49.66 - 29.61)) * 95 + 5, 5, 100);
-    const studioWire = clamp(((51.97 - e.studioWire) / (51.97 - 4.15)) * 95 + 5, 5, 100);
+    // Sentinel-free quality score from windowed SSIM (0.9018 -> 0.9921) + crack penalty
+    const ssimPart = clamp(((e.ssim - 0.9018) / (0.9921 - 0.9018)) * 95 + 5, 5, 100);
+    const qual = e.cracks > 0 ? clamp(ssimPart * 0.5, 5, 45) : ssimPart;
+    const studioWire = clamp(((51.97 - e.studioWire) / (51.97 - 4.14)) * 95 + 5, 5, 100);
     const flightWire = clamp(((127.21 - e.flightWire) / (127.21 - 60.67)) * 95 + 5, 5, 100);
     // Convergence combines S1 + S4 average latency (1407 ms baseline -> 386 ms Cycle 54 Static!)
     const convAvg = (e.s1Conv + e.s4Conv) / 2;
@@ -82,7 +84,7 @@
     const fbScore = clamp(((5873 - e.s2AvgFB) / (5873 - 348)) * 95 + 5, 5, 100);
     const dropPen = e.drops === 0 ? 1.0 : clamp(1 - Math.log10(e.drops + 1) * 0.28, 0.15, 0.85);
     const rel = clamp(fbScore * dropPen, 5, 100);
-    return [steady, flight, pacing, psnr, studioWire, flightWire, conv, rel].map((x) => Math.round(x));
+    return [steady, flight, pacing, qual, studioWire, flightWire, conv, rel].map((x) => Math.round(x));
   }
 
   const ERAS = [
@@ -94,7 +96,7 @@
       steadyFps: 96.0, steadyMs: 10.42,
       flightFps: 115.1, flightMs: '8.79 / 12.12',
       cpuP95: 12.50, cpuMax: 53.3, hitch40: 23, hitch60: 1,
-      psnr: 29.61, cracks: 17,
+      ssim: 0.9018, qualStr: '0.9018 SSIM · 29.6 dB', cracks: 17,
       studioWire: 51.97, flightWire: 127.21,
       s1Conv: 1084, s4Conv: 1730,
       s2AvgFB: 5873, drops: 1837,
@@ -108,7 +110,7 @@
       steadyFps: 229.2, steadyMs: 4.36,
       flightFps: 204.9, flightMs: '5.16 / 6.82',
       cpuP95: 2.83, cpuMax: 4.5, hitch40: 0, hitch60: 0,
-      psnr: 39.07, cracks: 0,
+      ssim: 0.9884, qualStr: '0.9884 SSIM · 39.1 dB', cracks: 0,
       studioWire: 11.09, flightWire: 116.55,
       s1Conv: 381, s4Conv: 1258,
       s2AvgFB: 3539, drops: 52,
@@ -122,11 +124,11 @@
       steadyFps: 381.6, steadyMs: 2.62,
       flightFps: 421.4, flightMs: '2.29 / 3.77',
       cpuP95: 1.93, cpuMax: 3.1, hitch40: 0, hitch60: 0,
-      psnr: 40.44, cracks: 0,
+      ssim: 0.9897, qualStr: '0.9897 SSIM · 40.4 dB', cracks: 0,
       studioWire: 10.60, flightWire: 108.37,
       s1Conv: 259, s4Conv: 1206,
       s2AvgFB: 3204, drops: 4,
-      note: 'Crossed 40 dB ground-truth PSNR via perceptual crease/cavity QEM (C24), broke 420 FPS active flight with zero hitches, and dropped CPU p95 below 2.0 ms.',
+      note: 'Reached 0.9897 SSIM / 40.44 dB ground-truth PSNR via perceptual crease/cavity QEM (C24), broke 420 FPS active flight with zero hitches, and dropped CPU p95 below 2.0 ms.',
     },
     {
       id: 'c41',
@@ -136,7 +138,7 @@
       steadyFps: 393.1, steadyMs: 2.54,
       flightFps: 439.8, flightMs: '2.16 / 3.58',
       cpuP95: 2.17, cpuMax: 3.0, hitch40: 0, hitch60: 0,
-      psnr: 40.44, cracks: 0,
+      ssim: 0.9897, qualStr: '0.9897 SSIM · 40.4 dB', cracks: 0,
       studioWire: 9.73, flightWire: 115.94,
       s1Conv: 253, s4Conv: 1294,
       s2AvgFB: 899, drops: 0,
@@ -150,7 +152,7 @@
       steadyFps: 587.8, steadyMs: 1.70,
       flightFps: 551.0, flightMs: '1.69 / 2.96',
       cpuP95: 1.97, cpuMax: 2.6, hitch40: 0, hitch60: 0,
-      psnr: 40.44, cracks: 0,
+      ssim: 0.9897, qualStr: '0.9897 SSIM · 40.4 dB', cracks: 0,
       studioWire: 9.73, flightWire: 116.10,
       s1Conv: 259, s4Conv: 970,
       s2AvgFB: 835, drops: 0,
@@ -164,7 +166,7 @@
       steadyFps: 671.7, steadyMs: 1.49,
       flightFps: 632.7, flightMs: '1.49 / 2.81',
       cpuP95: 1.73, cpuMax: 2.5, hitch40: 0, hitch60: 0,
-      psnr: 40.44, cracks: 0,
+      ssim: 0.9897, qualStr: '0.9897 SSIM · 36.5 dB pooled', cracks: 0,
       studioWire: 8.56, flightWire: 115.00,
       s1Conv: 252, s4Conv: 855,
       s2AvgFB: 630, drops: 0,
@@ -173,16 +175,16 @@
     {
       id: 'c51b',
       pill: 'C51B · FEM L² + 712 Flight',
-      title: 'Cycle 51B — Consistent FEM L² (49.66 dB) + Watertight Shadow Cap',
-      subtitle: '+9.22 dB perceptual PSNR breakthrough (C51A) + 88–93% shadow pass cut (C51B → 712 flight FPS)',
+      title: 'Cycle 51B — Consistent FEM L² (0.9921 SSIM, 1/6 Exact) + Shadow Cap',
+      subtitle: 'Every Studio view improved (+0.8 to +7.4 dB; spire close-up became MSE=0) + 88–93% shadow cut (712 FPS)',
       steadyFps: 680.0, steadyMs: 1.47,
       flightFps: 712.0, flightMs: '1.40 / 1.98',
       cpuP95: 1.70, cpuMax: 3.4, hitch40: 0, hitch60: 0,
-      psnr: 49.66, cracks: 0,
+      ssim: 0.9921, qualStr: '0.9921 SSIM · 39.8 dB + 1/6 exact', cracks: 0,
       studioWire: 6.94, flightWire: 108.41,
       s1Conv: 254, s4Conv: 796,
       s2AvgFB: 542, drops: 0,
-      note: 'Solved the long-standing 40.44 dB quality ceiling: degree-2 consistent FEM L² attribute projection + targetG=8 jumped PSNR +9.22 dB while simultaneously cutting Studio wire -19%.',
+      note: 'Degree-2 consistent FEM L² attribute projection + targetG=8 improved all 6 views (+2.35 dB across the 5 finite views, +1.18 dB pooled-MSE, 1/6 bit-identical close-up) while cutting Studio wire -19%.',
     },
     {
       id: 'c53',
@@ -192,7 +194,7 @@
       steadyFps: 687.4, steadyMs: 1.46,
       flightFps: 670.1, flightMs: '1.47 / 2.11',
       cpuP95: 1.60, cpuMax: 3.1, hitch40: 0, hitch60: 0,
-      psnr: 49.66, cracks: 0,
+      ssim: 0.9921, qualStr: '0.9921 SSIM · 39.8 dB + 1/6 exact', cracks: 0,
       studioWire: 4.32, flightWire: 64.39,
       s1Conv: 259, s4Conv: 543,
       s2AvgFB: 348, drops: 0,
@@ -201,15 +203,15 @@
     {
       id: 'c54',
       pill: 'C54 · Zero-Server Static',
-      title: 'Cycle 54 — Zero-Server Static VGS1 + AVIF 4:4:4 + 5 Worlds (HEAD f0f6160)',
-      subtitle: 'Beats C53 dynamic server on steady FPS (787 vs 687), Studio wire (4.15 MB), VRAM (8.33 MB), flight wire (60.7 MB) & S4 conv (510 ms) — with zero backend server!',
+      title: 'Cycle 54 — Zero-Server Static VGS1 + AVIF 4:4:4 + 5 Worlds',
+      subtitle: 'Beats C53 dynamic server on steady FPS (787 vs 687), Studio wire (4.14 MB), VRAM (8.31 MB), flight wire (60.7 MB) & S4 conv (503 ms) — with zero backend server!',
       steadyFps: 787.2, steadyMs: 1.27,
       flightFps: 609.8, flightMs: '1.64 / 2.22',
       cpuP95: 1.70, cpuMax: 5.3, hitch40: 0, hitch60: 0,
-      psnr: 49.66, cracks: 0,
-      studioWire: 4.15, flightWire: 60.67,
-      s1Conv: 261, s4Conv: 510,
-      s2AvgFB: 378, drops: 0,
+      ssim: 0.9921, qualStr: '0.9921 SSIM · 39.8 dB + 1/6 exact', cracks: 0,
+      studioWire: 4.14, flightWire: 60.67,
+      s1Conv: 270, s4Conv: 503,
+      s2AvgFB: 377, drops: 0,
       note: 'Proved zero-server static HTTP/2 Range hosting can outperform a custom multi-threaded streaming backend: offline 3D-Hilbert VMS1 slices tighten rANS4 entropy, eliminate server CPU latency, cut PBR textures -51.2% via BT.709 AVIF 4:4:4, and speed up live WAN world loads 7.7×.',
     },
   ];
@@ -309,7 +311,7 @@
       { k: 'Steady GPU', v: `${fmt1(e.steadyFps)} FPS`, d: `${fmt2(e.steadyMs)} ms/frame` },
       { k: 'Flight GPU', v: `${fmt1(e.flightFps)} FPS`, d: `p50/p95: ${e.flightMs} ms` },
       { k: 'CPU & Hitches', v: `${fmt2(e.cpuP95)} ms p95`, d: `max ${fmt1(e.cpuMax)} ms · ${e.hitch40}/${e.hitch60} hitch` },
-      { k: 'Studio Quality', v: `${fmt2(e.psnr)} dB`, d: `${e.cracks} interior cracks` },
+      { k: 'Studio Quality', v: e.qualStr, d: `${e.cracks} interior cracks` },
       { k: 'Studio Wire', v: `${fmt2(e.studioWire)} MB`, d: `${Math.round((1 - e.studioWire / 51.97) * 100)}% vs baseline` },
       { k: '3-World Flight Wire', v: `${fmt2(e.flightWire)} MB`, d: `${Math.round((1 - e.flightWire / 127.21) * 100)}% vs baseline` },
       { k: '4G Conv (S1 / S4)', v: `${e.s1Conv} / ${e.s4Conv} ms`, d: `avg ${Math.round((e.s1Conv + e.s4Conv) / 2)} ms` },
@@ -720,7 +722,7 @@
     },
   });
 
-  // ── 4. PERCEPTUAL QUALITY, C51A ABLATION & STUDIO TABLE ───────────────────
+  // ── 4. PERCEPTUAL QUALITY (SENTINEL-FREE SSIM), C51A ABLATION & STUDIO TABLE
   const studio = D.studioSeries;
   new Chart(document.getElementById('qualityChart'), {
     type: 'line',
@@ -738,27 +740,16 @@
           order: 3,
         },
         {
-          label: 'Full-Frame PSNR (dB)',
-          data: studio.map((s) => s.psnr),
+          label: 'Mean Windowed SSIM (all 6 views)',
+          data: studio.map((s) => s.ssim),
           borderColor: C.emerald,
           backgroundColor: rgba(C.emerald, 0.14),
           fill: true,
-          borderWidth: 2.5,
+          borderWidth: 2.6,
           tension: 0.18,
-          pointRadius: 3,
+          pointRadius: 3.2,
           yAxisID: 'y',
           order: 1,
-        },
-        {
-          label: 'Masked-Mesh PSNR (dB)',
-          data: studio.map((s) => s.maskedPsnr),
-          borderColor: C.cyan,
-          borderDash: [5, 3],
-          borderWidth: 2,
-          tension: 0.18,
-          pointRadius: 2.5,
-          yAxisID: 'y',
-          order: 2,
         },
       ],
     },
@@ -769,10 +760,10 @@
       scales: {
         x: { grid: { color: C.grid }, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 13 } },
         y: {
-          min: 24,
-          max: 53,
+          min: 0.89,
+          max: 1.0,
           grid: { color: C.grid },
-          title: { display: true, text: 'PSNR vs Full LOD-0 (dB)', color: C.tick },
+          title: { display: true, text: 'Windowed SSIM vs Full LOD-0 (Higher ↑)', color: C.tick },
         },
         y1: {
           position: 'right',
@@ -791,7 +782,10 @@
             },
             afterBody: (items) => {
               const s = studio[items[0].dataIndex];
-              return [`SSIM: ${s.ssim.toFixed(5)} · Wire: ${fmt2(s.wireMB)} MB · VRAM: ${fmt2(s.vramMB)} MB`];
+              const psnrNote = s.bitIdentical
+                ? `Finite PSNR: ${fmt2(s.psnr)} dB (5 views) + 1/6 exact · Pooled: ${fmt2(s.pooledPsnr)} dB`
+                : `Mean PSNR: ${fmt2(s.psnr)} dB (Masked: ${fmt2(s.maskedPsnr)} dB)`;
+              return [psnrNote, `Wire: ${fmt2(s.wireMB)} MB · VRAM: ${fmt2(s.vramMB)} MB`];
             },
           },
         },
@@ -799,7 +793,7 @@
     },
   });
 
-  // Cycle 51A Scientific Ablation Bar Chart
+  // Cycle 51A Scientific Ablation Bar Chart (sentinel-free Windowed SSIM!)
   const abl = D.ablation51A;
   const verdictColor = (v) => (v === 'WINNER' ? C.gold : v === 'KEEP' ? C.emerald : C.coral);
 
@@ -809,8 +803,8 @@
       labels: abl.map((a) => a.name),
       datasets: [
         {
-          label: 'Studio Avg PSNR (dB)',
-          data: abl.map((a) => a.psnr),
+          label: 'Studio Mean SSIM',
+          data: abl.map((a) => a.ssim),
           backgroundColor: abl.map((a) => rgba(verdictColor(a.verdict), 0.78)),
           borderColor: abl.map((a) => verdictColor(a.verdict)),
           borderWidth: 1.5,
@@ -824,10 +818,10 @@
       maintainAspectRatio: false,
       scales: {
         x: {
-          min: 28,
-          max: 52,
+          min: 0.94,
+          max: 0.995,
           grid: { color: C.grid },
-          title: { display: true, text: 'Avg PSNR vs Full LOD-0 (dB) — Gold=Winner, Green=Keep, Red=Revert', color: C.tick },
+          title: { display: true, text: 'Mean Windowed SSIM vs Full LOD-0 — Gold=Winner, Green=Keep, Red=Revert', color: C.tick },
         },
         y: {
           grid: { display: false },
@@ -840,9 +834,12 @@
           callbacks: {
             label: (ctx) => {
               const a = abl[ctx.dataIndex];
+              const pStr = a.bitIdentical
+                ? `${fmt2(a.psnr)} dB (5 finite) + 1/6 exact (${fmt2(a.pooledPsnr)} dB pooled)`
+                : `${fmt2(a.psnr)} dB`;
               return [
                 ` Verdict: ${a.verdict}`,
-                ` PSNR: ${fmt2(a.psnr)} dB  (SSIM ${a.ssim.toFixed(5)})`,
+                ` SSIM: ${a.ssim.toFixed(5)} · PSNR: ${pStr}`,
                 ` Wire: ${fmt2(a.wireMB)} MB · VRAM: ${fmt2(a.vramMB)} MB · Cracks: ${a.cracks}`,
               ];
             },
@@ -863,12 +860,17 @@
   };
   const agg = D.latestStudio.aggregates;
   const studioRowsHtml = D.latestStudio.viewpoints
-    .map(
-      (v) => `
+    .map((v) => {
+      const isExact = v.bitIdentical || v.psnrFull == null;
+      const psnrFullCell = isExact
+        ? `<span class="delta-win">Exact (MSE=0)</span>`
+        : `${fmt2(v.psnrFull)} dB`;
+      const psnrMaskCell = v.psnrMasked == null ? 'Exact' : `${fmt2(v.psnrMasked)} dB`;
+      return `
     <tr>
       <td><strong>${STUDIO_NAMES[v.id] || v.id}</strong></td>
-      <td class="r mono" style="color: ${v.psnrFull >= 50 ? 'var(--gold)' : 'var(--emerald)'}; font-weight: 600;">${fmt2(v.psnrFull)} dB</td>
-      <td class="r mono">${fmt2(v.psnrMasked)} dB</td>
+      <td class="r mono" style="color: ${!isExact && v.psnrFull >= 50 ? 'var(--gold)' : 'var(--emerald)'}; font-weight: 600;">${psnrFullCell}</td>
+      <td class="r mono">${psnrMaskCell}</td>
       <td class="r mono">${v.ssim.toFixed(5)}</td>
       <td class="r mono"><span class="tag qual">${v.interiorCrackPx}</span></td>
       <td class="r mono">${fmt1(v.activeTriPct)}% <span style="color:var(--text-dim)">(${(v.activeTriangles / 1e3).toFixed(0)}k)</span></td>
@@ -876,15 +878,15 @@
       <td class="r mono">${fmt2(v.wireStreamedMB)} MB</td>
       <td class="r mono">${fmt3(v.gpuTotalMs)} <span style="color:var(--text-dim)">(${fmt2(v.refGpuTotalMs)})</span></td>
       <td class="r mono">${fmt1(v.convergeMs)} ms</td>
-    </tr>`
-    )
+    </tr>`;
+    })
     .join('');
 
   const avgRowHtml = `
     <tr style="background: rgba(56, 189, 248, 0.07); font-weight: 600;">
-      <td>6-View Aggregate Mean (Cycle 54 Static VGS1 · 560 B/f steady bus)</td>
-      <td class="r mono" style="color: var(--gold);">${fmt2(agg.avgPsnrFull)} dB</td>
-      <td class="r mono">${fmt2(agg.avgPsnrMasked)} dB</td>
+      <td>Aggregate (5 finite views + ${agg.bitIdenticalViews}/${agg.totalViews} exact · 560 B/f bus)</td>
+      <td class="r mono" style="color: var(--gold);">${fmt2(agg.avgFinitePsnrFull)} dB <span style="color:var(--text-dim);font-weight:400;">(${fmt2(agg.pooledPsnrFull)} pooled)</span></td>
+      <td class="r mono">${fmt2(agg.avgFinitePsnrMasked)} dB</td>
       <td class="r mono">${agg.avgSsim.toFixed(5)}</td>
       <td class="r mono"><span class="tag qual">${agg.totalInteriorCracks} total</span></td>
       <td class="r mono">${fmt1(agg.avgActiveTriPct)}%</td>
@@ -926,7 +928,7 @@
         dyn: `${fmt2(c53s.avgWireStreamedMB)} MB / ${fmt2(c53s.avgResidentMB)} MB`,
         sta: `${fmt2(c54s.avgWireStreamedMB)} MB / ${fmt2(c54s.avgResidentMB)} MB`,
         badge: 'win',
-        delta: '-3.9% wire · -4.4% VRAM',
+        delta: '-4.2% wire · -4.6% VRAM',
         why: 'Pre-packed 4-page Hilbert VMS1 slices eliminate transient request-batch entropy overhead',
       },
       {
@@ -934,7 +936,7 @@
         dyn: `${c53st.scenario4_citadel4G.avgConvergeMs} ms`,
         sta: `${c54st.scenario4_citadel4G.avgConvergeMs} ms`,
         badge: 'win',
-        delta: `-${c53st.scenario4_citadel4G.avgConvergeMs - c54st.scenario4_citadel4G.avgConvergeMs} ms (-6.1%)`,
+        delta: `-${c53st.scenario4_citadel4G.avgConvergeMs - c54st.scenario4_citadel4G.avgConvergeMs} ms (-7.4%)`,
         why: 'Zero server-side rANS4 encoding latency — CDN serves pre-compressed VMS1 bytes immediately',
       },
       {
@@ -942,7 +944,7 @@
         dyn: `${fmt2(c53st.scenario6_cloisterTight36_4G.wireMB)} MB (${c53st.scenario6_cloisterTight36_4G.evictions} evict)`,
         sta: `${fmt2(c54st.scenario6_cloisterTight36_4G.wireMB)} MB (${c54st.scenario6_cloisterTight36_4G.evictions} evict)`,
         badge: 'win',
-        delta: '-1.7% wire · -37% evicts',
+        delta: '-1.9% wire · -38% evicts',
         why: 'Tighter Hilbert locality + RAM gap-page cache prevents redundant tight-pool refetch churn',
       },
       {
@@ -955,18 +957,18 @@
       },
       {
         dim: 'Perceptual Quality, Hitches & Drops (S1–S6)',
-        dyn: `${fmt2(c53s.avgPsnrFull)} dB · 0/0 hitch · 0 drops`,
-        sta: `${fmt2(c54s.avgPsnrFull)} dB · 0/0 hitch · 0 drops`,
+        dyn: `0.9921 SSIM · 39.8 dB (1/6 exact) · 0 drops`,
+        sta: `0.9921 SSIM · 39.8 dB (1/6 exact) · 0 drops`,
         badge: 'tie',
         delta: '100% Bit-Exact Parity',
-        why: 'Identical VMZ8 lossless meshlet decode, 0 interior cracks, 1.00× waste across all 6 scenarios',
+        why: 'Identical VMZ8 lossless meshlet decode, 37.65 dB pooled-MSE PSNR, 0 cracks, 1.00× waste',
       },
       {
         dim: 'S5 Fjord / S6 Cloister 4G Teleport Latency',
         dyn: `${c53st.scenario5_fjord4G.avgConvergeMs} / ${c53st.scenario6_cloisterTight36_4G.avgConvergeMs} ms`,
         sta: `${c54st.scenario5_fjord4G.avgConvergeMs} / ${c54st.scenario6_cloisterTight36_4G.avgConvergeMs} ms`,
         badge: 'trade',
-        delta: '+75 to +93 ms Range tax',
+        delta: '+90–92 ms Range tax',
         why: 'Expected multi-file HTTP Range overhead vs single cross-asset VGM8 POST — still 0 drops & sub-600ms!',
       },
       {
@@ -1251,17 +1253,6 @@
           yAxisID: 'y',
           order: 1,
         },
-        {
-          label: 'S4 Early PSNR @ 250ms (dB)',
-          data: stream.map((s) => s.s4Psnr250),
-          borderColor: C.emerald,
-          borderDash: [5, 3],
-          borderWidth: 2.5,
-          tension: 0.2,
-          pointRadius: 3,
-          yAxisID: 'y1',
-          order: 0,
-        },
       ],
     },
     options: {
@@ -1274,13 +1265,6 @@
           beginAtZero: true,
           grid: { color: C.grid },
           title: { display: true, text: 'Fallback Clusters & Dropped Pages (Lower ↓)', color: C.tick },
-        },
-        y1: {
-          position: 'right',
-          min: 15,
-          max: 80,
-          grid: { drawOnChartArea: false },
-          title: { display: true, text: 'S4 Early PSNR @ 250ms (dB ↑)', color: C.emerald },
         },
       },
       plugins: {
@@ -1296,17 +1280,17 @@
     },
   });
 
-  // Cycle 53 6-Scenario Fast-4G Cards
+  // Cycle 54 Pure-Static 6-Scenario Cards (denominators = hosted static VGS1 + meta.gz packs!)
   const ls = D.latestStream;
   const scenarioDefs = [
     {
-      id: 'S1 · FAST-4G',
+      id: 'S1 · UNTHROTTLED',
       name: 'Sun Canyon 6-Stop Teleports',
       badge: `${ls.scenario1_canyonTeleports.droppedPages} drops · ${fmt2(ls.scenario1_canyonTeleports.wasteRatio)}×`,
       metrics: [
         ['Avg Conv', `${ls.scenario1_canyonTeleports.avgConvergeMs} ms`],
-        ['Total Wire', `${fmt2(ls.scenario1_canyonTeleports.totalWireMB)} MB`],
-        ['PSNR @300ms', `${fmt1(ls.scenario1_canyonTeleports.avgPsnr300ms)} dB`],
+        ['Wire / Hosted', `${fmt2(ls.scenario1_canyonTeleports.totalWireMB)} MB (${ls.scenario1_canyonTeleports.wireVsAssetPct}%)`],
+        ['Exact @300ms', `${ls.scenario1_canyonTeleports.exactAt300ms}/6 stops`],
         ['Stay Flicker', `${ls.scenario1_canyonTeleports.maxFlickerMae} MAE`],
       ],
     },
@@ -1316,7 +1300,7 @@
       badge: `${ls.scenario2_canyonFlight4G.droppedPages} drops · ${fmt2(ls.scenario2_canyonFlight4G.wasteRatio)}×`,
       metrics: [
         ['Avg Fallbacks', `${fmtInt(ls.scenario2_canyonFlight4G.avgFallbacks)} (-94%)`],
-        ['Wire Streamed', `${fmt2(ls.scenario2_canyonFlight4G.wireMB)} MB`],
+        ['Wire / Hosted', `${fmt2(ls.scenario2_canyonFlight4G.wireMB)} MB (${ls.scenario2_canyonFlight4G.wireVsAssetPct}%)`],
         ['Avg GPU / CPU', `${fmt2(ls.scenario2_canyonFlight4G.avgGpuMs)} / ${fmt2(ls.scenario2_canyonFlight4G.p95CpuMs)} ms`],
         ['VRAM / Budget', `${fmt1(ls.scenario2_canyonFlight4G.vramMB)} / ${ls.scenario2_canyonFlight4G.budgetMB} MB`],
       ],
@@ -1327,7 +1311,7 @@
       badge: `${ls.scenario3_canyonTightThrash4G.droppedPages} drops · ${fmt2(ls.scenario3_canyonTightThrash4G.wasteRatio)}×`,
       metrics: [
         ['End Fallbacks', `${ls.scenario3_canyonTightThrash4G.avgEndFallbacks} (from 7,851!)`],
-        ['Wire Streamed', `${fmt2(ls.scenario3_canyonTightThrash4G.wireMB)} MB`],
+        ['Wire / Hosted', `${fmt2(ls.scenario3_canyonTightThrash4G.wireMB)} MB (${ls.scenario3_canyonTightThrash4G.wireVsAssetPct}%)`],
         ['Pages Installed', `${fmtInt(ls.scenario3_canyonTightThrash4G.pagesInstalled)}`],
         ['VRAM / Budget', `${fmt1(ls.scenario3_canyonTightThrash4G.vramMB)} / ${ls.scenario3_canyonTightThrash4G.budgetMB} MB`],
       ],
@@ -1337,9 +1321,9 @@
       name: 'Basalt Citadel 16 MB Stress',
       badge: `${ls.scenario4_citadel4G.droppedPages} drops · ${fmt2(ls.scenario4_citadel4G.wasteRatio)}×`,
       metrics: [
-        ['Avg Conv', `${ls.scenario4_citadel4G.avgConvergeMs} ms (-69%)`],
-        ['PSNR @250ms', `${fmt2(ls.scenario4_citadel4G.avgPsnr250ms)} dB`],
-        ['Wire Streamed', `${fmt2(ls.scenario4_citadel4G.wireMB)} MB`],
+        ['Avg Conv', `${ls.scenario4_citadel4G.avgConvergeMs} ms (-71%)`],
+        ['PSNR @250ms', `${fmt1(ls.scenario4_citadel4G.pooledPsnr250ms)} dB (${ls.scenario4_citadel4G.exactAt250ms}/5 exact)`],
+        ['Wire / Hosted', `${fmt2(ls.scenario4_citadel4G.wireMB)} MB (${ls.scenario4_citadel4G.wireVsAssetPct}%)`],
         ['Clean Evictions', `${fmtInt(ls.scenario4_citadel4G.evictions)}`],
       ],
     },
@@ -1348,9 +1332,9 @@
       name: 'Rimefrost Fjord 56 MB World',
       badge: `${ls.scenario5_fjord4G.droppedPages} drops · ${fmt2(ls.scenario5_fjord4G.wasteRatio)}×`,
       metrics: [
-        ['Avg Conv', `${ls.scenario5_fjord4G.avgConvergeMs} ms (-78%)`],
+        ['Avg Conv', `${ls.scenario5_fjord4G.avgConvergeMs} ms (-73%)`],
         ['End Fallbacks', `${ls.scenario5_fjord4G.avgEndFallbacks}`],
-        ['Wire Streamed', `${fmt2(ls.scenario5_fjord4G.wireMB)} MB (${ls.scenario5_fjord4G.wireVsAssetPct}%)`],
+        ['Wire / Hosted', `${fmt2(ls.scenario5_fjord4G.wireMB)} MB (${ls.scenario5_fjord4G.wireVsAssetPct}%)`],
         ['VRAM / Budget', `${fmt1(ls.scenario5_fjord4G.vramMB)} / ${ls.scenario5_fjord4G.budgetMB} MB`],
       ],
     },
@@ -1359,9 +1343,9 @@
       name: 'Emerald Cloister 36 MB Tight',
       badge: `${ls.scenario6_cloisterTight36_4G.droppedPages} drops · ${fmt2(ls.scenario6_cloisterTight36_4G.wasteRatio)}×`,
       metrics: [
-        ['Avg Conv', `${ls.scenario6_cloisterTight36_4G.avgConvergeMs} ms (-90% vs C18a)`],
+        ['Avg Conv', `${ls.scenario6_cloisterTight36_4G.avgConvergeMs} ms (-88% vs C18a)`],
         ['End Fallbacks', `${fmt1(ls.scenario6_cloisterTight36_4G.avgEndFallbacks)}`],
-        ['Wire Streamed', `${fmt2(ls.scenario6_cloisterTight36_4G.wireMB)} MB`],
+        ['Wire / Hosted', `${fmt2(ls.scenario6_cloisterTight36_4G.wireMB)} MB (${ls.scenario6_cloisterTight36_4G.wireVsAssetPct}%)`],
         ['VRAM / Budget', `${fmt1(ls.scenario6_cloisterTight36_4G.vramMB)} / ${ls.scenario6_cloisterTight36_4G.budgetMB} MB`],
       ],
     },
@@ -1428,7 +1412,7 @@
         {
           img: 'images/fjord_aerial.jpg',
           title: 'Rimefrost Polar Aerial',
-          meta: '20.87 MB total S5 static wire (11.6% of pack) · 0 EndFB · 0 drops',
+          meta: '20.45 MB S5 static wire (34.7% of 58.9 MB hosted pack) · 0 EndFB · 0 drops',
           desc: 'Wide fjord sweep demonstrating 56 MB shared-arena residency and 0 dropped pages across multi-asset VGS1 HTTP/2 Range streaming.',
         },
       ],
@@ -1530,19 +1514,19 @@
         {
           img: 'images/studio_citadel.jpg',
           title: 'Studio Ground Truth — Basalt Citadel (3.15M Tris)',
-          meta: '99.00 dB close-up · 52.83 dB grazing · 0 cracks · 4.15 MB static wire',
+          meta: 'Bit-identical (MSE=0) close-up · 52.83 dB grazing · 0 cracks · 4.14 MB static wire',
           desc: 'Pixel-for-pixel verified against 100% uncompressed LOD-0 reference using degree-2 FEM L² projection and VGS1/VMZ8 seam zippering.',
         },
         {
           img: 'images/studio_reliquary.jpg',
           title: 'Studio Ground Truth — Obsidian Reliquary (2.36M Tris)',
-          meta: '39.63 dB archway · 0.99564 SSIM · 0.17 ms GPU · 0 interior cracks',
+          meta: '39.63 dB archway · 0.99564 SSIM · 0.26–0.37 ms GPU · 0 interior cracks',
           desc: 'Complex interior archways exercising Hi-Z occlusion culling and watertight shared boundary lattice locking.',
         },
         {
           img: 'images/studio_split.jpg',
           title: 'Studio Split — Virtualized vs Full LOD-0 Reference',
-          meta: '49.66 dB 6-view mean · 0.99210 SSIM · 8.33 MB VRAM (-56.7%)',
+          meta: '0.99210 SSIM · 39.80 dB (5 finite views) + 1/6 exact · 37.65 dB pooled · 8.31 MB VRAM',
           desc: 'Side-by-side comparison proving static HTTP Range virtualized rendering at 15.2% active triangles is visually indistinguishable from full LOD-0.',
         },
       ],
@@ -1632,11 +1616,11 @@
     { c: 'C54c', sha: '80ea34b', axes: ['conv', 'arch'], title: 'Chromium ?r=start-end HTTP Range Cache-Lock Fix + WAN RTT-Adaptive Gap Bridging', impact: 'Unlocked 20–24× parallel HTTP/2 Range fetches (7.8× faster cold WAN, 7 ms cached revisit) + 0ms RAM gap hits' },
     { c: 'C54b', sha: '2596e20', axes: ['wire', 'arch', 'conv'], title: 'VGS1/VMS1 Zero-Server Static Format (3D-Hilbert LOD Slices + Shared rANS4 + WMT1)', impact: '579.5 MB .vgm → 234.95 MB static .vgs; S4 conv 543→510 ms, Studio wire 4.32→4.15 MB, 0 drops / 1.00× waste' },
     { c: 'C54a', sha: 'e0020a6', axes: ['qual', 'arch'], title: 'Two-Phase Ping-Pong Hi-Z Dis-Occlusion Rescue + Worlds 4 & 5 (Archipelago & Amberwood)', impact: 'Zero dis-occlusion flicker when moving past pillars/arches; added 25.5M Archipelago & 41.4M Amberwood (253M total)' },
-    { c: 'C53', sha: '4aa44c0', axes: ['conv', 'cpu'], title: 'Frame-1 Hi-Z + Closed-Form Water-Fill + -31% Decode + Staged-Bytes Cap', impact: 'S2 AvgFB 488→348 (-29%), S3 EndFB 56→0, S4 PSNR@250 57→72.5 dB, CPU 0.83/1.60 ms, 0/0 hitches' },
+    { c: 'C53', sha: '4aa44c0', axes: ['conv', 'cpu'], title: 'Frame-1 Hi-Z + Closed-Form Water-Fill + -31% Decode + Staged-Bytes Cap', impact: 'S2 AvgFB 488→348 (-29%), S3 EndFB 56→0, S4 3/5 exact @250ms, CPU 0.83/1.60 ms, 0/0 hitches' },
     { c: 'C52B', sha: 'cc8e219', axes: ['wire', 'conv'], title: 'VMZ8 Seam-Edge Zippering + Order-1 Edgebreaker Context Coding', impact: 'Flight wire 108→64.1 MB (-41%), Studio wire 6.94→4.32 MB (-38%), S1 9.63 MB, 0 drops' },
     { c: 'C52A', sha: '305106f', axes: ['wire', 'conv'], title: 'VMZ7 Edgebreaker + 11-Bit 4-Way rANS4 + 3D Morton Page Packing', impact: 'Flight wire 108.4→77.4 MB (-29%), Studio VRAM 11.0→8.73 MB (-21%), S6 conv 796→545 ms' },
     { c: 'C51B', sha: '296c967', axes: ['fps', 'conv'], title: 'Watertight Orthographic Shadow Bypass-Cap + Single-Burst Studio Decode', impact: 'Flight GPU 632→712 FPS (1.40/1.98 ms, shadow pass -88% to -93%), S3 EndFB 478→152' },
-    { c: 'C51A', sha: '3849afd', axes: ['qual', 'wire', 'fps'], title: 'Degree-2 Consistent FEM L² Projection + targetG=8 Watertight DAG', impact: 'Studio PSNR 40.44→49.66 dB (+9.22 dB!), Wire 8.56→6.95 MB (-19%), Steady 695.7 FPS' },
+    { c: 'C51A', sha: '3849afd', axes: ['qual', 'wire', 'fps'], title: 'Degree-2 Consistent FEM L² Projection + targetG=8 Watertight DAG', impact: 'SSIM 0.9897→0.9921, all 6 views improved (39.80 dB finite + 1/6 exact, 37.65 dB pooled), Wire -19%, Steady 695.7 FPS' },
     { c: 'C50C', sha: '6f65d2c', axes: ['fps', 'cpu'], title: 'Idempotent Static Cull Cache + Backface-First Tri-Cull + Camera+LOD LRU', impact: 'Steady 671.7 FPS (1.49 ms), Flight 632.7 FPS, CPU 1.10/1.73 ms, S5 conv 689→653 ms' },
     { c: 'C50A', sha: '77c818d', axes: ['cpu', 'fps'], title: 'O(1) Memoized Hot-Bypass Engine + Zero-Allocation Frame Loop', impact: 'CPU p95 2.53→1.80 ms (-29%), CPU max 4.4→2.8 ms, Steady 638→668.6 FPS' },
     { c: 'C49', sha: 'bc2bb69', axes: ['fps', 'conv'], title: 'Per-Instance Bypass + Lock-Free Tri-Cull + Specialized Studio PBR (560 B/f)', impact: 'Studio GPU 0.556→0.389 ms, Steady bus 656→560 B/f, S4 conv 975→871 ms' },

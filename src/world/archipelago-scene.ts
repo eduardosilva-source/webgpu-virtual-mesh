@@ -62,7 +62,7 @@ const ARCHIPELAGO_TOUR_KEYFRAMES: SceneTourKeyframe[] = [
 
 /**
  * World 4 — "Aurelian Spire Archipelago":
- *   ~118M+ effective virtualized triangles built 100% from real Poly Haven CC0 coastal limestone
+ *   25.50M effective virtualized triangles built 100% from real Poly Haven CC0 coastal limestone
  *   headlands, rock plateaus, monolithic spires, weathered timber harbor pier & windswept coastal trees
  *   + ThreeDScans multi-million-triangle museum laser scans
  *   (Athena 2.61M tris, Triton 2.00M tris, Mercury 1.47M tris, Seated Griffin-Sphinx 500K tris)!
@@ -450,7 +450,7 @@ export function buildArchipelagoScene(): VirtualMeshSceneDefinition {
 
   return {
     id: 'spire_archipelago',
-    title: 'Aurelian Spire Archipelago (118M+ Tris Aegean Sea-Spires & Sunset)',
+    title: 'Aurelian Spire Archipelago — Aegean Sea-Spires & Sunset',
     badgeTitle: 'AURELIAN SPIRE ARCHIPELAGO',
     vis0Label: '1 · Aegean Bay',
     subtitle:

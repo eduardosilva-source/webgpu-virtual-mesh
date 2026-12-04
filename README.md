@@ -38,7 +38,7 @@ Instead of uploading multi-million-triangle scenes into VRAM or popping between 
 
 | Scale & Memory | GPU & Frame Pacing | Ground-Truth Fidelity | Zero-Server Static CDN |
 | :--- | :--- | :--- | :--- |
-| **107.48M tris** in one world<br/>**253.2M tris** across 5 worlds<br/>**36–56 MB** VRAM arena<br/>*(vs ~3.6 GB uncompressed)* | **787.2 FPS** (`1.27 ms`) steady<br/>**609.8 GPU-FPS** active flight<br/>**0 / 0** rAF hitches (`>40ms`)<br/>**0.97 ms** main-thread CPU p50 | **49.66 dB** avg Studio PSNR<br/>**0.9921** SSIM vs full LOD-0<br/>**99.00 dB** bit-exact close-up<br/>**0** steady interior cracks | **$0 backend** (plain HTTP/2 Range)<br/>**0 drops · 1.00× waste** (6/6)<br/>**-51.2%** AVIF 4:4:4 PBR textures<br/>**7.7×** faster live WAN load (`2.75 s`) |
+| **107.48M tris** in one world<br/>**253.2M tris** across 5 worlds<br/>**36–56 MB** VRAM arena<br/>*(vs ~3.6 GB uncompressed)* | **787.2 FPS** (`1.27 ms`) steady<br/>**609.8 GPU-FPS** active flight<br/>**0 / 0** rAF hitches (`>40ms`)<br/>**0.97 ms** main-thread CPU p50 | **0.9921** SSIM vs full LOD-0<br/>**39.80 dB** mean (5 finite views)<br/>**1 / 6** bit-identical (`MSE = 0`)<br/>**37.65 dB** pooled · **0** cracks | **$0 backend** (plain HTTP/2 Range)<br/>**0 drops · 1.00× waste** (6/6)<br/>**-51.2%** AVIF 4:4:4 PBR textures<br/>**7.7×** faster live WAN load (`2.75 s`) |
 
 ---
 
@@ -49,7 +49,7 @@ Every frame runs a **100% WebGPU 1.0 Core** compute + hardware Visibility Buffer
 | Split-Screen: Virtualized (6.6% tris) vs Full LOD-0 Ref | X-Ray: 128-Tri Streamed Micro-LOD Mosaic | Freeze Camera (`F`): Live GPU Frustum & Hi-Z Cut |
 | :---: | :---: | :---: |
 | ![Split-Screen Full-Fidelity Comparison](docs/images/showcase_split_compare.jpg) | ![Sanctum Micro-LOD Meshlet Mosaic](docs/images/showcase_canyon_meshlets.jpg) | ![Frozen Cyan Camera Frustum Slice](docs/images/showcase_canyon_frustum.jpg) |
-| *Pixel-identical at 1/15th the triangles (`49.66 dB` mean)* | *Each color is a ~128-tri cluster on the continuous 1 px cut* | *Everything outside the cyan cone was culled on the GPU* |
+| *Indistinguishable at 1/15th the triangles (`0.9921` SSIM, `1/6` exact)* | *Each color is a ~128-tri cluster on the continuous 1 px cut* | *Everything outside the cyan cone was culled on the GPU* |
 
 ---
 
@@ -67,7 +67,7 @@ flowchart LR
 
 ### Key Engineering Innovations
 
-- **Watertight Cluster DAG & Consistent FEM $L^2$ Projection (`tools/vgm-builder`, C++20 + OpenMP):** Alternating-boundary 8-cluster grouping (`targetG = 8`), crease/cavity boundary-locked QEM simplification, **exact 3-point degree-2 Hammer-Stroud FEM $L^2$ normal & cavity projection** (`+9.22 dB` PSNR jump), exact **Chebyshev minimum-enclosing normal cones on $S^2$**, and **3D Morton + parent-affinity 16 KB page packing** (`4.2×` tighter spatial bounds).
+- **Watertight Cluster DAG & Consistent FEM $L^2$ Projection (`tools/vgm-builder`, C++20 + OpenMP):** Alternating-boundary 8-cluster grouping (`targetG = 8`), crease/cavity boundary-locked QEM simplification, **exact 3-point degree-2 Hammer-Stroud FEM $L^2$ normal & cavity projection** (improving every Studio view by `+0.80` to `+7.36 dB`, pushing close-up to `MSE = 0` and SSIM to `0.9921`), exact **Chebyshev minimum-enclosing normal cones on $S^2$**, and **3D Morton + parent-affinity 16 KB page packing** (`4.2×` tighter spatial bounds).
 - **`VMZ8` Seam-Zippered Predictive Meshlets + `VGS1`/`VMS1` Static Byte-Range Format:** Active-Frontier Edgebreaker (`~2.0 bits/tri`) with **inter-cluster seam-edge zippering** (copying ~19% of boundary vertices & attributes across seams in `<1 bit`), Wiener-3/4 plane-lifting, and `K=192` `Exp+RawBits` — reordered offline along a **3D-Hilbert curve per LOD band** into independently decodable `VMS1` slices compressed with per-stream 11-bit 4-way **`rANS4`** + 6-context **Order-1 Edgebreaker `rANS`** (`579.5 MB .vgm → 234.95 MB .vgs`).
 - **Chromium HTTP Range Cache-Lock Bypass + `WMT1`/`WTX1` 2-Request World Boot:** Deterministic `?r=start-end` query keys break Chromium's exclusive per-URL sparse HTTP cache lock to unlock full **20–24× HTTP/2 Range concurrency** (while staying cacheable for `7 ms` revisits); RTT-adaptive gap bridging (`4–24 KB`) coalesces neighboring Hilbert slices and caches bridged neighbors in RAM (`VgsGapPageCache`). Cold world loads fetch just **2 static files in parallel**: `world_<id>.wmeta.gz` (`WMT1` metadata + pinned roots) and `world_<id>.wtex` (`WTX1` **BT.709 AVIF 4:4:4** PBR maps with $C_b$-nulling on 2-channel normals/ARM, **`-51.2%`** size at `37.5–40.0 dB` PSNR / `1.91°` normal error + single-pass WebGPU compute mipgen).
 - **Single-Pass Visibility Buffer, Compute Triangle Culling & Ping-Pong Hi-Z (`src/engine/`):** GPU instance + cluster + per-triangle compaction (`vis_tri_cull.wgsl`, cutting ~75–83% of dead tris before rasterization), watertight orthographic shadow bypass-cap (`-88%` to `-93%` shadow pass), two-phase ping-pong Hi-Z dis-occlusion rescue, single-pass `r32uint` Hardware Visibility Buffer + `8×8` tile deferred material resolve, 2-mip bilateral XeGTAO, $C^2$ 2D simplex analytic water waves, and compile-time pluggable WGSL biome hooks.
@@ -80,12 +80,12 @@ Over 53 autonomous optimization cycles, we built a heavily tuned 8-thread Node `
 | :--- | ---: | ---: | :--- |
 | **Steady 6-View GPU (`1440×840`)** | `687.4 FPS` (`1.455 ms`) | **`787.2 FPS` (`1.270 ms`)** | **`+14.5%` faster** (GPU-mipped AVIF + leaner runtime) |
 | **3-World Active-Flight Wire** | `64.39 MB` | **`60.67 MB`** | **`-5.8%` less wire** (Hilbert `rANS4` + RAM gap cache) |
-| **Studio Avg Wire / VRAM** | `4.32 MB` / `8.71 MB` | **`4.15 MB` / `8.33 MB`** | **`-3.9%` wire · `-4.4%` VRAM** |
-| **S4 Citadel 16 MB 4G Conv** | `543 ms` | **`510 ms`** | **`-6.1%` faster** (`0 ms` server encode latency) |
-| **S6 Cloister 36 MB Wire / Evicts** | `19.17 MB` (`710` evict) | **`18.84 MB` (`446` evict)** | **`-1.7%` wire · `-37%` fewer evictions** |
+| **Studio Avg Wire / VRAM** | `4.32 MB` / `8.71 MB` | **`4.14 MB` / `8.31 MB`** | **`-4.2%` wire · `-4.6%` VRAM** |
+| **S4 Citadel 16 MB 4G Conv** | `543 ms` | **`503 ms`** | **`-7.4%` faster** (`0 ms` server encode latency) |
+| **S6 Cloister 36 MB Wire / Evicts** | `19.17 MB` (`710` evict) | **`18.81 MB` (`443` evict)** | **`-1.9%` wire · `-38%` fewer evictions** |
 | **PBR Textures & Live WAN Load** | `42.92 MB` JPEGs (`21.3 s`) | **`20.95 MB` AVIF `WTX1` (`2.75 s`)** | **`-51.2%` size · `7.7×` faster live WAN** |
-| **PSNR / Hitches / Drops (S1–S6)** | `49.66 dB` · `0/0` · `0` drops | **`49.66 dB` · `0/0` · `0` drops** | **100% bit-exact parity (`1.00×` waste)** |
-| **S5 / S6 4G Teleport Latency** | `434 / 483 ms` | `527 / 558 ms` | `+75–93 ms` multi-file HTTP Range trade-off |
+| **Fidelity / Hitches / Drops (S1–S6)** | `0.9921` SSIM · `0/0` · `0` drops | **`0.9921` SSIM · `0/0` · `0` drops** | **100% bit-exact parity (`1.00×` waste)** |
+| **S5 / S6 4G Teleport Latency** | `434 / 483 ms` | `526 / 573 ms` | `+90–92 ms` multi-file HTTP Range trade-off |
 | **Backend Infrastructure** | 8-thread Node `rANS4` server | **Plain static files (CDN)** | **`-6,654` LOC · `$0` server ops** |
 
 > Explore all 54 cycles, interactive Pareto Radar eras, 11 live Chart.js plots, and the searchable 42-landmark ledger in the **[Interactive 54-Cycle Autoresearch Report →](https://webgpu-virtual-mesh.neuralcolumn.com/report/)**
@@ -198,7 +198,7 @@ await renderer.loadScene(myScene.id);
 
 ## Benchmarks
 
-All results below are measured on **AMD Radeon 8060S (RDNA 3.5 · Vulkan RADV)** directly against the **100% static `dist-static/` bundle** over standard HTTP `206 Partial Content` Range requests (`0` validation errors, `0` console errors across 253 total hardware runs):
+All results below are measured on **AMD Radeon 8060S (RDNA 3.5 · Vulkan RADV)** directly against the **100% static `dist-static/` bundle** over standard HTTP `206 Partial Content` Range requests (`0` validation errors, `0` console errors across 255 total hardware runs):
 
 ### 8-Axis Pareto Progression (Baseline `d646a55` → Cycle 54 Pure-Static `VGS1`)
 
@@ -208,22 +208,24 @@ All results below are measured on **AMD Radeon 8060S (RDNA 3.5 · Vulkan RADV)**
 | **2 · Active-Flight FPS** | 3-World Live-Stream Flight (`bench:perf`) | `8.79 / 12.12 ms` (`115.1 FPS`) | **`1.64 / 2.22 ms` (`609.8 GPU-FPS`)** | **5.30× faster** (`p95 -81.7%`) |
 | **3 · Hitching** | rAF Hitches `>40ms / >60ms` (360 frames) | `23 / 1` (`max 64.3 ms`) | **`0 / 0`** (`p95 34.03 ms`, `max 37.4 ms`) | **Eliminated** |
 | **4 · Main-Thread CPU** | Flight CPU p50 / p95 / Max | `2.27 / 12.5 / 53.3 ms` | **`0.97 / 1.70 / 5.3 ms`** | **7×–10× lower** |
-| **5 · Perceptual Quality** | Studio Avg PSNR / SSIM / Interior Cracks | `29.61 dB` / `17 cracks` | **`49.66 dB` / `0.99210` / `0 px`** | **+20.05 dB, 0 cracks** |
-| **6 · Wire & VRAM** | Studio Wire · VRAM · 3-World Flight Wire | `51.97 / 19.23 / 127.2 MB` | **`4.15 / 8.33 / 60.67 MB`** (`560 B/f` bus) | **-92.0% / -56.7% / -52.3%** |
-| **7 · 4G Convergence** | S4 / S5 / S6 Fast-4G Avg Convergence | `1,730 / 1,980 / 4,776 ms` | **`510 / 527 / 558 ms`** (`S3 & S5 0 EndFB`) | **-71% to -88% faster** |
+| **5 · Perceptual Quality** | Studio SSIM · Finite PSNR · Pooled PSNR · Cracks | `0.9018` · `29.61 dB` · `17 cracks` | **`0.99210` · `39.80 dB` (5 views) + `1/6` exact · `37.65 dB` pooled · `0 px`** | **+0.090 SSIM, +8.04 dB pooled, 0 cracks** |
+| **6 · Wire & VRAM** | Studio Wire · VRAM · 3-World Flight Wire | `51.97 / 19.23 / 127.2 MB` | **`4.14 / 8.31 / 60.67 MB`** (`560 B/f` bus) | **-92.0% / -56.8% / -52.3%** |
+| **7 · 4G Convergence** | S4 / S5 / S6 Fast-4G Avg Convergence | `1,730 / 1,980 / 4,776 ms` | **`503 / 526 / 573 ms`** (`S3 & S5 0 EndFB`) | **-71% to -88% faster** |
 | **8 · Stream Reliability** | Drops & Waste across ALL 6 Scenarios (S1–S6) | `1,837` drops | **`0` drops / `1.00×` waste (6/6)** | **100% zero-drop** |
 
 <details>
 <summary><strong>Full S1–S6 Multi-World Fast-4G Streaming Table (<code>npm run bench:stream</code>)</strong></summary>
 
-| Scenario | World / Source Pack | VRAM Budget | Network | Wire (% Pack) | Avg Conv / Flight | Drops / Waste |
+*All `% of Hosted` ratios divide compressed wire bytes transferred by the actual hosted static geometry pack size (`VGS1 .vgs + meta.gz`) served from `dist-static/` — never uncompressed `.vgm` sizes.*
+
+| Scenario | World / Hosted Static Pack (`VGS1 + meta`) | VRAM Budget | Network | Wire (% of Hosted) | Avg Conv / Flight | Drops / Waste |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
-| **S1 · Canyon 6-Stop** | Sun Canyon (107.5M · 70.2 MB) | 56 MB | Unthrottled | **9.90 MB** (14.1%) | **261 ms** (`105–126 ms` warm, `99 dB` @300ms) | **0 / 1.00×** |
-| **S2 · Canyon 2-Lap Flight** | Sun Canyon (107.5M · 70.2 MB) | 56 MB | Fast 4G (`35ms/25M`) | **12.92 MB** (18.4%) | **`1.60 ms` GPU** · **`378` AvgFB** (`-94%`) | **0 / 1.00×** |
-| **S3 · Canyon Tight 32 MB** | Sun Canyon (107.5M · 70.2 MB) | 32 MB | Fast 4G (`35ms/25M`) | **10.09 MB** (14.4%) | Tight 8-stop (**`0` EndFB**, `0` evict) | **0 / 1.00×** |
-| **S4 · Citadel Multi-Jump** | Studio Sculpt (3.15M · 36.8 MB) | 16 MB | Fast 4G (`35ms/25M`) | **13.09 MB** (35.5%) | **510 ms** (`71.2 dB` @250ms) | **0 / 1.00×** |
-| **S5 · Fjord 4-Stop** | Rimefrost Fjord (34.9M · 180.2 MB) | 56 MB | Fast 4G (`35ms/25M`) | **20.87 MB** (11.6%) | **527 ms** (**`0` EndFB**, `0` evict) | **0 / 1.00×** |
-| **S6 · Cloister Tight 36 MB** | Emerald Cloister (44.0M · 89.7 MB) | 36 MB | Fast 4G (`35ms/25M`) | **18.84 MB** (21.0%) | **558 ms** (`446` evict) | **0 / 1.00×** |
+| **S1 · Canyon 6-Stop** | Sun Canyon (107.5M · 28.94 MB hosted) | 56 MB | Unthrottled | **9.97 MB** (34.5%) | **270 ms** (`109–124 ms` warm, **`6/6` exact @300ms**) | **0 / 1.00×** |
+| **S2 · Canyon 2-Lap Flight** | Sun Canyon (107.5M · 28.94 MB hosted) | 56 MB | Fast 4G (`35ms/25M`) | **12.88 MB** (44.5%) | **`1.64 ms` GPU** · **`377` AvgFB** (`-94%`) | **0 / 1.00×** |
+| **S3 · Canyon Tight 32 MB** | Sun Canyon (107.5M · 28.94 MB hosted) | 32 MB | Fast 4G (`35ms/25M`) | **10.09 MB** (34.9%) | Tight 8-stop (**`0` EndFB**, `0` evict) | **0 / 1.00×** |
+| **S4 · Citadel Multi-Jump** | Studio Sculpt (3.15M · 16.15 MB hosted) | 16 MB | Fast 4G (`35ms/25M`) | **13.06 MB** (80.9%) | **503 ms** (`33.4 dB` pooled · `3/5` exact @250ms) | **0 / 1.00×** |
+| **S5 · Fjord 4-Stop** | Rimefrost Fjord (34.9M · 58.94 MB hosted) | 56 MB | Fast 4G (`35ms/25M`) | **20.45 MB** (34.7%) | **526 ms** (**`0` EndFB**, `0` evict) | **0 / 1.00×** |
+| **S6 · Cloister Tight 36 MB** | Emerald Cloister (44.0M · 52.52 MB hosted) | 36 MB | Fast 4G (`35ms/25M`) | **18.81 MB** (35.8%) | **573 ms** (`443` evict) | **0 / 1.00×** |
 
 </details>
 
@@ -232,11 +234,14 @@ All results below are measured on **AMD Radeon 8060S (RDNA 3.5 · Vulkan RADV)**
 
 | Metric (6-Viewpoint Aggregate across `basalt_citadel` 3.15M & `obsidian_reliquary` 2.36M) | Measured Pure-Static Value |
 | :--- | ---: |
-| **Average Full-Frame PSNR / SSIM** | **49.66 dB** / **0.99210** (`99.00 dB / 1.0000` close-up, `52.83 dB` grazing) |
+| **Mean Windowed SSIM (all 6 views)** | **0.99210** (`1.0000` close-up, `0.9998` grazing, `0.9956` archway) |
+| **Finite-View Mean PSNR (5 non-identical views)** | **39.80 dB** full / **36.74 dB** masked (`52.83 dB` grazing, `39.63 dB` archway) |
+| **Bit-Identical Views (`MSE = 0`)** | **1 / 6** (`citadel_spire_closeup` bit-exact vs LOD-0 at `6.6%` active tris) |
+| **Pooled-MSE PSNR (all 6 views combined)** | **37.65 dB** full / **32.58 dB** masked *(zero sentinel distortion)* |
 | **Interior Crack Pixels (all 6 steady views)** | **0 px** across 6/6 views (`2 px` under 4 MB 4G stress) |
 | **Active Triangles Rendered** | **15.23%** avg (`6.6%` close-up, `7.7%` grazing) |
-| **Streamed Wire / Resident VRAM** | **4.15 MB** (`-92.0%` vs C0) / **8.33 MB** (`-56.7%` vs C0) |
-| **Avg Convergence / GPU Frame Time** | **215.5 ms** (`185–203 ms` warm) / **0.332 ms** (`3.96×` vs ref) |
+| **Streamed Wire / Resident VRAM** | **4.14 MB** (`-92.0%` vs C0) / **8.31 MB** (`-56.8%` vs C0) |
+| **Avg Convergence / GPU Frame Time** | **224.0 ms** (`179–216 ms` warm) / **0.249 ms** (`4.59×` vs ref) |
 | **Steady CPU→GPU Bus / CPU p50** | **560 B/frame** (uniforms only) / **0.10 ms** |
 
 </details>

@@ -17,35 +17,35 @@ const INVALID_GROUP_U32 = 0xffffffff;
 
 const ASSET_DISPLAY_NAMES = {
   sanctum_canyon: {
-    title: 'Sanctum of the Sun Canyon (108M+ Tris Desert Photogrammetry & Laser Scans)',
+    title: 'Sanctum of the Sun Canyon — Desert Photogrammetry & Laser Scans',
     subtitle:
       '100% real CC0 red-rock canyon photogrammetry + multi-million-triangle museum laser scans · 2K UV PBR · GTAO · Virtualized Shadows · 3D Sunbeams',
     defaultCamera: { distance: 20.5, azimuth: 0.08, elevation: -0.08, target: [0.0, 4.9, -6.5] },
     featuredOrder: 0,
   },
   rimefrost_fjord: {
-    title: 'Rimefrost Fjord Sanctuary (120M+ Tris Arctic Basalt & Aurora)',
+    title: 'Rimefrost Fjord Sanctuary — Arctic Basalt & Aurora',
     subtitle:
       '100% real CC0 dark coastal basalt sea-cliffs + multi-million-triangle museum laser scans (Neptune, Oceanus, Storm-Eagle) · Live Aurora Borealis · Glacial Mirror Water',
     defaultCamera: { distance: 29.0, azimuth: 0.11, elevation: -0.1, target: [0.0, 7.4, -18.0] },
     featuredOrder: 1,
   },
   emerald_cloister: {
-    title: 'Emerald Canopy Cloister (115M+ Tris Overgrown Angkor Rainforest)',
+    title: 'Emerald Canopy Cloister — Overgrown Angkor Rainforest',
     subtitle:
       '100% real CC0 moss-draped jungle boulders & giant trunks + real Khmer Angkor laser scans (Ta Prohm, Lolei, Prasat Krahom, Panther) · Flooded Jade Pool · Canopy God-Rays',
     defaultCamera: { distance: 38.0, azimuth: 0.05, elevation: -0.06, target: [0.0, 5.6, -24.0] },
     featuredOrder: 2,
   },
   spire_archipelago: {
-    title: 'Aurelian Spire Archipelago (118M+ Tris Aegean Sea-Spires & Sunset)',
+    title: 'Aurelian Spire Archipelago — Aegean Sea-Spires & Sunset',
     subtitle:
       '100% real CC0 coastal limestone headlands, timber pier & cliff trees + museum laser scans (Athena, Triton, Griffin-Sphinx, Mercury) · Coral Sunset · Turquoise Reef Ocean',
     defaultCamera: { distance: 36.6, azimuth: -0.07, elevation: -0.07, target: [0.0, 6.8, -20.0] },
     featuredOrder: 3,
   },
   amberwood_forest: {
-    title: 'Amberwood Alpine Cathedral (112M+ Tris 3D-Needle Conifers & Granite Abbey)',
+    title: 'Amberwood Alpine Cathedral — 3D-Needle Conifers & Granite Abbey',
     subtitle:
       '100% real CC0 solid 3D-needle alpine firs, lichen-granite cliffs & abbey portal + museum laser scans (St. Anna Retable, Pan, Centaur, Townley Greyhounds) · Autumn Leaf Floor · Alpine Sky',
     defaultCamera: { distance: 35.3, azimuth: 0.05, elevation: -0.06, target: [0.0, 5.6, -20.0] },
@@ -460,11 +460,11 @@ export async function listAssets() {
   }
   const results = [];
   const packs = {
-    cs_: { id: 'sanctum_canyon', marker: 'cs_statue_zenobia', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 108_000_000, dagTris: 210_000_000, aabbMin: [-160, -8, -270], aabbMax: [160, 95, 40] },
-    rf_: { id: 'rimefrost_fjord', marker: 'rf_statue_neptune', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 120_000_000, dagTris: 235_000_000, aabbMin: [-140, -5, -240], aabbMax: [140, 85, 60] },
-    ec_: { id: 'emerald_cloister', marker: 'ec_ta_prohm', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 115_000_000, dagTris: 225_000_000, aabbMin: [-120, -4, -180], aabbMax: [120, 75, 50] },
-    sa_: { id: 'spire_archipelago', marker: 'sa_statue_athena', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 118_000_000, dagTris: 230_000_000, aabbMin: [-150, -5, -250], aabbMax: [150, 85, 60] },
-    af_: { id: 'amberwood_forest', marker: 'af_statue_retable', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, srcTris: 112_000_000, dagTris: 218_000_000, aabbMin: [-120, -4, -180], aabbMax: [120, 75, 50] },
+    cs_: { id: 'sanctum_canyon', marker: 'cs_statue_zenobia', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, aabbMin: [-160, -8, -270], aabbMax: [160, 95, 40] },
+    rf_: { id: 'rimefrost_fjord', marker: 'rf_statue_neptune', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, aabbMin: [-140, -5, -240], aabbMax: [140, 85, 60] },
+    ec_: { id: 'emerald_cloister', marker: 'ec_ta_prohm', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, aabbMin: [-120, -4, -180], aabbMax: [120, 75, 50] },
+    sa_: { id: 'spire_archipelago', marker: 'sa_statue_athena', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, aabbMin: [-150, -5, -250], aabbMax: [150, 85, 60] },
+    af_: { id: 'amberwood_forest', marker: 'af_statue_retable', fileBytes: 0, totalPages: 0, totalClusters: 0, found: false, aabbMin: [-120, -4, -180], aabbMax: [120, 75, 50] },
   };
 
   for (const f of files.sort()) {
@@ -522,9 +522,9 @@ export async function listAssets() {
       subtitle: dm.subtitle,
       defaultCamera: dm.defaultCamera,
       fileSizeBytes: pk.fileBytes,
-      sourceTriangleCount: pk.srcTris,
-      sourceVertexCount: Math.round(pk.srcTris * 0.5),
-      totalDagTriangles: pk.dagTris,
+      sourceTriangleCount: 0,
+      sourceVertexCount: 0,
+      totalDagTriangles: 0,
       totalClusters: pk.totalClusters,
       totalPages: pk.totalPages,
       maxLodLevel: 13,

@@ -9,6 +9,7 @@ import {
   percentile,
   saveComparisonTriptychPng,
   saveRgbaPng,
+  summarizePsnr,
 } from './metrics.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -232,8 +233,11 @@ async function run() {
       };
       results.push(row);
 
+      const psnrStr = row.bitIdentical
+        ? 'exact (MSE=0)'
+        : `${row.psnrFull.toFixed(2)} dB (mask ${row.psnrMasked === null ? 'exact' : row.psnrMasked.toFixed(2)})`;
       console.log(
-        `  ${vp.id.padEnd(28)} | PSNR ${row.psnrFull.toFixed(2)} dB (mask ${row.psnrMasked.toFixed(2)}) | SSIM ${row.ssim.toFixed(4)} | cracks=${row.interiorCrackPx} | ` +
+        `  ${vp.id.padEnd(28)} | PSNR ${psnrStr} | SSIM ${row.ssim.toFixed(4)} | cracks=${row.interiorCrackPx} | ` +
           `tris ${row.activeTriPct.toFixed(1)}% (${(row.activeTriangles / 1e3).toFixed(0)}K, occ=${row.occludedCulled}) | VRAM ${row.residentMB.toFixed(1)}MB | ` +
           `GPU ${row.gpuTotalMs.toFixed(2)}ms (ref ${row.refGpuTotalMs.toFixed(2)}ms) | bus ${row.steadyUploadBytesPerFrame}B/f | conv ${row.convergeMs}ms`
       );
@@ -326,7 +330,9 @@ async function run() {
       `Mid-stream interior cracks=${stressSummary.midFlightInteriorCrackPx} px | GPU errs=${stressSummary.validationErrors}`
   );
 
-  // Aggregate summary
+  // Aggregate summary (no 99 dB sentinel: report finite-view mean, exact bit-identical count, AND pooled-MSE PSNR)
+  const fullPsnrStats = summarizePsnr(results, 'psnrFull', 'mseFull');
+  const maskPsnrStats = summarizePsnr(results, 'psnrMasked', 'mseMasked');
   const summary = {
     label: EXP_LABEL,
     timestamp: new Date().toISOString(),
@@ -337,8 +343,12 @@ async function run() {
       memoryBudgetMB: DEFAULT_BUDGET_MB,
     },
     aggregates: {
-      avgPsnrFull: Number(mean(results.map((r) => r.psnrFull)).toFixed(2)),
-      avgPsnrMasked: Number(mean(results.map((r) => r.psnrMasked)).toFixed(2)),
+      bitIdenticalViews: fullPsnrStats.bitIdenticalCount,
+      totalViews: fullPsnrStats.totalCount,
+      avgFinitePsnrFull: fullPsnrStats.finiteMean,
+      avgFinitePsnrMasked: maskPsnrStats.finiteMean,
+      pooledPsnrFull: fullPsnrStats.pooledPsnr,
+      pooledPsnrMasked: maskPsnrStats.pooledPsnr,
       avgSsim: Number(mean(results.map((r) => r.ssim)).toFixed(5)),
       totalInteriorCracks: results.reduce((s, r) => s + r.interiorCrackPx, 0),
       avgActiveTriPct: Number(mean(results.map((r) => r.activeTriPct)).toFixed(2)),

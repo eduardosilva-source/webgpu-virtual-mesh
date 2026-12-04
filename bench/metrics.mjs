@@ -13,6 +13,24 @@ export function mean(arr) {
   return arr.reduce((s, v) => s + v, 0) / arr.length;
 }
 
+export function mseToPsnr(mse) {
+  if (mse <= 1e-9) return null; // Bit-identical (MSE = 0, mathematically +Infinity)
+  return Number((10 * Math.log10((255 * 255) / mse)).toFixed(2));
+}
+
+export function summarizePsnr(entries, psnrKey, mseKey) {
+  const mses = entries.map((e) => e[mseKey] ?? 0);
+  const finite = entries.map((e) => e[psnrKey]).filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const bitIdenticalCount = entries.length - finite.length;
+  const avgMse = mean(mses);
+  return {
+    bitIdenticalCount,
+    totalCount: entries.length,
+    finiteMean: finite.length ? Number(mean(finite).toFixed(2)) : null,
+    pooledPsnr: mseToPsnr(avgMse),
+  };
+}
+
 /**
  * Compute comprehensive perceptual & geometric fidelity metrics comparing
  * virtualized RGBA (`virt`) against full-fidelity ground-truth RGBA (`ref`).
@@ -85,9 +103,9 @@ export function computeImageMetrics(virt, ref, width, height) {
   }
 
   const mseFull = mseAll / Math.max(1, nPx * 3);
-  const psnrFull = mseFull <= 1e-9 ? 99.0 : 10 * Math.log10((255 * 255) / mseFull);
+  const psnrFull = mseToPsnr(mseFull);
   const mseMasked = mseMask / Math.max(1, maskCount * 3);
-  const psnrMasked = mseMasked <= 1e-9 ? 99.0 : 10 * Math.log10((255 * 255) / mseMasked);
+  const psnrMasked = mseToPsnr(mseMasked);
   const maeFull = maeAll / Math.max(1, nPx * 3);
   const maeMasked = maeMask / Math.max(1, maskCount * 3);
 
@@ -138,8 +156,11 @@ export function computeImageMetrics(virt, ref, width, height) {
   const p99Err = sortedErr[Math.floor(sortedErr.length * 0.99)] ?? 0;
 
   return {
-    psnrFull: Number(psnrFull.toFixed(2)),
-    psnrMasked: Number(psnrMasked.toFixed(2)),
+    psnrFull,
+    psnrMasked,
+    mseFull: Number(mseFull.toFixed(6)),
+    mseMasked: Number(mseMasked.toFixed(6)),
+    bitIdentical: mseFull <= 1e-9,
     ssim: Number(ssim.toFixed(5)),
     maeFull: Number(maeFull.toFixed(3)),
     maeMasked: Number(maeMasked.toFixed(3)),

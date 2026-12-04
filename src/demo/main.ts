@@ -928,8 +928,8 @@ async function bootstrap() {
             : 1.0;
         elStream.textContent = `${fmtBytes(t.streaming.totalWireBytes)} · ${status}`;
         elStreamSub.textContent = renderer.isSceneMode
-          ? `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} · ${wireRatio.toFixed(1)}× wire · ${t.streaming.droppedPages} drop · ${t.validationErrorCount} errs`
-          : `CPU→GPU ${fmtBytes(t.steadyStateBytesPerFrame)}/f · ${wireRatio.toFixed(1)}× wire · ${t.validationErrorCount} errs`;
+          ? `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} static · ${wireRatio.toFixed(1)}× wire · ${t.streaming.droppedPages} drop · ${t.validationErrorCount} errs`
+          : `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} static · CPU→GPU ${fmtBytes(t.steadyStateBytesPerFrame)}/f · ${t.validationErrorCount} errs`;
         mCompactStats.textContent = `${fmtCount(t.gpuStats.visibleTriangles)}/${fmtCount(t.sourceTriangles)} · ${Math.round(t.fps)} FPS`;
       }
     }
