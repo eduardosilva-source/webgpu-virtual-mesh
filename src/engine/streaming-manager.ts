@@ -10,6 +10,7 @@ import {
 import type { VgmMetadata } from './vgm-format.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 import {
+  isRemoteHttpOrigin,
   planVgsRangesForAsset,
   VgsGapPageCache,
   type PlannedVgsRange,
@@ -60,7 +61,8 @@ export class StreamingManager {
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
   /** Attached in zero-server static VGS1 mode: enables 3D-Hilbert coalesced HTTP/2 Range streaming! */
   vgsIndex: VgsAssetIndex | null = null;
-  readonly vgsGapCache = new VgsGapPageCache(8 * 1024 * 1024);
+  readonly vgsGapCache = new VgsGapPageCache(16 * 1024 * 1024);
+  private estVgsRttMs = isRemoteHttpOrigin() ? 100 : 2;
   maxConcurrentBatches = 6;
   maxPagesPerBatch = 96;
   bulkMaxPagesPerBatch = 128;
@@ -1257,15 +1259,21 @@ export class StreamingManager {
       this.lastNetSimKey = simKey;
       this.fastLinkDetected = false;
       this.estRawBytesPerMs = 1900;
+      this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
     }
     const isStaticVgs = this.vgsIndex !== null;
+    const isRemoteWan = isStaticVgs && isRemoteHttpOrigin() && this.netSim.delayMs === 0;
     const maxNetPipe = isStaticVgs
-      ? 12
+      ? isRemoteWan
+        ? 20
+        : 12
       : this.fastLinkDetected
       ? this.maxConcurrentBatches + 4
       : this.maxConcurrentBatches + 2;
     const maxTotalActive = isStaticVgs
-      ? 18
+      ? isRemoteWan
+        ? 28
+        : 18
       : this.fastLinkDetected
       ? this.maxConcurrentBatches + 8
       : this.maxConcurrentBatches + 6;
@@ -1437,10 +1445,17 @@ export class StreamingManager {
       wantedRanks[i] = i;
     }
 
-    // Strict 0-byte gap (1.000x waste) on fast/local links; 8 KB gap-bridging (+ opportunistic RAM caching!) on high-RTT links!
-    const isHighRtt = this.netSim.delayMs > 0 || (!this.fastLinkDetected && this.completedWaveBatches > 0);
-    const maxGapBytes = isHighRtt ? 8192 : 0;
-    const maxSpanBytes = isHighRtt ? 384 * 1024 : 256 * 1024;
+    // Strict 0-byte gap (1.000x waste) on fast/local links; adaptive RTT-proportional gap-bridging (+ 16 MB
+    // compressed RAM cache for bridged 3D-Hilbert neighbors!) on 4G / high-RTT cloud CDN links!
+    const maxGapBytes =
+      this.netSim.delayMs > 0
+        ? 8192
+        : this.estVgsRttMs >= 95
+        ? 24576
+        : this.estVgsRttMs >= 28
+        ? 8192
+        : 0;
+    const maxSpanBytes = maxGapBytes > 0 ? 384 * 1024 : 256 * 1024;
 
     const plans = planVgsRangesForAsset(
       this.meta,
@@ -1502,6 +1517,10 @@ export class StreamingManager {
             const fetchDurMs = performance.now() - batch.startedAt;
             if (fetchDurMs < 24) this.fastLinkDetected = true;
             else if (fetchDurMs > 36) this.fastLinkDetected = false;
+            this.estVgsRttMs =
+              this.completedWaveBatches === 0
+                ? fetchDurMs
+                : this.estVgsRttMs * 0.65 + fetchDurMs * 0.35;
             this.completedWaveBatches++;
           }
           this.releaseNetworkSlot(batch);
@@ -1691,6 +1710,7 @@ export class StreamingManager {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
+    this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
     this.inFlightPages.clear();
     this.pageDemandPriorities.clear();
     this.lastKnownPriorities.fill(0);
@@ -1772,6 +1792,7 @@ export class StreamingManager {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
+    this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
     this.inFlightPages.clear();
     this.readyToInstall.clear();
   }

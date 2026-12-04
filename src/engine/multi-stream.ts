@@ -11,7 +11,11 @@ import {
   VZB8_MAGIC,
 } from './meshlet-decoder.ts';
 import type { NetworkSimulationConfig, StreamingManager, TransportMode } from './streaming-manager.ts';
-import { planVgsRangesForAsset, type PlannedVgsRange } from './static-range-source.ts';
+import {
+  isRemoteHttpOrigin,
+  planVgsRangesForAsset,
+  type PlannedVgsRange,
+} from './static-range-source.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
 
@@ -47,6 +51,7 @@ export class MultiAssetStreamCoordinator {
   private completedWaveBatches = 0;
   private fastLinkDetected = false;
   private estRawBytesPerMs = 2000;
+  private estVgsRttMs = isRemoteHttpOrigin() ? 100 : 2;
   private availTimesScratch = new Float64Array(16);
   private nextBatchId = 1;
   private pumpScheduled = false;
@@ -102,6 +107,7 @@ export class MultiAssetStreamCoordinator {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
+    this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
   }
 
   /**
@@ -193,6 +199,7 @@ export class MultiAssetStreamCoordinator {
       this.lastNetSimKey = simKey;
       this.fastLinkDetected = false;
       this.estRawBytesPerMs = 2000;
+      this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
     }
     const mList = this.memberList;
     const mCount = mList.length;
@@ -206,8 +213,9 @@ export class MultiAssetStreamCoordinator {
       }
     }
 
-    const maxNetPipe = isStaticVgs ? 16 : this.maxConcurrentBatches + 2;
-    const maxTotalActive = isStaticVgs ? 24 : this.maxConcurrentBatches + 6;
+    const isRemoteWan = isStaticVgs && isRemoteHttpOrigin() && this.netSim.delayMs === 0;
+    const maxNetPipe = isStaticVgs ? (isRemoteWan ? 24 : 16) : this.maxConcurrentBatches + 2;
+    const maxTotalActive = isStaticVgs ? (isRemoteWan ? 32 : 24) : this.maxConcurrentBatches + 6;
     if (this.activeNetBatches >= maxNetPipe || this.activeBatches.size >= maxTotalActive) return;
 
     // Fast-exit BEFORE collecting/sorting when all primary HTTP slots are full and pipelining isn't eligible!
@@ -424,9 +432,22 @@ export class MultiAssetStreamCoordinator {
       perMemberRanks[mIdx].push(idx);
     }
 
-    const isHighRtt = this.netSim.delayMs > 0 || (!this.fastLinkDetected && this.completedWaveBatches > 0);
-    const maxGapBytes = isHighRtt ? 8192 : 0;
-    const maxSpanBytes = isHighRtt ? 320 * 1024 : 192 * 1024;
+    const maxGapBytes =
+      this.netSim.delayMs > 0
+        ? 8192
+        : this.estVgsRttMs >= 95
+        ? 24576
+        : this.estVgsRttMs >= 28
+        ? 8192
+        : 0;
+    const maxSpanBytes =
+      this.netSim.delayMs > 0
+        ? 320 * 1024
+        : maxGapBytes >= 24576
+        ? 384 * 1024
+        : maxGapBytes > 0
+        ? 320 * 1024
+        : 192 * 1024;
 
     const allPlans: Array<{ member: CoordinatedMember; plan: PlannedVgsRange }> = [];
     for (let mi = 0; mi < mCount; mi++) {
@@ -503,6 +524,10 @@ export class MultiAssetStreamCoordinator {
             const fetchDurMs = performance.now() - batch.startedAt;
             if (fetchDurMs < 24) this.fastLinkDetected = true;
             else if (fetchDurMs > 36) this.fastLinkDetected = false;
+            this.estVgsRttMs =
+              this.completedWaveBatches === 0
+                ? fetchDurMs
+                : this.estVgsRttMs * 0.65 + fetchDurMs * 0.35;
             this.completedWaveBatches++;
           }
           this.releaseNetworkSlot(batch);

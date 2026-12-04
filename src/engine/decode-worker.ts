@@ -161,7 +161,13 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
         wireBytes = 0;
         self.postMessage({ type: 'fetched', jobId: msg.jobId } satisfies DecodeWorkerResponse);
       } else {
-        const resp = await fetch(msg.url, {
+        // Append deterministic `?r=start-end` so Chromium/WebKit/Firefox allocate an independent HTTP cache
+        // entry per byte-range instead of acquiring an exclusive per-URL sparse cache lock (which otherwise
+        // serializes all concurrent HTTP/2 Range streams 1-by-1 at 8-12x latency!), while STILL preserving
+        // immutable browser disk caching on revisits/reloads!
+        const sep = msg.url.includes('?') ? '&' : '?';
+        const rangeUrl = `${msg.url}${sep}r=${msg.rangeStart}-${msg.rangeEnd}`;
+        const resp = await fetch(rangeUrl, {
           headers: { Range: `bytes=${msg.rangeStart}-${msg.rangeEnd}` },
           signal: controller.signal,
         });

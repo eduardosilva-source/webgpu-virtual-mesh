@@ -27,6 +27,13 @@ export function getStaticVgsUrl(assetId: string): string {
   return `${_staticBasePath}/vgs/${encodeURIComponent(assetId)}.vgs`;
 }
 
+/** True when running from a remote internet/CDN origin (HTTPS / HTTP/2 WAN) rather than localhost/loopback. */
+export function isRemoteHttpOrigin(): boolean {
+  if (typeof globalThis.location === 'undefined') return false;
+  const host = globalThis.location.hostname;
+  return Boolean(host && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]');
+}
+
 export interface LoadedStaticAssetMeta {
   meta: VgmMetadata;
   vgsIndex: VgsAssetIndex;
