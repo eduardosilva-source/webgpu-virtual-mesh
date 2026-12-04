@@ -1948,5 +1948,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "cycle53-convergence-cpu",
+    "timestamp": "2026-12-04T02:38:09.751Z",
+    "steadyAvgGpuMs": 1.455,
+    "steadyAvgFps": 687.4,
+    "steadyPassAvg": {
+      "cullMs": 0,
+      "shadowMs": 0,
+      "prezMs": 0.629,
+      "gtaoMs": 0.099,
+      "mainMs": 0.381,
+      "volMs": 0.077,
+      "postMs": 0.097
+    },
+    "flightAvgGpuP50Ms": 1.47,
+    "flightAvgGpuP95Ms": 2.11,
+    "flightAvgGpuFps": 670.1,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 33.93,
+    "flightMaxRafMs": 37.8,
+    "flightAvgCpuP50Ms": 0.83,
+    "flightAvgCpuP95Ms": 1.6,
+    "flightMaxCpuMs": 3.1,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 64.39,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

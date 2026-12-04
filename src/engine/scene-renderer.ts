@@ -316,6 +316,7 @@ export class VirtualMeshSceneRenderer {
   // Pipelines
   private resetPipeline!: GPUComputePipeline;
   private cullPipeline!: GPUComputePipeline;
+  private cullWarmupRequestsPipeline!: GPUComputePipeline;
   private prepareTriCullPipeline!: GPUComputePipeline;
   private triCullPipeline!: GPUComputePipeline;
   private finalizeTriCullPipeline!: GPUComputePipeline;
@@ -783,6 +784,11 @@ export class VirtualMeshSceneRenderer {
       label: 'vgm-scene-cull',
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_scene' },
+    });
+    this.cullWarmupRequestsPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-warmup-requests',
+      layout: computeLayout,
+      compute: { module: sceneMod, entryPoint: 'cull_warmup_requests' },
     });
     const prepareTriCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.prepareTriCullBGL] });
     const triCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.triCullBGL] });
@@ -2033,12 +2039,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.sharedArena?.resetAllToRootOnly();
   }
 
-  notifyCameraChanged(): void {
+  notifyCameraChanged(isCameraCut = false): void {
     this.cameraMovingFrames = 24;
     this.hizMotionFrames = 2;
     this.stationaryCullSettled = 0;
     this.sharedArena?.observeFrame(this.frameIndex);
-    this.sharedArena?.notifyCameraOrLodChanged();
+    this.sharedArena?.notifyCameraOrLodChanged(isCameraCut);
   }
 
   applyBookmark(bookmarkId: string, camera: OrbitCamera, snap = false): void {
@@ -2068,7 +2074,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.freeFlyVel = [0, 0, 0];
     this.prevHizValid = false;
     this.shadowDirty = true;
-    this.notifyCameraChanged();
+    this.notifyCameraChanged(true);
   }
 
   setDirectCamera(camera: OrbitCamera, eye: Vec3, target: Vec3, fovYDeg = 48): void {
@@ -2106,7 +2112,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (isCameraCut) {
       this.prevHizValid = false;
     }
-    this.notifyCameraChanged();
+    this.notifyCameraChanged(isCameraCut);
   }
 
   stepFreeFly(camera: OrbitCamera, dtSec: number, keys: FreeFlyInputs): boolean {
@@ -2248,7 +2254,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     flags: number,
     nearPlane: number,
     targets: ScreenTargets,
-    useHiZ: boolean
+    useHiZ: boolean,
+    hizViewMat: Mat4 = this.prevViewMat,
+    hizProjMat: Mat4 = this.prevProjMat
   ): { visCount: number; maxWgX: number } {
     const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
     const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
@@ -2305,8 +2313,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     f[70] = nearPlane;
     u32[71] = g.groupIndex;
 
-    f.set(this.prevViewMat, 72);
-    f.set(this.prevProjMat, 88);
+    f.set(hizViewMat, 72);
+    f.set(hizProjMat, 88);
     u32[104] = targets.hizW0;
     u32[105] = targets.hizH0;
     u32[106] = Math.max(0, targets.hizMipCount - 1);
@@ -2463,7 +2471,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     const moved = camera.update(dtSec, width / height, snapCamera);
     if (moved) {
-      this.notifyCameraChanged();
+      this.notifyCameraChanged(!this.prevHizValid);
     } else {
       if (this.cameraMovingFrames > 0) this.cameraMovingFrames--;
       if (this.hizMotionFrames > 0) this.hizMotionFrames--;
@@ -2497,11 +2505,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (anyPendingInstalls && this.sharedArena) {
       const installT0 = performance.now();
-      const maxGlobalPages = moved ? 64 : 2048;
-      const cpuBudgetMs = moved ? 1.5 : 16.0;
-      const minGuaranteedPages = moved ? 12 : 256;
+      const freeBurst = this.sharedArena.freeBlocks >= 512;
+      const maxGlobalPages = moved ? (freeBurst ? 192 : 64) : 2048;
+      const cpuBudgetMs = moved ? 0.7 : 16.0;
+      const maxStagedBytes = moved ? 960 * 1024 : 4 * 1024 * 1024;
+      const minGuaranteedPages = moved ? 16 : 256;
       const numGroups = this.groups.length;
-      const perAssetPass1Cap = moved ? 12 : 1024;
+      const perAssetPass1Cap = moved ? (freeBurst ? 32 : 12) : 1024;
 
       this.sharedArena.beginInstallBatch(this.frameIndex);
       // Pass 1: Fair round-robin slice per asset so coarse pages of ALL visible assets land together
@@ -2511,7 +2521,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const g = this.groups[idx];
         const pendingCnt = g.streaming.getPendingInstallCount();
         if (pendingCnt === 0) continue;
-        if (totalPagesInstalled >= minGuaranteedPages && performance.now() - installT0 >= cpuBudgetMs) {
+        if (
+          totalPagesInstalled >= minGuaranteedPages &&
+          (performance.now() - installT0 >= cpuBudgetMs || this.sharedArena.getStagedBytes() >= maxStagedBytes)
+        ) {
           break;
         }
         const sliceCap = Math.min(remainingPages, perAssetPass1Cap);
@@ -2525,7 +2538,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const idx = (this.installAssetCursor + k) % numGroups;
         const g = this.groups[idx];
         if (g.streaming.getPendingInstallCount() === 0) continue;
-        if (totalPagesInstalled >= minGuaranteedPages && performance.now() - installT0 >= cpuBudgetMs) {
+        if (
+          totalPagesInstalled >= minGuaranteedPages &&
+          (performance.now() - installT0 >= cpuBudgetMs || this.sharedArena.getStagedBytes() >= maxStagedBytes)
+        ) {
           break;
         }
         const up = g.streaming.flushReadyInstalls(this.frameIndex, remainingPages);
@@ -2757,7 +2773,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           cullFlags,
           camera.near,
           targets,
-          useHiZ
+          useHiZ,
+          useHiZ ? this.prevViewMat : camera.viewMatrix,
+          useHiZ ? this.prevProjMat : camera.projMatrix
         );
         mainVisCounts[gi] = mr.visCount;
         mainMaxWgX[gi] = mr.maxWgX;
@@ -3037,6 +3055,35 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.stationaryCullSettled = 0;
     }
     gtaoPass.end();
+
+    // Camera-cut Hi-Z warmup & same-frame post-install disocclusion request pass:
+    // on !prevHizValid frames OR stationary frames that just installed pages (shrinking coarse silhouettes!),
+    // immediately emit 100% Hi-Z-culled requests against the freshly built Hi-Z pyramid (~0.04ms -> saves 1 full frame!)
+    const runPostHizRequests =
+      (waitingHizWarmup || (totalPagesInstalled > 0 && !moved && !cameraInMotion && useHiZ)) &&
+      !skipStaticCull &&
+      willReadFeedback &&
+      !settings.freezeLodCamera;
+    if (runPostHizRequests) {
+      const warmupReqPass = encoder.beginComputePass({ label: 'vgm-scene-warmup-req' });
+      warmupReqPass.setBindGroup(1, targets.computeHizBG1);
+      warmupReqPass.setPipeline(this.cullWarmupRequestsPipeline);
+      const sortedVisGroups = this.visSortEntries;
+      const mainVisCounts = this.mainVisCountsScratch;
+      const mainMaxWgX = this.mainMaxWgXScratch;
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        const g = entry.g;
+        const mvc = mainVisCounts[g.groupIndex];
+        const mwg = mainMaxWgX[g.groupIndex];
+        if (mvc > 0 && mwg > 0) {
+          warmupReqPass.setBindGroup(0, g.mainComputeBG);
+          warmupReqPass.dispatchWorkgroups(mwg, mvc, 1);
+        }
+      }
+      warmupReqPass.end();
+    }
 
     // =========================================================================
     // PASS 5: DEFERRED VISIBILITY-BUFFER 16x16 TILE HDR PBR + FLOOR + SKY!

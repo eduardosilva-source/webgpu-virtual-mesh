@@ -31,11 +31,12 @@ const VGM7_MAGIC = 0x374D4756; // "VGM7" global cross-asset per-stream rANS4/Ord
 const VGM8_MAGIC = 0x384D4756; // "VGM8" global cross-asset per-stream rANS4/Order-1 VMZ8 batch (20 chunks)
 const INVALID_GROUP_U32 = 0xffffffff;
 
-// Pre-warmed 6-thread worker_threads rANS4/Order-1 encoder pool (zero cold JIT cliff + 6x parallel throughput!)
+// Pre-warmed 8-thread worker_threads rANS4/Order-1 encoder pool (zero cold JIT cliff + least-busy 8x parallel throughput!)
 const RANS_WORKER_URL = new URL('./rans-worker.mjs', import.meta.url);
-const RANS_POOL_SIZE = 6;
+const RANS_POOL_SIZE = 8;
 let _ransWorkers = null;
-let _ransCursor = 0;
+const _ransWorkerPendingBytes = new Int32Array(RANS_POOL_SIZE);
+const _ransWorkerPendingJobs = new Int32Array(RANS_POOL_SIZE);
 let _ransNextJobId = 1;
 const _ransPending = new Map();
 
@@ -48,11 +49,15 @@ function ensureRansPool() {
       const cb = _ransPending.get(msg.id);
       if (cb) {
         _ransPending.delete(msg.id);
+        _ransWorkerPendingBytes[cb.wIdx] = Math.max(0, _ransWorkerPendingBytes[cb.wIdx] - cb.rawTotal);
+        _ransWorkerPendingJobs[cb.wIdx] = Math.max(0, _ransWorkerPendingJobs[cb.wIdx] - 1);
         cb.resolve(Buffer.from(msg.outBuf));
       }
     });
     w.on('error', (err) => {
       for (const [jid, cb] of _ransPending) {
+        _ransWorkerPendingBytes[cb.wIdx] = 0;
+        _ransWorkerPendingJobs[cb.wIdx] = 0;
         cb.reject(err);
         _ransPending.delete(jid);
       }
@@ -93,10 +98,24 @@ function encodeRansPacketAsync(clHdrSlices, clHdrTotalLen, streamSlices, streamL
   const prefixAB = new ArrayBuffer(prefixBuf.length);
   new Uint8Array(prefixAB).set(prefixBuf);
 
-  const worker = pool[_ransCursor++ % pool.length];
+  let bestIdx = 0;
+  let bestBytes = _ransWorkerPendingBytes[0];
+  let bestJobs = _ransWorkerPendingJobs[0];
+  for (let i = 1; i < pool.length; i++) {
+    const b = _ransWorkerPendingBytes[i];
+    const j = _ransWorkerPendingJobs[i];
+    if (b < bestBytes || (b === bestBytes && j < bestJobs)) {
+      bestIdx = i;
+      bestBytes = b;
+      bestJobs = j;
+    }
+  }
+  const worker = pool[bestIdx];
+  _ransWorkerPendingBytes[bestIdx] += rawTotal;
+  _ransWorkerPendingJobs[bestIdx]++;
   const id = _ransNextJobId++;
   return new Promise((resolve, reject) => {
-    _ransPending.set(id, { resolve, reject });
+    _ransPending.set(id, { resolve, reject, wIdx: bestIdx, rawTotal });
     worker.postMessage(
       { id, rawBuf, rawLens, prefixBuf: prefixAB, lenTableOffset },
       [rawBuf, prefixAB]

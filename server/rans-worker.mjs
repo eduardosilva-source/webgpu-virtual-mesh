@@ -81,18 +81,32 @@ function rans4EncodeBuf(data, off, totalLen) {
   _counts.fill(0);
   let nSym = 0;
   let singleSym = 0;
+  let maxSym = 0;
   const end = off + totalLen;
-  for (let i = off; i < end; i++) {
-    const v = data[i];
-    if (_counts[v]++ === 0) { nSym++; singleSym = v; }
+  let pH = off;
+  const end4 = end - 3;
+  for (; pH < end4; pH += 4) {
+    const v0 = data[pH];
+    if (_counts[v0]++ === 0) { nSym++; singleSym = v0; if (v0 > maxSym) maxSym = v0; }
+    const v1 = data[pH + 1];
+    if (_counts[v1]++ === 0) { nSym++; singleSym = v1; if (v1 > maxSym) maxSym = v1; }
+    const v2 = data[pH + 2];
+    if (_counts[v2]++ === 0) { nSym++; singleSym = v2; if (v2 > maxSym) maxSym = v2; }
+    const v3 = data[pH + 3];
+    if (_counts[v3]++ === 0) { nSym++; singleSym = v3; if (v3 > maxSym) maxSym = v3; }
+  }
+  for (; pH < end; pH++) {
+    const v = data[pH];
+    if (_counts[v]++ === 0) { nSym++; singleSym = v; if (v > maxSym) maxSym = v; }
   }
   if (nSym === 1) return new Uint8Array([2, singleSym]);
 
-  normalizeFreqs(_counts, 0, 256, totalLen, RANS4_M, _freqs, 0);
+  const alpha = maxSym + 1;
+  normalizeFreqs(_counts, 0, alpha, totalLen, RANS4_M, _freqs, 0);
   const shiftLim = (RANS4_L >>> RANS4_BITS) << 8;
   let acc = 0;
   let hdrLen = 2 + 16;
-  for (let s = 0; s < 256; s++) {
+  for (let s = 0; s < alpha; s++) {
     const f = _freqs[s];
     _cum[s] = acc;
     acc += f;
@@ -160,7 +174,7 @@ function rans4EncodeBuf(data, off, totalLen) {
   let p = 0;
   out[p++] = 1;
   out[p++] = nSym - 1;
-  for (let s = 0; s < 256; s++) {
+  for (let s = 0; s < alpha; s++) {
     const f = freqs[s];
     if (f > 0) {
       out[p++] = s;

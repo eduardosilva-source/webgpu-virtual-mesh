@@ -522,8 +522,9 @@ fn cull_phase1(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
 
-    // Confirmed visible! Keep owning page hot in LRU & request missing child group if needed
-    if (pageLastUsed[pageId] != frameIndex) {
+    // Confirmed visible! Keep owning page hot in LRU (on !prevHizValid warmup frames, defer LRU stamping
+    // to cull_warmup_requests AFTER Hi-Z builds so occluded prev-camera pages immediately unlock on Frame 1!)
+    if (!waitingHizWarmup && pageLastUsed[pageId] != frameIndex) {
       pageLastUsed[pageId] = frameIndex;
     }
     if (isFallback && childGroupId != INVALID_GROUP && !waitingHizWarmup) {
@@ -589,4 +590,87 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   writeVisibleEntry(true, cid, cand.pageSlot, clusterDataOff, triCnt, ownLod, pageId, cand.isFallback != 0u);
+}
+
+// Camera-cut Hi-Z warmup request pass: runs ONCE inside Frame 1 right after Phase-1 depth builds
+// the new-camera Hi-Z pyramid, emitting 100% Hi-Z-culled streaming requests a full frame earlier!
+@compute @workgroup_size(64)
+fn cull_warmup_requests(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let totalClusters = bitcast<u32>(uniforms.aabbExtentAndTotalClusters.w);
+  let cid = gid.x;
+  if (cid >= totalClusters) { return; }
+
+  let flags = uniforms.params0.z;
+  if ((flags & 4u) != 0u) { return; } // skip reference mode
+
+  let hotBase = cid * 6u;
+  let lodAndGroup = clustersRaw[hotBase + 5u];
+  let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
+  let cullCamPos = uniforms.cullCamPosAndThresh.xyz;
+  let errorThreshold = uniforms.cullCamPosAndThresh.w;
+  let projScale = uniforms.camPosAndProjScale.w;
+  let hasBypass = (flags & 64u) != 0u;
+
+  let parentSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[hotBase + 0u]),
+    bitcast<f32>(clustersRaw[hotBase + 1u]),
+    bitcast<f32>(clustersRaw[hotBase + 2u]),
+    bitcast<f32>(clustersRaw[hotBase + 3u])
+  );
+  let parentError = bitcast<f32>(clustersRaw[hotBase + 4u]);
+  let parentErrPx = projectError(parentError, parentSphere, cullCamPos, projScale);
+  if (parentErrPx <= errorThreshold) {
+    if (!hasBypass || !isForceRefine(ownGroupId)) { return; }
+  }
+
+  let coldBase = totalClusters * 6u + cid * 14u;
+  let pageId = clustersRaw[coldBase + 10u] & 0xFFFFu;
+  let slot = pageTable[pageId];
+  let ownGrpReady = isGroupReady(ownGroupId);
+  if (slot == PAGE_NOT_RESIDENT && ownGrpReady) { return; }
+  let isReady = (slot != PAGE_NOT_RESIDENT) && ownGrpReady;
+
+  let ownSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[coldBase + 4u]),
+    bitcast<f32>(clustersRaw[coldBase + 5u]),
+    bitcast<f32>(clustersRaw[coldBase + 6u]),
+    bitcast<f32>(clustersRaw[coldBase + 7u])
+  );
+  let ownError = bitcast<f32>(clustersRaw[coldBase + 8u]);
+  let childGroupId = clustersRaw[coldBase + 11u];
+  let ownErrPx = projectError(ownError, ownSphere, cullCamPos, projScale);
+  let wantsFiner = (childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(childGroupId)));
+
+  let needsReq = (!isReady && !wantsFiner) || (isReady && wantsFiner && !isGroupReady(childGroupId));
+  let isRenderableLeaf = isReady && (!wantsFiner || !isGroupReady(childGroupId));
+  if (!needsReq && !isRenderableLeaf) { return; }
+
+  let cullSphere = vec4<f32>(
+    bitcast<f32>(clustersRaw[coldBase + 0u]),
+    bitcast<f32>(clustersRaw[coldBase + 1u]),
+    bitcast<f32>(clustersRaw[coldBase + 2u]),
+    bitcast<f32>(clustersRaw[coldBase + 3u])
+  );
+  if ((flags & 1u) != 0u && !sphereInFrustum(cullSphere, 1.0)) { return; }
+  let normalConePacked = clustersRaw[coldBase + 9u];
+  if ((flags & 2u) != 0u && isBackfaceCulled(cullSphere, normalConePacked, cullCamPos)) { return; }
+  if (isOccludedByHiZ(cullSphere, uniforms.cullView, uniforms.cullProj)) { return; }
+
+  if (isRenderableLeaf) {
+    let frameIndex = uniforms.params0.x;
+    if (pageLastUsed[pageId] != frameIndex) {
+      pageLastUsed[pageId] = frameIndex;
+    }
+  }
+  if (!needsReq) { return; }
+
+  if (!isReady) {
+    let prio = packStreamPriority(parentErrPx) | 0x80000000u;
+    let prev = atomicMax(&groupRequests[ownGroupId], prio);
+    if (prev == 0u) { atomicAdd(&ctrl.requestedGroups, 1u); }
+  } else {
+    let prio = packStreamPriority(ownErrPx);
+    let prev = atomicMax(&groupRequests[childGroupId], prio);
+    if (prev == 0u) { atomicAdd(&ctrl.requestedGroups, 1u); }
+  }
 }

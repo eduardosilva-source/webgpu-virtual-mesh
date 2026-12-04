@@ -24,6 +24,8 @@ interface ActiveGlobalBatch {
   items: Array<{ member: CoordinatedMember; pageIds: number[] }>;
   controller: AbortController;
   startedAt: number;
+  estEndAt: number;
+  rawBytes: number;
   pageCount: number;
   networkActive: boolean;
 }
@@ -43,6 +45,8 @@ export class MultiAssetStreamCoordinator {
   private activeNetBatches = 0;
   private completedWaveBatches = 0;
   private fastLinkDetected = false;
+  private estRawBytesPerMs = 2000;
+  private availTimesScratch = new Float64Array(16);
   private nextBatchId = 1;
   private pumpScheduled = false;
   private destroyed = false;
@@ -53,11 +57,11 @@ export class MultiAssetStreamCoordinator {
   private batchActiveMembers: number[] = [];
 
   maxConcurrentBatches = 6;
-  pilotBatchPages = 14;
-  rampBatchPages = 28;
-  ramp2BatchPages = 48;
-  maxPagesPerBatch = 72;
-  bulkMaxPagesPerBatch = 144;
+  pilotBatchPages = 16;
+  maxPagesPerBatch = 88;
+  bulkMaxPagesPerBatch = 128;
+  fastLinkMaxPagesPerBatch = 52;
+  private lastNetSimKey = '0:0';
   transportMode: TransportMode = 'coalesced';
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
 
@@ -97,7 +101,6 @@ export class MultiAssetStreamCoordinator {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
-    this.fastLinkDetected = false;
   }
 
   /**
@@ -137,10 +140,62 @@ export class MultiAssetStreamCoordinator {
     });
   }
 
+  private computeWaterFillTargetBytes(
+    now: number,
+    remBytes: number,
+    rttMs: number,
+    rateBPerMs: number
+  ): number {
+    const nSlots = this.maxConcurrentBatches;
+    const avail = this.availTimesScratch;
+    let count = 0;
+    const freeSlots = Math.max(1, nSlots - this.activeNetBatches);
+    for (let i = 0; i < freeSlots && count < nSlots; i++) {
+      avail[count++] = now;
+    }
+    for (const b of this.activeBatches.values()) {
+      if (b.networkActive && count < nSlots) {
+        const liveEnd = b.startedAt + rttMs + b.rawBytes / rateBPerMs;
+        avail[count++] = liveEnd > now + 12 ? liveEnd : now + 12;
+      }
+    }
+    if (count <= 1) return remBytes;
+    // Small insertion sort (n <= 6)
+    for (let i = 1; i < count; i++) {
+      const v = avail[i];
+      let j = i - 1;
+      while (j >= 0 && avail[j] > v) {
+        avail[j + 1] = avail[j];
+        j--;
+      }
+      avail[j + 1] = v;
+    }
+    const workMs = remBytes / rateBPerMs;
+    let sumReady = 0;
+    let bestT = now + rttMs + workMs;
+    for (let m = 1; m <= count; m++) {
+      sumReady += avail[m - 1] + rttMs;
+      const tStar = (workMs + sumReady) / m;
+      if (m === count || tStar <= avail[m] + rttMs) {
+        bestT = tStar;
+        break;
+      }
+    }
+    const allocMs = bestT - now - rttMs;
+    return allocMs > 0 ? Math.ceil(allocMs * rateBPerMs) : 0;
+  }
+
   private pump(): void {
     if (this.destroyed) return;
+    const simKey = `${this.netSim.delayMs}:${this.netSim.kbps}`;
+    if (simKey !== this.lastNetSimKey) {
+      this.lastNetSimKey = simKey;
+      this.fastLinkDetected = false;
+      this.estRawBytesPerMs = 2000;
+    }
+    const maxNetPipe = this.maxConcurrentBatches + 2;
     const maxTotalActive = this.maxConcurrentBatches + 6;
-    if (this.activeNetBatches >= this.maxConcurrentBatches + 2 || this.activeBatches.size >= maxTotalActive) return;
+    if (this.activeNetBatches >= maxNetPipe || this.activeBatches.size >= maxTotalActive) return;
 
     // Fast-exit BEFORE collecting/sorting when all 6 primary HTTP slots are full and pipelining isn't eligible!
     const mList = this.memberList;
@@ -153,7 +208,9 @@ export class MultiAssetStreamCoordinator {
     if (totalDemandHint === 0) return;
     if (
       this.activeNetBatches >= this.maxConcurrentBatches &&
-      (this.transportMode === 'range' || this.completedWaveBatches < 2 || totalDemandHint <= 160)
+      (this.transportMode === 'range' ||
+        (!this.fastLinkDetected && (this.completedWaveBatches < 2 || totalDemandHint <= 160)) ||
+        (this.fastLinkDetected && totalDemandHint <= 48))
     ) {
       return;
     }
@@ -180,11 +237,12 @@ export class MultiAssetStreamCoordinator {
     const totalCands = t0Count + t1Count;
     if (totalCands === 0) return;
 
-    // Coalesce tiny fine-detail trickles (< 8 pages) while HTTP requests are already in flight:
-    // avoids burning 38ms 4G RTTs and poor 1-page zstd ratios; flushes immediately on completion!
+    // Coalesce tiny fine-detail trickles (< 8 pages) ONLY when >= 4 sockets are busy on high-RTT links:
+    // avoids burning 38ms 4G RTTs mid-wave while NEVER stranding a tail trickle behind 1 slow socket!
     if (
       this.transportMode !== 'range' &&
-      this.activeNetBatches > 0 &&
+      !this.fastLinkDetected &&
+      this.activeNetBatches >= 4 &&
       totalCands < 8 &&
       t0Count === 0
     ) {
@@ -198,15 +256,15 @@ export class MultiAssetStreamCoordinator {
     if (t1Count > 1) t1Keys.subarray(0, t1Count).sort();
 
     let cursor = 0;
-    const initialFreeSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
     const entryMap = this.batchEntryMap;
     const activeMembers = this.batchActiveMembers;
+    const hasCoarse = t0Count >= 8;
     while (
       this.activeNetBatches <
         (this.transportMode !== 'range' &&
-        this.completedWaveBatches >= 2 &&
-        totalCands - cursor > 160
-          ? this.maxConcurrentBatches + 2
+        ((this.fastLinkDetected && totalCands - cursor > 48) ||
+          (!this.fastLinkDetected && this.completedWaveBatches >= 2 && totalCands - cursor > 160))
+          ? maxNetPipe
           : this.maxConcurrentBatches) &&
       this.activeBatches.size < maxTotalActive &&
       cursor < totalCands
@@ -234,45 +292,40 @@ export class MultiAssetStreamCoordinator {
       if (this.activeBatches.size === 0) {
         this.completedWaveBatches = 0;
       }
+      // Send a single 16-page coarse silhouette/Hi-Z pilot ONLY when coarse pages (lod >= 3) are missing;
+      // on warm teleports where the coarse pyramid is already resident, balance ALL 6 sockets evenly on Wave 1!
       const isPilot =
+        hasCoarse &&
         this.activeBatches.size === 0 &&
-        rem > this.pilotBatchPages;
-      const isRamp =
-        !this.fastLinkDetected &&
-        this.activeBatches.size === 1 &&
-        rem > this.rampBatchPages;
-      const isRamp2 =
-        !this.fastLinkDetected &&
-        this.activeBatches.size === 2 &&
-        this.completedWaveBatches === 0 &&
-        rem > this.ramp2BatchPages;
-      // Progressive slow-start on Wave 1 (14 -> 28 -> 48 -> 72) for instant early pop-in PSNR & Hi-Z refinement,
-      // then ramp to 144-page bulk SoA batches on deep Wave 2+ queues (or immediately on fast low-RTT links!),
-      // while exact N-way byte-balance eliminates straggler tail waves across all 6 parallel connections!
-      const bulkCap =
-        (this.fastLinkDetected && rem > 160) || (this.completedWaveBatches >= 2 && rem > 360)
-          ? this.bulkMaxPagesPerBatch
-          : this.maxPagesPerBatch;
+        rem > 64;
+
       const limit = isPilot
         ? this.pilotBatchPages
-        : isRamp
-        ? this.rampBatchPages
-        : isRamp2
-        ? this.ramp2BatchPages
-        : bulkCap;
+        : this.fastLinkDetected
+        ? rem > 360
+          ? 52
+          : 40
+        : this.completedWaveBatches === 0
+        ? rem > 900
+          ? 112
+          : 76
+        : rem > 800
+        ? this.bulkMaxPagesPerBatch
+        : rem > 360
+        ? this.maxPagesPerBatch
+        : 64;
 
-      // Exact N-way byte-balanced parallel scheduling:
-      // - Parallel wave launch divides by remaining free slots (6..1) so 100% of the wave finishes in sync.
-      // - Staggered single-socket reopenings divide by 3.5 (exact expected capacity of 1 fresh socket + 5 half-done
-      //   sockets -> eliminates the Zeno (5/6)^6 extra serial tail wave!)
-      const useByteBalance = !isPilot && !isRamp && !isRamp2;
-      const remSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
-      const divisor = initialFreeSlots >= 2 && this.activeNetBatches < this.maxConcurrentBatches
-        ? remSlots
-        : this.maxConcurrentBatches;
-      const targetBytes = useByteBalance
-        ? Math.max(360 * 1024, Math.ceil(remBytes / divisor))
+      // Exact water-filling over all 6 sockets' estimated completion times (reduces to remBytes/freeSlots on
+      // fresh parallel wave launches and eliminates Zeno/Wave-6 tiny tails when sockets reopen staggered!)
+      const now = performance.now();
+      const rttMs = this.fastLinkDetected ? 4 : 40;
+      const rateBPerMs = this.fastLinkDetected ? Math.max(this.estRawBytesPerMs, 24000) : this.estRawBytesPerMs;
+      const minBatchBytes = this.fastLinkDetected ? 96 * 1024 : 160 * 1024;
+      const minBatchPages = this.fastLinkDetected ? 10 : 16;
+      const wfBytes = !isPilot
+        ? this.computeWaterFillTargetBytes(now, remBytes, rttMs, rateBPerMs)
         : 0x7fffffff;
+      const targetBytes = !isPilot ? Math.max(minBatchBytes, wfBytes) : 0x7fffffff;
 
       activeMembers.length = 0;
       let count = 0;
@@ -293,7 +346,7 @@ export class MultiAssetStreamCoordinator {
         }
         const member = mList[mIdx];
         const pBytes = member.streaming.pageByteSizeArr[pid];
-        if (count >= 24 && batchBytes + pBytes > targetBytes) {
+        if (count >= minBatchPages && batchBytes + pBytes > targetBytes) {
           break;
         }
         cursor++;
@@ -318,7 +371,7 @@ export class MultiAssetStreamCoordinator {
         items.push(it);
       }
       activeMembers.length = 0;
-      this.dispatchMultiBatch(items);
+      this.dispatchMultiBatch(items, batchBytes, now + rttMs + batchBytes / rateBPerMs);
     }
   }
 
@@ -330,7 +383,9 @@ export class MultiAssetStreamCoordinator {
   }
 
   private async dispatchMultiBatch(
-    items: Array<{ member: CoordinatedMember; pageIds: number[] }>
+    items: Array<{ member: CoordinatedMember; pageIds: number[] }>,
+    rawBytes: number,
+    estEndAt: number
   ): Promise<void> {
     const batchId = this.nextBatchId++;
     const controller = new AbortController();
@@ -341,6 +396,8 @@ export class MultiAssetStreamCoordinator {
       items,
       controller,
       startedAt: performance.now(),
+      estEndAt,
+      rawBytes,
       pageCount,
       networkActive: true,
     };
@@ -367,10 +424,16 @@ export class MultiAssetStreamCoordinator {
           controller.signal,
           () => {
             const fetchDurMs = performance.now() - batch.startedAt;
-            if (batch.pageCount >= 10 && fetchDurMs < 24) {
+            if (batch.pageCount >= 10 && fetchDurMs < 24 + batch.pageCount * 0.35) {
               this.fastLinkDetected = true;
-            } else if (fetchDurMs > 55) {
+            } else if (fetchDurMs > 34 + batch.pageCount * 0.65) {
               this.fastLinkDetected = false;
+            }
+            const rttEst = this.fastLinkDetected ? 4 : 40;
+            if (batch.rawBytes >= 64 * 1024 && fetchDurMs > rttEst + 4) {
+              const sample = Math.max(400, Math.min(500000, batch.rawBytes / (fetchDurMs - rttEst)));
+              const alpha = this.completedWaveBatches < 4 ? 0.5 : 0.35;
+              this.estRawBytesPerMs = this.estRawBytesPerMs * (1 - alpha) + sample * alpha;
             }
             this.completedWaveBatches++;
             this.releaseNetworkSlot(batch);

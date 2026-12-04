@@ -48,7 +48,7 @@ const scEbU = new Uint8Array(512);
 const scEbV = new Uint8Array(512);
 const scEbPrev = new Int16Array(512);
 const scEbNext = new Int16Array(512);
-const scHeOpp = new Int16Array(65536);
+const scHeOpp = new Int16Array(65536).fill(-1);
 const scIsBnd = new Uint8Array(256);
 const scParCnt = new Uint8Array(256);
 const scParA = new Uint8Array(256 * 4);
@@ -291,7 +291,6 @@ function vmz7BuildTopology(nv: number, nt: number): void {
   const adjV = scAdjV;
   const nt3 = nt * 3;
 
-  heOpp.fill(-1, 0, nv * nv);
   for (let t3 = 0; t3 < nt3; t3 += 3) {
     const a = idxArr[t3];
     const b = idxArr[t3 + 1];
@@ -349,6 +348,12 @@ function vmz7BuildTopology(nv: number, nt: number): void {
     }
     if (c0 < a) { const cnt = adjCnt[a]; if (cnt < 8) { adjCnt[a] = cnt + 1; adjV[(a << 3) + cnt] = c0; } }
     else if (a < c0) { const cnt = adjCnt[c0]; if (cnt < 8) { adjCnt[c0] = cnt + 1; adjV[(c0 << 3) + cnt] = a; } }
+  }
+  for (let t3 = 0; t3 < nt3; t3 += 3) {
+    const a = idxArr[t3], b = idxArr[t3 + 1], c0 = idxArr[t3 + 2];
+    heOpp[a * nv + b] = -1;
+    heOpp[b * nv + c0] = -1;
+    heOpp[c0 * nv + a] = -1;
   }
 }
 
@@ -1357,13 +1362,8 @@ function v8FindOrInsertSeamVert(x: number, y: number, z: number): number {
   v8SvGx[id] = x;
   v8SvGy[id] = y;
   v8SvGz[id] = z;
-  v8SvCav[id] = 0;
   v8SvHasAttr[id] = 0;
-  v8SvNx[id] = 0;
-  v8SvNy[id] = 0;
   v8SvHasNor[id] = 0;
-  v8SvU[id] = 0;
-  v8SvV[id] = 0;
   v8SvGeoCnt[id] = 0;
   v8SvGeoX[id] = 0;
   v8SvGeoY[id] = 0;
@@ -1391,7 +1391,6 @@ function vmz8BuildTopology(nv: number, nt: number): void {
   const beV = v8BndEdgeV;
   const nt3 = nt * 3;
 
-  heOpp.fill(-1, 0, nv * nv);
   for (let t3 = 0; t3 < nt3; t3 += 3) {
     const a = idxArr[t3], b = idxArr[t3 + 1], c0 = idxArr[t3 + 2];
     const ab = a * nv + b, bc = b * nv + c0, ca = c0 * nv + a;
@@ -1450,6 +1449,12 @@ function vmz8BuildTopology(nv: number, nt: number): void {
     }
     if (c0 < a) { const cnt = adjCnt[a]; if (cnt < 8) { adjCnt[a] = cnt + 1; adjV[(a << 3) + cnt] = c0; } }
     else if (a < c0) { const cnt = adjCnt[c0]; if (cnt < 8) { adjCnt[c0] = cnt + 1; adjV[(c0 << 3) + cnt] = a; } }
+  }
+  for (let t3 = 0; t3 < nt3; t3 += 3) {
+    const a = idxArr[t3], b = idxArr[t3 + 1], c0 = idxArr[t3 + 2];
+    heOpp[a * nv + b] = -1;
+    heOpp[b * nv + c0] = -1;
+    heOpp[c0 * nv + a] = -1;
   }
   v8BndEdgeCnt = ec;
 }
@@ -1570,7 +1575,7 @@ function vmz8Pass1NoUv(
     let zipped = false;
     let hitSid = -1;
 
-    if (hasPriorSeams && bnd !== 0 && (bfCnt[i] > 0 || btCnt[i] > 0)) {
+    if (hasPriorSeams && (bfCnt[i] | btCnt[i]) !== 0) {
       const cCnt = vmz8GatherZipCands(i);
       if (cCnt > 0) {
         const z = zipBytes[zipPos++];
@@ -1626,11 +1631,17 @@ function vmz8Pass1NoUv(
         const nzT = e1x * e2y - e1y * e2x;
         const ax = nxT < 0 ? -nxT : nxT, ay = nyT < 0 ? -nyT : nyT, az = nzT < 0 ? -nzT : nzT;
         if (az >= ax && az >= ay && az > 0) {
-          dx = ldx; dy = ldy; dz = ldz + (((-3 * (nxT * dx + nyT * dy)) / (4 * nzT)) | 0);
+          dx = ldx; dy = ldy;
+          const num = nxT * dx + nyT * dy;
+          dz = num !== 0 ? ldz + (((-3 * num) / (4 * nzT)) | 0) : ldz;
         } else if (ay >= ax && ay > 0) {
-          dx = ldx; dz = ldz; dy = ldy + (((-3 * (nxT * dx + nzT * dz)) / (4 * nyT)) | 0);
+          dx = ldx; dz = ldz;
+          const num = nxT * dx + nzT * dz;
+          dy = num !== 0 ? ldy + (((-3 * num) / (4 * nyT)) | 0) : ldy;
         } else if (ax > 0) {
-          dy = ldy; dz = ldz; dx = ldx + (((-3 * (nyT * dy + nzT * dz)) / (4 * nxT)) | 0);
+          dy = ldy; dz = ldz;
+          const num = nyT * dy + nzT * dz;
+          dx = num !== 0 ? ldx + (((-3 * num) / (4 * nxT)) | 0) : ldx;
         } else {
           dx = ldx; dy = ldy; dz = ldz;
         }
@@ -1770,8 +1781,10 @@ function vmz8Pass1Uv(
     let gx = 0, gy = 0, gz = 0;
     let zipped = false;
     let hitSid = -1;
+    let e1x = 0, e1y = 0, e1z = 0, e2x = 0, e2y = 0, e2z = 0;
+    let hasEdges = false;
 
-    if (hasPriorSeams && bnd !== 0 && (bfCnt[i] > 0 || btCnt[i] > 0)) {
+    if (hasPriorSeams && (bfCnt[i] | btCnt[i]) !== 0) {
       const cCnt = vmz8GatherZipCands(i);
       if (cCnt > 0) {
         const z = zipBytes[zipPos++];
@@ -1787,21 +1800,24 @@ function vmz8Pass1Uv(
       let px = prevClX0, py = prevClY0, pz = prevClZ0;
       let dx: number, dy: number, dz: number;
       if (nPar > 0) {
+        const gAx = gxArr[refA], gAy = gyArr[refA], gAz = gzArr[refA];
+        const gBx = gxArr[refB], gBy = gyArr[refB], gBz = gzArr[refB];
+        const gCx = gxArr[refC], gCy = gyArr[refC], gCz = gzArr[refC];
         if (nPar === 1) {
-          px = gxArr[refA] + gxArr[refB] - gxArr[refC];
-          py = gyArr[refA] + gyArr[refB] - gyArr[refC];
-          pz = gzArr[refA] + gzArr[refB] - gzArr[refC];
+          px = gAx + gBx - gCx;
+          py = gAy + gBy - gCy;
+          pz = gAz + gBz - gCz;
         } else if (nPar === 2) {
           const a1 = parA[basePar + 1], b1 = parB[basePar + 1], c1 = parC[basePar + 1];
-          const sx2 = gxArr[refA] + gxArr[refB] - gxArr[refC] + gxArr[a1] + gxArr[b1] - gxArr[c1];
-          const sy2 = gyArr[refA] + gyArr[refB] - gyArr[refC] + gyArr[a1] + gyArr[b1] - gyArr[c1];
-          const sz2 = gzArr[refA] + gzArr[refB] - gzArr[refC] + gzArr[a1] + gzArr[b1] - gzArr[c1];
+          const sx2 = gAx + gBx - gCx + gxArr[a1] + gxArr[b1] - gxArr[c1];
+          const sy2 = gAy + gBy - gCy + gyArr[a1] + gyArr[b1] - gyArr[c1];
+          const sz2 = gAz + gBz - gCz + gzArr[a1] + gzArr[b1] - gzArr[c1];
           px = sx2 >= 0 ? (sx2 + 1) >> 1 : -((1 - sx2) >> 1);
           py = sy2 >= 0 ? (sy2 + 1) >> 1 : -((1 - sy2) >> 1);
           pz = sz2 >= 0 ? (sz2 + 1) >> 1 : -((1 - sz2) >> 1);
         } else {
-          let sumX = 0, sumY = 0, sumZ = 0;
-          for (let k = 0; k < nPar; k++) {
+          let sumX = gAx + gBx - gCx, sumY = gAy + gBy - gCy, sumZ = gAz + gBz - gCz;
+          for (let k = 1; k < nPar; k++) {
             const a = parA[basePar + k], b = parB[basePar + k], c0 = parC[basePar + k];
             sumX += gxArr[a] + gxArr[b] - gxArr[c0];
             sumY += gyArr[a] + gyArr[b] - gyArr[c0];
@@ -1818,18 +1834,25 @@ function vmz8Pass1Uv(
         s = dzPBytes[dzPPos++]; u = s < 192 ? s : vmz7ReadExp192Slow(s);
         const ldz = (u >>> 1) ^ -(u & 1);
 
-        const e1x = gxArr[refA] - gxArr[refC], e1y = gyArr[refA] - gyArr[refC], e1z = gzArr[refA] - gzArr[refC];
-        const e2x = gxArr[refB] - gxArr[refC], e2y = gyArr[refB] - gyArr[refC], e2z = gzArr[refB] - gzArr[refC];
+        e1x = gAx - gCx; e1y = gAy - gCy; e1z = gAz - gCz;
+        e2x = gBx - gCx; e2y = gBy - gCy; e2z = gBz - gCz;
+        hasEdges = true;
         const nxT = e1y * e2z - e1z * e2y;
         const nyT = e1z * e2x - e1x * e2z;
         const nzT = e1x * e2y - e1y * e2x;
         const ax = nxT < 0 ? -nxT : nxT, ay = nyT < 0 ? -nyT : nyT, az = nzT < 0 ? -nzT : nzT;
         if (az >= ax && az >= ay && az > 0) {
-          dx = ldx; dy = ldy; dz = ldz + (((-3 * (nxT * dx + nyT * dy)) / (4 * nzT)) | 0);
+          dx = ldx; dy = ldy;
+          const num = nxT * dx + nyT * dy;
+          dz = num !== 0 ? ldz + (((-3 * num) / (4 * nzT)) | 0) : ldz;
         } else if (ay >= ax && ay > 0) {
-          dx = ldx; dz = ldz; dy = ldy + (((-3 * (nxT * dx + nzT * dz)) / (4 * nyT)) | 0);
+          dx = ldx; dz = ldz;
+          const num = nxT * dx + nzT * dz;
+          dy = num !== 0 ? ldy + (((-3 * num) / (4 * nyT)) | 0) : ldy;
         } else if (ax > 0) {
-          dy = ldy; dz = ldz; dx = ldx + (((-3 * (nyT * dy + nzT * dz)) / (4 * nxT)) | 0);
+          dy = ldy; dz = ldz;
+          const num = nyT * dy + nzT * dz;
+          dx = num !== 0 ? ldx + (((-3 * num) / (4 * nxT)) | 0) : ldx;
         } else {
           dx = ldx; dy = ldy; dz = ldz;
         }
@@ -1878,39 +1901,16 @@ function vmz8Pass1Uv(
     } else {
       let pu = prevClU0, pv = prevClV0;
       if (nPar > 0) {
-        if (nPar === 1) {
-          pu = u16Arr[refA] + u16Arr[refB] - u16Arr[refC];
-          pv = v16Arr[refA] + v16Arr[refB] - v16Arr[refC];
-        } else if (nPar === 2) {
-          const a1 = parA[basePar + 1], b1 = parB[basePar + 1], c1 = parC[basePar + 1];
-          const su2 = u16Arr[refA] + u16Arr[refB] - u16Arr[refC] + u16Arr[a1] + u16Arr[b1] - u16Arr[c1];
-          const sv2 = v16Arr[refA] + v16Arr[refB] - v16Arr[refC] + v16Arr[a1] + v16Arr[b1] - v16Arr[c1];
-          pu = su2 >= 0 ? (su2 + 1) >> 1 : -((1 - su2) >> 1);
-          pv = sv2 >= 0 ? (sv2 + 1) >> 1 : -((1 - sv2) >> 1);
-        } else {
-          let sumU = 0, sumV = 0;
-          for (let k = 0; k < nPar; k++) {
-            const a = parA[basePar + k], b = parB[basePar + k], c0 = parC[basePar + k];
-            sumU += u16Arr[a] + u16Arr[b] - u16Arr[c0];
-            sumV += v16Arr[a] + v16Arr[b] - v16Arr[c0];
-          }
-          pu = roundDivExact(sumU, nPar);
-          pv = roundDivExact(sumV, nPar);
+        if (!hasEdges) {
+          e1x = gxArr[refA] - gxArr[refC]; e1y = gyArr[refA] - gyArr[refC]; e1z = gzArr[refA] - gzArr[refC];
+          e2x = gxArr[refB] - gxArr[refC]; e2y = gyArr[refB] - gyArr[refC]; e2z = gzArr[refB] - gzArr[refC];
         }
-        const e1x = gxArr[refA] - gxArr[refC], e1y = gyArr[refA] - gyArr[refC], e1z = gzArr[refA] - gzArr[refC];
-        const e2x = gxArr[refB] - gxArr[refC], e2y = gyArr[refB] - gyArr[refC], e2z = gzArr[refB] - gzArr[refC];
         const dpx = gx - gxArr[refC], dpy = gy - gyArr[refC], dpz = gz - gzArr[refC];
-        let maxC = e1x < 0 ? -e1x : e1x;
-        let t = e1y < 0 ? -e1y : e1y; if (t > maxC) maxC = t;
-        t = e1z < 0 ? -e1z : e1z; if (t > maxC) maxC = t;
-        t = e2x < 0 ? -e2x : e2x; if (t > maxC) maxC = t;
-        t = e2y < 0 ? -e2y : e2y; if (t > maxC) maxC = t;
-        t = e2z < 0 ? -e2z : e2z; if (t > maxC) maxC = t;
-        t = dpx < 0 ? -dpx : dpx; if (t > maxC) maxC = t;
-        t = dpy < 0 ? -dpy : dpy; if (t > maxC) maxC = t;
-        t = dpz < 0 ? -dpz : dpz; if (t > maxC) maxC = t;
-        let sh = 0;
-        while (maxC > 255) { maxC >>= 1; sh++; }
+        const m =
+          (e1x < 0 ? -e1x : e1x) | (e1y < 0 ? -e1y : e1y) | (e1z < 0 ? -e1z : e1z) |
+          (e2x < 0 ? -e2x : e2x) | (e2y < 0 ? -e2y : e2y) | (e2z < 0 ? -e2z : e2z) |
+          (dpx < 0 ? -dpx : dpx) | (dpy < 0 ? -dpy : dpy) | (dpz < 0 ? -dpz : dpz);
+        const sh = m > 255 ? 24 - Math.clz32(m) : 0;
         const a1x = e1x >> sh, a1y = e1y >> sh, a1z = e1z >> sh;
         const a2x = e2x >> sh, a2y = e2y >> sh, a2z = e2z >> sh;
         const bpx = dpx >> sh, bpy = dpy >> sh, bpz = dpz >> sh;
@@ -1918,18 +1918,44 @@ function vmz8Pass1Uv(
         const d12 = a1x * a2x + a1y * a2y + a1z * a2z;
         const d22 = a2x * a2x + a2y * a2y + a2z * a2z;
         const det = d11 * d22 - d12 * d12;
+        let baryOk = false;
         if (det > 0) {
           const r1 = bpx * a1x + bpy * a1y + bpz * a1z;
           const r2 = bpx * a2x + bpy * a2y + bpz * a2z;
           const alQ = (((r1 * d22 - r2 * d12) * 256) / det) | 0;
           const beQ2 = (((d11 * r2 - d12 * r1) * 256) / det) | 0;
           if (alQ > -1024 && alQ < 1024 && beQ2 > -1024 && beQ2 < 1024) {
-            const duA = ((u16Arr[refA] - u16Arr[refC] + 32768) & 0xffff) - 32768;
-            const duB = ((u16Arr[refB] - u16Arr[refC] + 32768) & 0xffff) - 32768;
-            const dvA = ((v16Arr[refA] - v16Arr[refC] + 32768) & 0xffff) - 32768;
-            const dvB = ((v16Arr[refB] - v16Arr[refC] + 32768) & 0xffff) - 32768;
-            pu = (u16Arr[refC] + (((alQ * duA + beQ2 * duB) / 256) | 0)) & 0xffff;
-            pv = (v16Arr[refC] + (((alQ * dvA + beQ2 * dvB) / 256) | 0)) & 0xffff;
+            const uC = u16Arr[refC], vC = v16Arr[refC];
+            const duA = ((u16Arr[refA] - uC + 32768) & 0xffff) - 32768;
+            const duB = ((u16Arr[refB] - uC + 32768) & 0xffff) - 32768;
+            const dvA = ((v16Arr[refA] - vC + 32768) & 0xffff) - 32768;
+            const dvB = ((v16Arr[refB] - vC + 32768) & 0xffff) - 32768;
+            const su = alQ * duA + beQ2 * duB;
+            const sv = alQ * dvA + beQ2 * dvB;
+            pu = (uC + (su >= 0 ? su >> 8 : -((-su) >> 8))) & 0xffff;
+            pv = (vC + (sv >= 0 ? sv >> 8 : -((-sv) >> 8))) & 0xffff;
+            baryOk = true;
+          }
+        }
+        if (!baryOk) {
+          if (nPar === 1) {
+            pu = u16Arr[refA] + u16Arr[refB] - u16Arr[refC];
+            pv = v16Arr[refA] + v16Arr[refB] - v16Arr[refC];
+          } else if (nPar === 2) {
+            const a1 = parA[basePar + 1], b1 = parB[basePar + 1], c1 = parC[basePar + 1];
+            const su2 = u16Arr[refA] + u16Arr[refB] - u16Arr[refC] + u16Arr[a1] + u16Arr[b1] - u16Arr[c1];
+            const sv2 = v16Arr[refA] + v16Arr[refB] - v16Arr[refC] + v16Arr[a1] + v16Arr[b1] - v16Arr[c1];
+            pu = su2 >= 0 ? (su2 + 1) >> 1 : -((1 - su2) >> 1);
+            pv = sv2 >= 0 ? (sv2 + 1) >> 1 : -((1 - sv2) >> 1);
+          } else {
+            let sumU = 0, sumV = 0;
+            for (let k = 0; k < nPar; k++) {
+              const a = parA[basePar + k], b = parB[basePar + k], c0 = parC[basePar + k];
+              sumU += u16Arr[a] + u16Arr[b] - u16Arr[c0];
+              sumV += v16Arr[a] + v16Arr[b] - v16Arr[c0];
+            }
+            pu = roundDivExact(sumU, nPar);
+            pv = roundDivExact(sumV, nPar);
           }
         }
       } else {
@@ -2001,29 +2027,23 @@ function vmz8Pass2PackNoUv(
   let nxBndPos = stNxBndPos, nyBndPos = stNyBndPos;
   let wPos = wStart, wAcc = 0, wBits = 0;
   const bxMask = (1 << bx) - 1, byMask = (1 << by) - 1, bzMask = (1 << bz) - 1;
+  const bxy = bx + by, bxyz = bxy + bz;
+  const fusePos = bxyz <= 31;
   const idxMask = (1 << idxBits) - 1, dMask = (1 << triDeltaBits) - 1;
 
   for (let i = 0; i < nv; i++) {
     const vi = vOff + i;
     let nx: number, ny: number;
-    if (isBnd[vi] === 0) {
-      let gnx = gnxArr[vi], gny = gnyArr[vi], gnz = gnzArr[vi];
-      const nLen = Math.sqrt(gnx * gnx + gny * gny + gnz * gnz);
-      if (nLen > 1e-12) { gnx /= nLen; gny /= nLen; gnz /= nLen; }
-      else { gnx = 0; gny = 1; gnz = 0; }
-      const l1 = Math.abs(gnx) + Math.abs(gny) + Math.abs(gnz);
-      let ox = l1 > 1e-12 ? gnx / l1 : 0, oy = l1 > 1e-12 ? gny / l1 : 0;
-      if (gnz < 0) { const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1); oy = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1); ox = tx; }
-      let ix = Math.floor(ox * 127 + 0.5); if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
-      let iy = Math.floor(oy * 127 + 0.5); if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
-      const sNx = nxIntBytes[nxIntPos++], sNy = nyIntBytes[nyIntPos++];
-      const dnx = (sNx >>> 1) ^ -(sNx & 1), dny = (sNy >>> 1) ^ -(sNy & 1);
-      dnxArr[i] = dnx; dnyArr[i] = dny;
-      nx = (((ix + 128) & 0xff) + dnx) & 0xff;
-      ny = (((iy + 128) & 0xff) + dny) & 0xff;
+    const bnd = isBnd[vi];
+    let needOct = true;
+    let gnx = 0, gny = 0, gnz = 0;
+    let sid = -1;
+    if (bnd === 0) {
+      gnx = gnxArr[vi]; gny = gnyArr[vi]; gnz = gnzArr[vi];
     } else {
-      const sid = seamId[vi];
+      sid = seamId[vi];
       if (svHasNor[sid] !== 0) {
+        needOct = false;
         if (seamNorBytes[snPos++] === 0) {
           nx = svNx[sid]; ny = svNy[sid];
         } else {
@@ -2033,58 +2053,68 @@ function vmz8Pass2PackNoUv(
         }
         dnxArr[i] = 0; dnyArr[i] = 0;
       } else {
-        let gnx = svGeoX[sid], gny = svGeoY[sid], gnz = svGeoZ[sid];
-        const nLen = Math.sqrt(gnx * gnx + gny * gny + gnz * gnz);
-        if (nLen > 1e-12) { gnx /= nLen; gny /= nLen; gnz /= nLen; }
-        else { gnx = 0; gny = 1; gnz = 0; }
-        const l1 = Math.abs(gnx) + Math.abs(gny) + Math.abs(gnz);
-        let ox = l1 > 1e-12 ? gnx / l1 : 0, oy = l1 > 1e-12 ? gny / l1 : 0;
-        if (gnz < 0) { const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1); oy = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1); ox = tx; }
-        let ix = Math.floor(ox * 127 + 0.5); if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
-        let iy = Math.floor(oy * 127 + 0.5); if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
-        let dnx: number, dny: number;
-        if (svGeoCnt[sid] >= 2) {
-          const sNx = nxIntBytes[nxIntPos++], sNy = nyIntBytes[nyIntPos++];
-          dnx = (sNx >>> 1) ^ -(sNx & 1);
-          dny = (sNy >>> 1) ^ -(sNy & 1);
-        } else {
-          let sxR = 0, syR = 0, kR = 0;
-          const kCnt = adjCnt[vi];
-          const base = vi << 3;
-          for (let k = 0; k < kCnt; k++) {
-            const u0 = adjV[base + k];
-            if (isBnd[vOff + u0] !== 0) { sxR += dnxArr[u0]; syR += dnyArr[u0]; kR++; }
-          }
-          const pRx = kR > 0 ? ((sxR / (kR << 1)) | 0) : 0;
-          const pRy = kR > 0 ? ((syR / (kR << 1)) | 0) : 0;
-          const sNx = nxBndBytes[nxBndPos++], sNy = nyBndBytes[nyBndPos++];
-          dnx = (pRx + ((sNx >>> 1) ^ -(sNx & 1))) & 0xff; if (dnx >= 128) dnx -= 256;
-          dny = (pRy + ((sNy >>> 1) ^ -(sNy & 1))) & 0xff; if (dny >= 128) dny -= 256;
-        }
-        dnxArr[i] = dnx; dnyArr[i] = dny;
-        nx = (((ix + 128) & 0xff) + dnx) & 0xff;
-        ny = (((iy + 128) & 0xff) + dny) & 0xff;
-        svNx[sid] = nx; svNy[sid] = ny; svHasNor[sid] = 1;
+        gnx = svGeoX[sid]; gny = svGeoY[sid]; gnz = svGeoZ[sid];
       }
     }
+    if (needOct) {
+      const nLen = Math.sqrt(gnx * gnx + gny * gny + gnz * gnz);
+      if (nLen > 1e-12) { gnx /= nLen; gny /= nLen; gnz /= nLen; }
+      else { gnx = 0; gny = 1; gnz = 0; }
+      const l1 = Math.abs(gnx) + Math.abs(gny) + Math.abs(gnz);
+      let ox = l1 > 1e-12 ? gnx / l1 : 0, oy = l1 > 1e-12 ? gny / l1 : 0;
+      if (gnz < 0) { const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1); oy = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1); ox = tx; }
+      let ix = Math.floor(ox * 127 + 0.5); if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
+      let iy = Math.floor(oy * 127 + 0.5); if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
+      let dnx: number, dny: number;
+      if (bnd === 0 || svGeoCnt[sid] >= 2) {
+        const sNx = nxIntBytes[nxIntPos++], sNy = nyIntBytes[nyIntPos++];
+        dnx = (sNx >>> 1) ^ -(sNx & 1);
+        dny = (sNy >>> 1) ^ -(sNy & 1);
+      } else {
+        let sxR = 0, syR = 0, kR = 0;
+        const kCnt = adjCnt[vi];
+        const base = vi << 3;
+        for (let k = 0; k < kCnt; k++) {
+          const u0 = adjV[base + k];
+          if (isBnd[vOff + u0] !== 0) { sxR += dnxArr[u0]; syR += dnyArr[u0]; kR++; }
+        }
+        const pRx = kR > 0 ? ((sxR / (kR << 1)) | 0) : 0;
+        const pRy = kR > 0 ? ((syR / (kR << 1)) | 0) : 0;
+        const sNx = nxBndBytes[nxBndPos++], sNy = nyBndBytes[nyBndPos++];
+        dnx = (pRx + ((sNx >>> 1) ^ -(sNx & 1))) & 0xff; if (dnx >= 128) dnx -= 256;
+        dny = (pRy + ((sNy >>> 1) ^ -(sNy & 1))) & 0xff; if (dny >= 128) dny -= 256;
+      }
+      dnxArr[i] = dnx; dnyArr[i] = dny;
+      nx = (((ix + 128) & 0xff) + dnx) & 0xff;
+      ny = (((iy + 128) & 0xff) + dny) & 0xff;
+      if (bnd !== 0) { svNx[sid] = nx; svNy[sid] = ny; svHasNor[sid] = 1; }
+    }
 
-    if (bx > 0) {
-      const v = (gxArr[vi] - minX) & bxMask;
-      wAcc |= v << wBits; wBits += bx;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bx - wBits)) : 0; }
-    }
-    if (by > 0) {
-      const v = (gyArr[vi] - minY) & byMask;
-      wAcc |= v << wBits; wBits += by;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (by - wBits)) : 0; }
-    }
-    if (bz > 0) {
-      const v = (gzArr[vi] - minZ) & bzMask;
-      wAcc |= v << wBits; wBits += bz;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bz - wBits)) : 0; }
+    if (fusePos) {
+      if (bxyz > 0) {
+        const v = ((gxArr[vi] - minX) & bxMask) | (((gyArr[vi] - minY) & byMask) << bx) | (((gzArr[vi] - minZ) & bzMask) << bxy);
+        wAcc |= v << wBits; wBits += bxyz;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bxyz - wBits)) : 0; }
+      }
+    } else {
+      if (bx > 0) {
+        const v = (gxArr[vi] - minX) & bxMask;
+        wAcc |= v << wBits; wBits += bx;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bx - wBits)) : 0; }
+      }
+      if (by > 0) {
+        const v = (gyArr[vi] - minY) & byMask;
+        wAcc |= v << wBits; wBits += by;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (by - wBits)) : 0; }
+      }
+      if (bz > 0) {
+        const v = (gzArr[vi] - minZ) & bzMask;
+        wAcc |= v << wBits; wBits += bz;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bz - wBits)) : 0; }
+      }
     }
     {
-      const v = nx | (ny << 8) | ((cavArr[vi] & 0x3f) << 16);
+      const v = nx! | (ny! << 8) | ((cavArr[vi] & 0x3f) << 16);
       wAcc |= v << wBits; wBits += 22;
       if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (22 - wBits)) : 0; }
     }
@@ -2146,29 +2176,25 @@ function vmz8Pass2PackUv(
   let wPos = wStart, wAcc = 0, wBits = 0;
   const bxMask = (1 << bx) - 1, byMask = (1 << by) - 1, bzMask = (1 << bz) - 1;
   const buMask = (1 << bu) - 1, bvMask = (1 << bv) - 1;
+  const bxy = bx + by, bxyz = bxy + bz;
+  const fusePos = bxyz <= 31;
+  const buv = bu + bv;
+  const fuseUv = buv <= 31;
   const idxMask = (1 << idxBits) - 1, dMask = (1 << triDeltaBits) - 1;
 
   for (let i = 0; i < nv; i++) {
     const vi = vOff + i;
     let nx: number, ny: number;
-    if (isBnd[vi] === 0) {
-      let gnx = gnxArr[vi], gny = gnyArr[vi], gnz = gnzArr[vi];
-      const nLen = Math.sqrt(gnx * gnx + gny * gny + gnz * gnz);
-      if (nLen > 1e-12) { gnx /= nLen; gny /= nLen; gnz /= nLen; }
-      else { gnx = 0; gny = 1; gnz = 0; }
-      const l1 = Math.abs(gnx) + Math.abs(gny) + Math.abs(gnz);
-      let ox = l1 > 1e-12 ? gnx / l1 : 0, oy = l1 > 1e-12 ? gny / l1 : 0;
-      if (gnz < 0) { const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1); oy = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1); ox = tx; }
-      let ix = Math.floor(ox * 127 + 0.5); if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
-      let iy = Math.floor(oy * 127 + 0.5); if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
-      const sNx = nxIntBytes[nxIntPos++], sNy = nyIntBytes[nyIntPos++];
-      const dnx = (sNx >>> 1) ^ -(sNx & 1), dny = (sNy >>> 1) ^ -(sNy & 1);
-      dnxArr[i] = dnx; dnyArr[i] = dny;
-      nx = (((ix + 128) & 0xff) + dnx) & 0xff;
-      ny = (((iy + 128) & 0xff) + dny) & 0xff;
+    const bnd = isBnd[vi];
+    let needOct = true;
+    let gnx = 0, gny = 0, gnz = 0;
+    let sid = -1;
+    if (bnd === 0) {
+      gnx = gnxArr[vi]; gny = gnyArr[vi]; gnz = gnzArr[vi];
     } else {
-      const sid = seamId[vi];
+      sid = seamId[vi];
       if (svHasNor[sid] !== 0) {
+        needOct = false;
         if (seamNorBytes[snPos++] === 0) {
           nx = svNx[sid]; ny = svNy[sid];
         } else {
@@ -2178,70 +2204,88 @@ function vmz8Pass2PackUv(
         }
         dnxArr[i] = 0; dnyArr[i] = 0;
       } else {
-        let gnx = svGeoX[sid], gny = svGeoY[sid], gnz = svGeoZ[sid];
-        const nLen = Math.sqrt(gnx * gnx + gny * gny + gnz * gnz);
-        if (nLen > 1e-12) { gnx /= nLen; gny /= nLen; gnz /= nLen; }
-        else { gnx = 0; gny = 1; gnz = 0; }
-        const l1 = Math.abs(gnx) + Math.abs(gny) + Math.abs(gnz);
-        let ox = l1 > 1e-12 ? gnx / l1 : 0, oy = l1 > 1e-12 ? gny / l1 : 0;
-        if (gnz < 0) { const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1); oy = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1); ox = tx; }
-        let ix = Math.floor(ox * 127 + 0.5); if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
-        let iy = Math.floor(oy * 127 + 0.5); if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
-        let dnx: number, dny: number;
-        if (svGeoCnt[sid] >= 2) {
-          const sNx = nxIntBytes[nxIntPos++], sNy = nyIntBytes[nyIntPos++];
-          dnx = (sNx >>> 1) ^ -(sNx & 1);
-          dny = (sNy >>> 1) ^ -(sNy & 1);
-        } else {
-          let sxR = 0, syR = 0, kR = 0;
-          const kCnt = adjCnt[vi];
-          const base = vi << 3;
-          for (let k = 0; k < kCnt; k++) {
-            const u0 = adjV[base + k];
-            if (isBnd[vOff + u0] !== 0) { sxR += dnxArr[u0]; syR += dnyArr[u0]; kR++; }
-          }
-          const pRx = kR > 0 ? ((sxR / (kR << 1)) | 0) : 0;
-          const pRy = kR > 0 ? ((syR / (kR << 1)) | 0) : 0;
-          const sNx = nxBndBytes[nxBndPos++], sNy = nyBndBytes[nyBndPos++];
-          dnx = (pRx + ((sNx >>> 1) ^ -(sNx & 1))) & 0xff; if (dnx >= 128) dnx -= 256;
-          dny = (pRy + ((sNy >>> 1) ^ -(sNy & 1))) & 0xff; if (dny >= 128) dny -= 256;
-        }
-        dnxArr[i] = dnx; dnyArr[i] = dny;
-        nx = (((ix + 128) & 0xff) + dnx) & 0xff;
-        ny = (((iy + 128) & 0xff) + dny) & 0xff;
-        svNx[sid] = nx; svNy[sid] = ny; svHasNor[sid] = 1;
+        gnx = svGeoX[sid]; gny = svGeoY[sid]; gnz = svGeoZ[sid];
       }
     }
+    if (needOct) {
+      const nLen = Math.sqrt(gnx * gnx + gny * gny + gnz * gnz);
+      if (nLen > 1e-12) { gnx /= nLen; gny /= nLen; gnz /= nLen; }
+      else { gnx = 0; gny = 1; gnz = 0; }
+      const l1 = Math.abs(gnx) + Math.abs(gny) + Math.abs(gnz);
+      let ox = l1 > 1e-12 ? gnx / l1 : 0, oy = l1 > 1e-12 ? gny / l1 : 0;
+      if (gnz < 0) { const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1); oy = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1); ox = tx; }
+      let ix = Math.floor(ox * 127 + 0.5); if (ix < -127) ix = -127; else if (ix > 127) ix = 127;
+      let iy = Math.floor(oy * 127 + 0.5); if (iy < -127) iy = -127; else if (iy > 127) iy = 127;
+      let dnx: number, dny: number;
+      if (bnd === 0 || svGeoCnt[sid] >= 2) {
+        const sNx = nxIntBytes[nxIntPos++], sNy = nyIntBytes[nyIntPos++];
+        dnx = (sNx >>> 1) ^ -(sNx & 1);
+        dny = (sNy >>> 1) ^ -(sNy & 1);
+      } else {
+        let sxR = 0, syR = 0, kR = 0;
+        const kCnt = adjCnt[vi];
+        const base = vi << 3;
+        for (let k = 0; k < kCnt; k++) {
+          const u0 = adjV[base + k];
+          if (isBnd[vOff + u0] !== 0) { sxR += dnxArr[u0]; syR += dnyArr[u0]; kR++; }
+        }
+        const pRx = kR > 0 ? ((sxR / (kR << 1)) | 0) : 0;
+        const pRy = kR > 0 ? ((syR / (kR << 1)) | 0) : 0;
+        const sNx = nxBndBytes[nxBndPos++], sNy = nyBndBytes[nyBndPos++];
+        dnx = (pRx + ((sNx >>> 1) ^ -(sNx & 1))) & 0xff; if (dnx >= 128) dnx -= 256;
+        dny = (pRy + ((sNy >>> 1) ^ -(sNy & 1))) & 0xff; if (dny >= 128) dny -= 256;
+      }
+      dnxArr[i] = dnx; dnyArr[i] = dny;
+      nx = (((ix + 128) & 0xff) + dnx) & 0xff;
+      ny = (((iy + 128) & 0xff) + dny) & 0xff;
+      if (bnd !== 0) { svNx[sid] = nx; svNy[sid] = ny; svHasNor[sid] = 1; }
+    }
 
-    if (bx > 0) {
-      const v = (gxArr[vi] - minX) & bxMask;
-      wAcc |= v << wBits; wBits += bx;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bx - wBits)) : 0; }
-    }
-    if (by > 0) {
-      const v = (gyArr[vi] - minY) & byMask;
-      wAcc |= v << wBits; wBits += by;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (by - wBits)) : 0; }
-    }
-    if (bz > 0) {
-      const v = (gzArr[vi] - minZ) & bzMask;
-      wAcc |= v << wBits; wBits += bz;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bz - wBits)) : 0; }
+    if (fusePos) {
+      if (bxyz > 0) {
+        const v = ((gxArr[vi] - minX) & bxMask) | (((gyArr[vi] - minY) & byMask) << bx) | (((gzArr[vi] - minZ) & bzMask) << bxy);
+        wAcc |= v << wBits; wBits += bxyz;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bxyz - wBits)) : 0; }
+      }
+    } else {
+      if (bx > 0) {
+        const v = (gxArr[vi] - minX) & bxMask;
+        wAcc |= v << wBits; wBits += bx;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bx - wBits)) : 0; }
+      }
+      if (by > 0) {
+        const v = (gyArr[vi] - minY) & byMask;
+        wAcc |= v << wBits; wBits += by;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (by - wBits)) : 0; }
+      }
+      if (bz > 0) {
+        const v = (gzArr[vi] - minZ) & bzMask;
+        wAcc |= v << wBits; wBits += bz;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bz - wBits)) : 0; }
+      }
     }
     {
-      const v = nx | (ny << 8);
+      const v = nx! | (ny! << 8);
       wAcc |= v << wBits; wBits += 16;
       if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (16 - wBits)) : 0; }
     }
-    if (bu > 0) {
-      const v = (u16Arr[vi] - minU) & buMask;
-      wAcc |= v << wBits; wBits += bu;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bu - wBits)) : 0; }
-    }
-    if (bv > 0) {
-      const v = (v16Arr[vi] - minV) & bvMask;
-      wAcc |= v << wBits; wBits += bv;
-      if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bv - wBits)) : 0; }
+    if (fuseUv) {
+      if (buv > 0) {
+        const v = ((u16Arr[vi] - minU) & buMask) | (((v16Arr[vi] - minV) & bvMask) << bu);
+        wAcc |= v << wBits; wBits += buv;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (buv - wBits)) : 0; }
+      }
+    } else {
+      if (bu > 0) {
+        const v = (u16Arr[vi] - minU) & buMask;
+        wAcc |= v << wBits; wBits += bu;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bu - wBits)) : 0; }
+      }
+      if (bv > 0) {
+        const v = (v16Arr[vi] - minV) & bvMask;
+        wAcc |= v << wBits; wBits += bv;
+        if (wBits >= 32) { outU32[wPos++] = wAcc >>> 0; wBits -= 32; wAcc = wBits > 0 ? (v >>> (bv - wBits)) : 0; }
+      }
     }
   }
 
@@ -2257,6 +2301,73 @@ function vmz8Pass2PackUv(
   stSeamNorPos = snPos;
   stNxIntPos = nxIntPos; stNyIntPos = nyIntPos;
   stNxBndPos = nxBndPos; stNyBndPos = nyBndPos;
+}
+
+function vmz8CommitClusterAndGeoN(
+  vOff: number,
+  tOff: number,
+  nv: number,
+  nt: number,
+  hasUvs: boolean,
+  sx: number,
+  sy: number,
+  sz: number
+): void {
+  const gnxA = v8Gnx, gnyA = v8Gny, gnzA = v8Gnz;
+  const gxA = v8Gx, gyA = v8Gy, gzA = v8Gz;
+  const bndA = v8IsBnd, sidA = v8SeamId, adjCA = v8AdjCnt, adjVA = v8AdjV;
+  for (let i = 0; i < nv; i++) {
+    const vi = vOff + i;
+    gxA[vi] = scGx[i]; gyA[vi] = scGy[i]; gzA[vi] = scGz[i];
+    gnxA[vi] = 0; gnyA[vi] = 0; gnzA[vi] = 0;
+    const bnd = scIsBnd[i];
+    bndA[vi] = bnd;
+    sidA[vi] = v8ClSeamTmp[i];
+    if (bnd !== 0) {
+      const kCnt = scAdjCnt[i];
+      adjCA[vi] = kCnt;
+      const dstB = vi << 3;
+      const srcB = i << 3;
+      for (let k = 0; k < kCnt; k++) adjVA[dstB + k] = scAdjV[srcB + k];
+    }
+  }
+  if (!hasUvs) {
+    for (let i = 0; i < nv; i++) v8Cav[vOff + i] = scCav[i];
+  } else {
+    for (let i = 0; i < nv; i++) { v8U16[vOff + i] = scU16[i]; v8V16[vOff + i] = scV16[i]; }
+  }
+  const idxA = scIdx, rotSrc = scRotIdx, rotDst = v8RotIdx;
+  const nt3 = nt * 3;
+  const tOff3 = tOff * 3;
+  for (let t3 = 0; t3 < nt3; t3 += 3) {
+    const n0 = idxA[t3], n1 = idxA[t3 + 1], n2 = idxA[t3 + 2];
+    const e1x = (scGx[n1] - scGx[n0]) * sx;
+    const e1y = (scGy[n1] - scGy[n0]) * sy;
+    const e1z = (scGz[n1] - scGz[n0]) * sz;
+    const e2x = (scGx[n2] - scGx[n0]) * sx;
+    const e2y = (scGy[n2] - scGy[n0]) * sy;
+    const e2z = (scGz[n2] - scGz[n0]) * sz;
+    const cx = e1y * e2z - e1z * e2y;
+    const cy = e1z * e2x - e1x * e2z;
+    const cz = e1x * e2y - e1y * e2x;
+    const v0 = vOff + n0, v1 = vOff + n1, v2 = vOff + n2;
+    gnxA[v0] += cx; gnyA[v0] += cy; gnzA[v0] += cz;
+    gnxA[v1] += cx; gnyA[v1] += cy; gnzA[v1] += cz;
+    gnxA[v2] += cx; gnyA[v2] += cy; gnzA[v2] += cz;
+    rotDst[tOff3 + t3] = rotSrc[t3];
+    rotDst[tOff3 + t3 + 1] = rotSrc[t3 + 1];
+    rotDst[tOff3 + t3 + 2] = rotSrc[t3 + 2];
+  }
+  for (let i = 0; i < nv; i++) {
+    const sid = v8ClSeamTmp[i];
+    if (sid >= 0) {
+      const vi = vOff + i;
+      v8SvGeoX[sid] += gnxA[vi];
+      v8SvGeoY[sid] += gnyA[vi];
+      v8SvGeoZ[sid] += gnzA[vi];
+      v8SvGeoCnt[sid]++;
+    }
+  }
 }
 
 function decodeVmz8ClustersIntoGpuBitPack(
@@ -2347,9 +2458,7 @@ function decodeVmz8ClustersIntoGpuBitPack(
       if (hasUvs) { prevClU0 = scU16[0]; prevClV0 = scV16[0]; }
     }
 
-    vmz7ComputeGeoNormals(nv, nt, sx, sy, sz);
-
-    // Accumulate page-wide geoN & bulk-copy cluster Pass-1 arrays to flat page arena (native memcpy!)
+    // Compute area-weighted geoN directly into page arena & commit Pass-1 vertex data with zero subarray allocs!
     const vOff = vCursor;
     const tOff = tCursor;
     v8ClNv[c] = nv; v8ClNt[c] = nt; v8ClMaxTriDelta[c] = maxTriDelta;
@@ -2362,31 +2471,7 @@ function decodeVmz8ClustersIntoGpuBitPack(
       v8ClMinV[c] = stMinV; v8ClMaxV[c] = stMaxV;
     }
 
-    v8Gx.set(scGx.subarray(0, nv), vOff);
-    v8Gy.set(scGy.subarray(0, nv), vOff);
-    v8Gz.set(scGz.subarray(0, nv), vOff);
-    v8IsBnd.set(scIsBnd.subarray(0, nv), vOff);
-    v8SeamId.set(v8ClSeamTmp.subarray(0, nv), vOff);
-    v8AdjCnt.set(scAdjCnt.subarray(0, nv), vOff);
-    v8AdjV.set(scAdjV.subarray(0, nv << 3), vOff << 3);
-    v8Gnx.set(scGnx.subarray(0, nv), vOff);
-    v8Gny.set(scGny.subarray(0, nv), vOff);
-    v8Gnz.set(scGnz.subarray(0, nv), vOff);
-    if (!hasUvs) {
-      for (let i = 0; i < nv; i++) v8Cav[vOff + i] = scCav[i];
-    } else {
-      for (let i = 0; i < nv; i++) { v8U16[vOff + i] = scU16[i]; v8V16[vOff + i] = scV16[i]; }
-    }
-    for (let i = 0; i < nv; i++) {
-      const sid = v8ClSeamTmp[i];
-      if (sid >= 0) {
-        v8SvGeoX[sid] += scGnx[i];
-        v8SvGeoY[sid] += scGny[i];
-        v8SvGeoZ[sid] += scGnz[i];
-        v8SvGeoCnt[sid]++;
-      }
-    }
-    v8RotIdx.set(scRotIdx.subarray(0, nt * 3), tOff * 3);
+    vmz8CommitClusterAndGeoN(vOff, tOff, nv, nt, hasUvs, sx, sy, sz);
     vmz8InsertClusterBoundaryEdges();
     vCursor += nv;
     tCursor += nt;
@@ -3569,4 +3654,94 @@ export function decodeVgm2BatchPacked(
   }
 
   return { groups: groupsOut, packedBuffer };
+}
+
+let vmz8WarmedUp = false;
+
+/**
+ * Eagerly compile rANS4, Order-1 rANS, Edgebreaker, topology, and VMZ8 Pass 1/2 (NoUV + UV)
+ * into V8 TurboFan on worker startup (~5 ms off-thread in parallel with WebGPU pipeline init),
+ * eliminating the ~36-45 ms cold-JIT penalty on Wave 1!
+ */
+export function warmUpVmz8Decoder(): void {
+  if (vmz8WarmedUp) return;
+  vmz8WarmedUp = true;
+
+  // 1. Warm rans4DecodeInto (Mode 0, 1 with both <128 & >=128 freqs, Mode 2) & ransOrder1DecodeInto (Mode 3)
+  const r4Src = new Uint8Array(6144);
+  r4Src.fill(0x80);
+  let p = 0;
+  r4Src[p++] = 1; // Mode 1
+  r4Src[p++] = 2; // nSym - 1 => 3 symbols (freqs 64, 960, 1024 -> exercises both 1B & 2B freq varints!)
+  r4Src[p++] = 0; r4Src[p++] = 64;
+  r4Src[p++] = 1; r4Src[p++] = (960 & 0x7f) | 0x80; r4Src[p++] = 960 >>> 7;
+  r4Src[p++] = 2; r4Src[p++] = (1024 & 0x7f) | 0x80; r4Src[p++] = 1024 >>> 7;
+  for (let l = 0; l < 4; l++) { r4Src[p++] = 0; r4Src[p++] = 0; r4Src[p++] = 0x10; r4Src[p++] = 0; }
+  const rOut = new Uint8Array(4096);
+  const rMode0 = new Uint8Array(65); rMode0[0] = 0;
+  const rMode2 = new Uint8Array([2, 0]);
+  for (let w = 0; w < 8; w++) {
+    rans4DecodeInto(r4Src, 0, 4096, rOut);
+    rans4DecodeInto(rMode0, 0, 64, rOut);
+    rans4DecodeInto(rMode2, 0, 64, rOut);
+  }
+
+  const r1Src = new Uint8Array(6144);
+  r1Src.fill(0x80);
+  p = 0;
+  r1Src[p++] = 3; // Mode 3 Order-1
+  for (let c = 0; c < 6; c++) { r1Src[p++] = 3; r1Src[p++] = 127; r1Src[p++] = 127; }
+  r1Src[p++] = 0; r1Src[p++] = 0; r1Src[p++] = 0x10; r1Src[p++] = 0;
+  for (let w = 0; w < 8; w++) ransOrder1DecodeInto(r1Src, 0, 4096, rOut);
+
+  // 2. Warm VMZ8 Pass 1/2 (NoUV + UV), Edgebreaker (C,L,R,E,B + restart), topology (isBnd=0 & 1, nPar=0,1,2),
+  //    Wiener ax/ay/az, seam zippering hit+miss, seamAttr/seamNor hit+miss & GPU bit-pack!
+  const clCount = 3;
+  // Each cluster: 10 verts, 9 tris: closed 6-tri fan around interior v2 (C,C,R,L,E) + restart (0,0,0) + B,C,C!
+  const clHdr = new Uint8Array(clCount * 2);
+  for (let c = 0; c < clCount; c++) { clHdr[c * 2] = 10; clHdr[c * 2 + 1] = 9; }
+  const ebPat = [0, 0, 2, 1, 3, 5, 0, 0];
+  const ebBuf = new Uint8Array(ebPat.length * clCount);
+  for (let c = 0; c < clCount; c++) for (let k = 0; k < ebPat.length; k++) ebBuf[c * ebPat.length + k] = ebPat[k];
+  const exBuf = new Uint8Array(32); // all 0 => new verts on restart
+  const zipBuf = new Uint8Array(256);
+  const saBuf = new Uint8Array(256);
+  const snBuf = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    zipBuf[i] = (i & 1) === 0 ? 1 : 0;
+    saBuf[i] = (i & 3) === 0 ? 1 : 0;
+    snBuf[i] = (i & 3) === 0 ? 1 : 0;
+  }
+  const dBufX = new Uint8Array(256);
+  const dBufY = new Uint8Array(256);
+  const dBufZ = new Uint8Array(256);
+  const nBuf = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    // Vary dominant axis across clusters so Wiener ax/ay/az all receive type feedback!
+    dBufX[i] = ((i % 9) * 2) + (i === 5 ? 192 : 4);
+    dBufY[i] = (((i + 3) % 9) * 2) + 2;
+    dBufZ[i] = (((i + 6) % 9) * 2) + 1;
+    nBuf[i] = (i & 7);
+  }
+  const rbBytes = new Uint8Array(256);
+  const targetAb = new ArrayBuffer(16384);
+  const cursors: StreamCursor[] = [
+    { bytes: ebBuf, pos: 0 }, { bytes: exBuf, pos: 0 },
+    { bytes: zipBuf, pos: 0 }, { bytes: saBuf, pos: 0 }, { bytes: snBuf, pos: 0 },
+    { bytes: dBufX, pos: 0 }, { bytes: dBufY, pos: 0 }, { bytes: dBufZ, pos: 0 },
+    { bytes: dBufX, pos: 0 }, { bytes: dBufY, pos: 0 }, { bytes: dBufZ, pos: 0 },
+    { bytes: nBuf, pos: 0 }, { bytes: nBuf, pos: 0 },
+    { bytes: nBuf, pos: 0 }, { bytes: nBuf, pos: 0 },
+    { bytes: nBuf, pos: 0 }, { bytes: dBufX, pos: 0 }, { bytes: dBufY, pos: 0 },
+  ];
+  const rb: RawBitReader = { bytes: rbBytes, pos: 0, bitAcc: 0, bitCnt: 0 };
+
+  for (let iter = 0; iter < 140; iter++) {
+    for (let k = 0; k < 18; k++) cursors[k].pos = 0;
+    rb.pos = 0; rb.bitAcc = 0; rb.bitCnt = 0;
+    decodeVmz8ClustersIntoGpuBitPack(clHdr, 0, 0, clCount, 4096, false, true, 0.001, 0.001, 0.001, cursors, rb, targetAb, 0);
+    for (let k = 0; k < 18; k++) cursors[k].pos = 0;
+    rb.pos = 0; rb.bitAcc = 0; rb.bitCnt = 0;
+    decodeVmz8ClustersIntoGpuBitPack(clHdr, 0, 0, clCount, 4096, true, false, 0.001, 0.001, 0.001, cursors, rb, targetAb, 0);
+  }
 }

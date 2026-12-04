@@ -50,8 +50,10 @@ export class SharedGpuPageArena {
   totalInstalls = 0;
 
   cameraEpoch = 1;
+  cameraCutEpoch = 0;
   lastCameraChangeFrame = 0;
   lastObservedFrame = 0;
+  lastHasCooldownVictims = false;
 
   private slices: SharedGpuPagePoolSlice[] = [];
   private mutationVersion = 1;
@@ -137,6 +139,10 @@ export class SharedGpuPageArena {
     return this.inInstallBatch;
   }
 
+  getStagedBytes(): number {
+    return this.stagingOffset;
+  }
+
   beginInstallBatch(currentFrame: number): void {
     this.observeFrame(currentFrame);
     this.inInstallBatch = true;
@@ -215,8 +221,11 @@ export class SharedGpuPageArena {
     return slice;
   }
 
-  notifyCameraOrLodChanged(): void {
+  notifyCameraOrLodChanged(isCameraCut = false): void {
     this.cameraEpoch++;
+    if (isCameraCut) {
+      this.cameraCutEpoch = this.cameraEpoch;
+    }
     this.lastCameraChangeFrame = this.lastObservedFrame;
   }
 
@@ -451,6 +460,12 @@ export class SharedGpuPageArena {
         }
       }
     }
+    const isCut = this.cameraCutEpoch === this.cameraEpoch;
+    const prevLastUsedMax = isCut ? this.lastCameraChangeFrame : this.lastCameraChangeFrame + 1;
+    const prevEvictAge = isCut ? 1 : 2;
+    const prevEvictLoad = isCut ? 1 : 3;
+    const curEvictAge = isCut ? 2 : 3;
+    const curEvictLoad = isCut ? 3 : 4;
     if (anyBypassActive) {
       for (let i = 0; i < entryLen; i++) {
         const e = this.entries[i];
@@ -470,8 +485,8 @@ export class SharedGpuPageArena {
         const fromPrevCam =
           this.lastCameraChangeFrame > 0 &&
           loadFrame <= this.lastCameraChangeFrame &&
-          lastUsed <= this.lastCameraChangeFrame + 1;
-        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) || age < (fromPrevCam ? 2 : 3)) {
+          lastUsed <= prevLastUsedMax;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? prevEvictLoad : curEvictLoad)) || age < (fromPrevCam ? prevEvictAge : curEvictAge)) {
           dag.markHotPageBypassAncestors(e.pageId);
         }
       }
@@ -493,11 +508,11 @@ export class SharedGpuPageArena {
       const fromPrevCam =
         this.lastCameraChangeFrame > 0 &&
         loadFrame <= this.lastCameraChangeFrame &&
-        lastUsed <= this.lastCameraChangeFrame + 1;
-      const stale = fromPrevCam ? age >= 2 : age >= 3;
+        lastUsed <= prevLastUsedMax;
+      const stale = fromPrevCam ? age >= prevEvictAge : age >= curEvictAge;
 
       if (stale) {
-        if (currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) continue;
+        if (currentFrame > 16 && loadAge < (fromPrevCam ? prevEvictLoad : curEvictLoad)) continue;
         if (!fromPrevCam && !s.dag.hasAnyReadyGroup(e.pageId)) continue;
         if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
         const prio = s.pagePriority[e.pageId];
@@ -555,12 +570,14 @@ export class SharedGpuPageArena {
     const refFrame = s.lastFeedbackGpuFrame;
     const lastUsed = s.pageLastUsedFrame[e.pageId];
     const age = refFrame > lastUsed ? refFrame - lastUsed : 0;
+    const isCut = this.cameraCutEpoch === this.cameraEpoch;
+    const prevLastUsedMax = isCut ? this.lastCameraChangeFrame : this.lastCameraChangeFrame + 1;
     const fromPrevCam =
       this.lastCameraChangeFrame > 0 &&
       loadFrame <= this.lastCameraChangeFrame &&
-      lastUsed <= this.lastCameraChangeFrame + 1;
-    const minAge = fromPrevCam ? 2 : 3;
-    const minLoadAge = fromPrevCam ? 3 : 4;
+      lastUsed <= prevLastUsedMax;
+    const minAge = fromPrevCam ? (isCut ? 1 : 2) : (isCut ? 2 : 3);
+    const minLoadAge = fromPrevCam ? (isCut ? 1 : 3) : (isCut ? 3 : 4);
     if (age < minAge || (currentFrame > 16 && loadAge < minLoadAge)) return;
 
     e.candStale = true;
@@ -952,6 +969,13 @@ export class SharedGpuPageArena {
         }
       }
     }
+    const isCut = this.cameraCutEpoch === this.cameraEpoch;
+    const prevLastUsedMax = isCut ? this.lastCameraChangeFrame : this.lastCameraChangeFrame + 1;
+    const prevAdmitAge = isCut ? 1 : 3;
+    const prevAdmitLoad = isCut ? 1 : 4;
+    const curAdmitAge = isCut ? 3 : 4;
+    const curAdmitLoad = isCut ? 4 : 5;
+    let hasCooldown = false;
     if (anyBypassActive) {
       for (let i = 0; i < entryLen; i++) {
         const e = this.entries[i];
@@ -971,8 +995,8 @@ export class SharedGpuPageArena {
         const fromPrevCam =
           this.lastCameraChangeFrame > 0 &&
           loadFrame <= this.lastCameraChangeFrame &&
-          lastUsed <= this.lastCameraChangeFrame + 1;
-        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) || age < (fromPrevCam ? 3 : 4)) {
+          lastUsed <= prevLastUsedMax;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? prevAdmitLoad : curAdmitLoad)) || age < (fromPrevCam ? prevAdmitAge : curAdmitAge)) {
           dag.markHotPageBypassAncestors(e.pageId);
         }
       }
@@ -994,11 +1018,18 @@ export class SharedGpuPageArena {
       const fromPrevCam =
         this.lastCameraChangeFrame > 0 &&
         loadFrame <= this.lastCameraChangeFrame &&
-        lastUsed <= this.lastCameraChangeFrame + 1;
-      // Admission stays strictly +1 frame stricter than eviction -> 0 drops guaranteed while
-      // unlocking previous-viewpoint pages in 3 frames (~30ms) instead of 6 frames (~60ms)!
-      if (fromPrevCam ? age >= 3 : age >= 4) {
-        if (currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) continue;
+        lastUsed <= prevLastUsedMax;
+      const minStaleAge = fromPrevCam ? prevAdmitAge : curAdmitAge;
+      const minLoadAge = fromPrevCam ? prevAdmitLoad : curAdmitLoad;
+      // Camera-cut teleports unlock off-screen previous-viewpoint pages on Frame 1 (age>=1, loadAge>=1),
+      // while smooth flight retains conservative +1 hysteresis for 0 drops!
+      if (age >= minStaleAge) {
+        if (currentFrame > 16 && loadAge < minLoadAge) {
+          if ((fromPrevCam || (lastUsed > 0 && age > 0)) && (evictNow || s.pageLod[e.pageId] <= 2)) {
+            hasCooldown = true;
+          }
+          continue;
+        }
         if (!fromPrevCam && !s.dag.hasAnyReadyGroup(e.pageId)) continue;
         if (evictNow) {
           if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
@@ -1015,8 +1046,11 @@ export class SharedGpuPageArena {
         if (anyBypassActive && s.dag.isProtectingHotBypass(e.pageId)) continue;
         // Zero-GC packed Float64 key: prio(28) * 256 + blocks(8) -> native V8 C++ sort!
         activePacked[activeCount++] = s.pagePriority[e.pageId] * 256 + (e.numBlocks & 255);
+      } else if ((fromPrevCam || (lastUsed > 0 && age > 0)) && (evictNow || s.pageLod[e.pageId] <= 2)) {
+        hasCooldown = true;
       }
     }
+    this.lastHasCooldownVictims = hasCooldown;
 
     // Zero-GC bottom-up topological peel over stale off-screen DAG subtrees so tight-pool
     // teleports admit the full evictable subtree in 1 wave instead of peeling 1 LOD/RTT!
@@ -1650,12 +1684,17 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     return this.pinned[pid] === 0 && this.pageReadyChildren[pid] === 0;
   }
 
-  notifyCameraOrLodChanged(): void {
-    this.arena.notifyCameraOrLodChanged();
+  notifyCameraOrLodChanged(currentFrame?: number, isCameraCut = false): void {
+    if (currentFrame !== undefined) this.arena.observeFrame(currentFrame);
+    this.arena.notifyCameraOrLodChanged(isCameraCut);
   }
 
   hasFreeSlots(): boolean {
     return this.arena.freeBlocks >= 4;
+  }
+
+  hasPendingCooldownVictims(): boolean {
+    return this.arena.lastHasCooldownVictims;
   }
 
   private markPageDirty(pid: number, blockWord: number): void {

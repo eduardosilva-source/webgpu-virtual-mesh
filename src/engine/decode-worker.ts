@@ -9,6 +9,7 @@ import {
   VZB5_MAGIC,
   VZB7_MAGIC,
   VZB8_MAGIC,
+  warmUpVmz8Decoder,
 } from './meshlet-decoder.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
@@ -75,6 +76,7 @@ const textDecoder = new TextDecoder();
 self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
   const msg = ev.data;
   if (msg.type === 'ping') {
+    warmUpVmz8Decoder();
     self.postMessage({ type: 'pong', jobId: msg.jobId } satisfies DecodeWorkerResponse);
     return;
   }

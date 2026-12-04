@@ -26,8 +26,9 @@ export interface IPagePool {
   isGroupReady(groupId: number): boolean;
   hasBypassGroups(): boolean;
   wasEvictedInCurrentEpoch?(pageId: number): boolean;
-  notifyCameraOrLodChanged(currentFrame?: number): void;
+  notifyCameraOrLodChanged(currentFrame?: number, isCameraCut?: boolean): void;
   hasFreeSlots(): boolean;
+  hasPendingCooldownVictims?(): boolean;
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void;
   canAccommodate(incomingPageId: number, incomingPrio: number): boolean;
   filterAdmissibleCandidates(
@@ -88,6 +89,7 @@ export class GpuPagePool implements IPagePool {
   // Stationary-camera eviction epoch prevents Hi-Z parent/child ping-pong thrashing!
   readonly evictedAtCameraEpoch: Uint32Array;
   private cameraEpoch = 1;
+  private cameraCutEpoch = 0;
   private lastCameraChangeFrame = 0;
   private lastObservedFrame = 0;
 
@@ -114,7 +116,8 @@ export class GpuPagePool implements IPagePool {
   private peelGroupGen: Uint32Array;
   private peelGen = 1;
   private peelQueue: number[] = [];
-  readonly tightPoolSettleFrames = 4;
+  private lastHasCooldownVictims = false;
+  readonly tightPoolSettleFrames = 3;
 
   private stagingBuffer: GPUBuffer;
   private readonly stagingCapacityBytes: number;
@@ -253,8 +256,11 @@ export class GpuPagePool implements IPagePool {
     return this.dag.pageReadyChildren[pid] === 0;
   }
 
-  notifyCameraOrLodChanged(currentFrame?: number): void {
+  notifyCameraOrLodChanged(currentFrame?: number, isCameraCut = false): void {
     this.cameraEpoch++;
+    if (isCameraCut) {
+      this.cameraCutEpoch = this.cameraEpoch;
+    }
     if (currentFrame !== undefined && currentFrame > this.lastObservedFrame) {
       this.lastObservedFrame = currentFrame;
     }
@@ -263,6 +269,10 @@ export class GpuPagePool implements IPagePool {
 
   hasFreeSlots(): boolean {
     return this.freeSlots.length > 0;
+  }
+
+  hasPendingCooldownVictims(): boolean {
+    return this.lastHasCooldownVictims;
   }
 
   /**
@@ -279,6 +289,7 @@ export class GpuPagePool implements IPagePool {
     protectedResidentPages?: Set<number>
   ): Set<number> {
     this.lastObservedFrame = Math.max(this.lastObservedFrame, currentFrame);
+    this.lastHasCooldownVictims = false;
     const allowed = new Set<number>();
     if (candidates.length === 0) return allowed;
 
@@ -292,6 +303,7 @@ export class GpuPagePool implements IPagePool {
     // Admission stays slightly stricter (+1 age / +2 loadAge / 3.5x prio) than evictOneLru so
     // every admitted 4G batch is guaranteed to land with 0 drops!
     let staleEvictable = 0;
+    let hasCooldown = false;
     const activeEvictablePrios: number[] = [];
     const peelState = this.peelPageState;
     const peelQueue = this.peelQueue;
@@ -301,6 +313,11 @@ export class GpuPagePool implements IPagePool {
 
     // Pre-mark any ghost-bypassed ancestors that currently cover HOT/protected pages so
     // evicting an occluded sibling never collapses a hot bypassed subtree!
+    const isCut = this.cameraCutEpoch === this.cameraEpoch;
+    const prevAdmitAge = isCut ? 1 : 3;
+    const prevAdmitLoad = isCut ? 1 : 3;
+    const curAdmitAge = isCut ? 2 : 5;
+    const curAdmitLoad = isCut ? 2 : 5;
     const checkHotBypass = this.dag.activeBypassCount > 0;
     if (checkHotBypass) {
       this.dag.beginHotBypassMark();
@@ -317,8 +334,8 @@ export class GpuPagePool implements IPagePool {
         const fromPrevCam =
           this.lastCameraChangeFrame > 0 &&
           this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
-          lastUsed <= this.lastCameraChangeFrame + 1;
-        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 3 : 4)) || age < (fromPrevCam ? 3 : 4)) {
+          lastUsed <= this.lastCameraChangeFrame;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? prevAdmitLoad : curAdmitLoad - 1)) || age < (fromPrevCam ? prevAdmitAge : curAdmitAge - 1)) {
           this.dag.markHotPageBypassAncestors(pid);
         }
       }
@@ -337,12 +354,19 @@ export class GpuPagePool implements IPagePool {
       const fromPrevCam =
         this.lastCameraChangeFrame > 0 &&
         this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
-        lastUsed <= this.lastCameraChangeFrame + 1;
-      if (currentFrame > 16 && loadAge < (fromPrevCam ? 4 : 5)) continue;
+        lastUsed <= this.lastCameraChangeFrame;
+      const minLoadAge = fromPrevCam ? prevAdmitLoad : curAdmitLoad;
+      const minStaleAge = fromPrevCam ? prevAdmitAge : curAdmitAge;
+      if (currentFrame > 16 && loadAge < minLoadAge) {
+        if ((fromPrevCam || (lastUsed > 0 && age > 0)) && (evictNow || this.meta.pages[pid].lodLevel <= 2)) {
+          hasCooldown = true;
+        }
+        continue;
+      }
       // Never treat a newly downloaded same-camera page that hasn't activated yet (waiting for siblings
       // to complete a ghost-bypassed ancestor!) as stale-evictable during admission -> 0 drops!
       if (!fromPrevCam && !this.dag.hasAnyReadyGroup(pid)) continue;
-      if (fromPrevCam ? age >= 4 : age >= 5) {
+      if (age >= minStaleAge) {
         if (evictNow) {
           if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
           // StreamingManager already protects direct parent pages of all in-flight/ready pages,
@@ -362,8 +386,11 @@ export class GpuPagePool implements IPagePool {
       } else if (evictNow && !admitSettled && loadAge >= 9 && this.meta.pages[pid].lodLevel === 0) {
         if (checkHotBypass && this.dag.isProtectingHotBypass(pid)) continue;
         activeEvictablePrios.push(this.pagePriority[pid]);
+      } else if ((fromPrevCam || (lastUsed > 0 && age > 0)) && (evictNow || this.meta.pages[pid].lodLevel <= 2)) {
+        hasCooldown = true;
       }
     }
+    this.lastHasCooldownVictims = hasCooldown;
 
     // Bottom-up peel: when evicting stale leaf pages frees their stale off-screen parent pages
     // in the same install batch, count the entire dead subtree in 1 wave instead of 1 LOD/RTT!
@@ -427,7 +454,7 @@ export class GpuPagePool implements IPagePool {
 
     // Reserve capacity already spoken for by in-flight / ready-to-install pages
     // (plus safety cushion at full cap so mid-flight disocclusions never drop & 1-4pg micro-trickles settle cleanly!)
-    const capMargin = freeBudget === 0 ? (staleEvictable > 16 ? 8 : 4) : 0;
+    const capMargin = freeBudget === 0 ? (isCut ? 2 : staleEvictable > 24 ? 4 : 2) : 0;
     let remCommitted = alreadyCommittedCount + capMargin;
     const usedFree = Math.min(freeBudget, remCommitted);
     freeBudget -= usedFree;
@@ -494,6 +521,11 @@ export class GpuPagePool implements IPagePool {
     const installSettled = currentFrame - this.lastCameraChangeFrame > 120;
 
     // Protect siblings under any ghost-bypassed ancestor that still covers a HOT page (strict subset of admission hot set!)
+    const isCut = this.cameraCutEpoch === this.cameraEpoch;
+    const prevEvictAge = isCut ? 1 : 2;
+    const prevEvictLoad = isCut ? 1 : 2;
+    const curEvictAge = isCut ? 2 : 3;
+    const curEvictLoad = isCut ? 2 : 3;
     const checkHotBypass = this.dag.activeBypassCount > 0;
     if (checkHotBypass) {
       this.dag.beginHotBypassMark();
@@ -510,8 +542,8 @@ export class GpuPagePool implements IPagePool {
         const fromPrevCam =
           this.lastCameraChangeFrame > 0 &&
           this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
-          lastUsed <= this.lastCameraChangeFrame + 1;
-        if ((currentFrame > 16 && loadAge < (fromPrevCam ? 2 : 3)) || age < (fromPrevCam ? 2 : 3)) {
+          lastUsed <= this.lastCameraChangeFrame;
+        if ((currentFrame > 16 && loadAge < (fromPrevCam ? prevEvictLoad : curEvictLoad)) || age < (fromPrevCam ? prevEvictAge : curEvictAge)) {
           this.dag.markHotPageBypassAncestors(pid);
         }
       }
@@ -530,17 +562,17 @@ export class GpuPagePool implements IPagePool {
       const fromPrevCam =
         this.lastCameraChangeFrame > 0 &&
         this.pageLoadFrame[pid] <= this.lastCameraChangeFrame &&
-        lastUsed <= this.lastCameraChangeFrame + 1;
+        lastUsed <= this.lastCameraChangeFrame;
 
-      // Never evict a page before 3-slot async GPU feedback has observed it (strictly looser than admission -> 0 drops!)
-      if (currentFrame > 16 && loadAge < (fromPrevCam ? 2 : 3)) {
+      // Never evict a page before async GPU feedback has observed it (strictly looser than admission -> 0 drops!)
+      if (currentFrame > 16 && loadAge < (fromPrevCam ? prevEvictLoad : curEvictLoad)) {
         continue;
       }
       // Same-camera page still waiting for siblings to activate a ghost-bypassed parent (never rendered yet!)
       if (!fromPrevCam && !this.dag.hasAnyReadyGroup(pid)) {
         continue;
       }
-      const staleAge = fromPrevCam ? 2 : 3;
+      const staleAge = fromPrevCam ? prevEvictAge : curEvictAge;
       if (age < staleAge && (installSettled || loadAge < 7 || incomingPrio <= 0 || incomingPrio <= this.pagePriority[pid] * 3.0)) {
         continue;
       }

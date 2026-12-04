@@ -35,6 +35,8 @@ interface ActiveBatch {
   pageIds: number[];
   controller: AbortController;
   startedAt: number;
+  estEndAt: number;
+  rawBytes: number;
   networkActive: boolean;
 }
 
@@ -51,15 +53,19 @@ export class StreamingManager {
   transportMode: TransportMode = 'coalesced';
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
   maxConcurrentBatches = 6;
-  maxPagesPerBatch = 72;
-  bulkMaxPagesPerBatch = 72;
+  maxPagesPerBatch = 96;
+  bulkMaxPagesPerBatch = 128;
+  fastLinkMaxPagesPerBatch = 36;
   maxInstallsPerFrame = 512;
+  private lastNetSimKey = '0:0';
 
   private inFlightPages = new Set<number>();
   private activeBatches = new Map<number, ActiveBatch>();
   private activeNetBatches = 0;
   private completedWaveBatches = 0;
   private fastLinkDetected = false;
+  private estRawBytesPerMs = 1900;
+  private availTimesScratch = new Float64Array(16);
   private nextBatchId = 1;
 
   // Page-level demand derived strictly from visible missing groups + their narrow 1-2 ancestor cones!
@@ -1178,14 +1184,65 @@ export class StreamingManager {
     }
   }
 
+  private computeWaterFillTargetBytes(
+    now: number,
+    remBytes: number,
+    rttMs: number,
+    rateBPerMs: number
+  ): number {
+    const nSlots = this.maxConcurrentBatches;
+    const avail = this.availTimesScratch;
+    let count = 0;
+    const freeSlots = Math.max(1, nSlots - this.activeNetBatches);
+    for (let i = 0; i < freeSlots && count < nSlots; i++) {
+      avail[count++] = now;
+    }
+    for (const b of this.activeBatches.values()) {
+      if (b.networkActive && count < nSlots) {
+        const liveEnd = b.startedAt + rttMs + b.rawBytes / rateBPerMs;
+        avail[count++] = liveEnd > now + 12 ? liveEnd : now + 12;
+      }
+    }
+    if (count <= 1) return remBytes;
+    for (let i = 1; i < count; i++) {
+      const v = avail[i];
+      let j = i - 1;
+      while (j >= 0 && avail[j] > v) {
+        avail[j + 1] = avail[j];
+        j--;
+      }
+      avail[j + 1] = v;
+    }
+    const workMs = remBytes / rateBPerMs;
+    let sumReady = 0;
+    let bestT = now + rttMs + workMs;
+    for (let m = 1; m <= count; m++) {
+      sumReady += avail[m - 1] + rttMs;
+      const tStar = (workMs + sumReady) / m;
+      if (m === count || tStar <= avail[m] + rttMs) {
+        bestT = tStar;
+        break;
+      }
+    }
+    const allocMs = bestT - now - rttMs;
+    return allocMs > 0 ? Math.ceil(allocMs * rateBPerMs) : 0;
+  }
+
   private pumpNetworkQueue(): void {
     if (this.destroyed) return;
     if (this.externalCoordinatorWake) {
       this.externalCoordinatorWake();
       return;
     }
-    const maxTotalActive = this.maxConcurrentBatches + 6;
-    if (this.activeNetBatches >= this.maxConcurrentBatches + 2 || this.activeBatches.size >= maxTotalActive) return;
+    const simKey = `${this.netSim.delayMs}:${this.netSim.kbps}`;
+    if (simKey !== this.lastNetSimKey) {
+      this.lastNetSimKey = simKey;
+      this.fastLinkDetected = false;
+      this.estRawBytesPerMs = 1900;
+    }
+    const maxNetPipe = this.fastLinkDetected ? this.maxConcurrentBatches + 4 : this.maxConcurrentBatches + 2;
+    const maxTotalActive = this.fastLinkDetected ? this.maxConcurrentBatches + 8 : this.maxConcurrentBatches + 6;
+    if (this.activeNetBatches >= maxNetPipe || this.activeBatches.size >= maxTotalActive) return;
 
     const candidates: Array<{ pageId: number; lod: number; prio: number; subtreeId: number; subtreePrio: number }> = [];
     let sGen = ++this.subtreePrioGen;
@@ -1237,11 +1294,12 @@ export class StreamingManager {
       return a.pageId - b.pageId;
     });
 
-    // Coalesce tiny fine-detail trickles (< 8 pages) while HTTP requests are already in flight:
-    // eliminates 1-page 4G RTT chains & poor zstd compression; flushes immediately on completion!
+    // Coalesce tiny fine-detail trickles (< 8 pages) ONLY when >= 4 sockets are busy on high-RTT links:
+    // avoids burning 38ms 4G RTTs mid-wave while NEVER stranding a tail trickle behind 1 slow socket!
     if (
       this.transportMode !== 'range' &&
-      this.activeNetBatches > 0 &&
+      !this.fastLinkDetected &&
+      this.activeNetBatches >= 4 &&
       candidates.length < 8 &&
       candidates[0].lod === 0
     ) {
@@ -1256,13 +1314,17 @@ export class StreamingManager {
     }
 
     let cursor = 0;
-    const initialFreeSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
+    let coarseCount = 0;
+    for (let i = 0; i < candidates.length && candidates[i].lod >= 3; i++) {
+      coarseCount++;
+    }
+    const hasCoarse = coarseCount >= 8;
     while (
       this.activeNetBatches <
         (this.transportMode !== 'range' &&
-        this.completedWaveBatches >= 2 &&
-        candidates.length - cursor > 160
-          ? this.maxConcurrentBatches + 2
+        ((this.fastLinkDetected && candidates.length - cursor > 48) ||
+          (!this.fastLinkDetected && this.completedWaveBatches >= 2 && candidates.length - cursor > 160))
+          ? maxNetPipe
           : this.maxConcurrentBatches) &&
       this.activeBatches.size < maxTotalActive &&
       cursor < candidates.length
@@ -1271,54 +1333,44 @@ export class StreamingManager {
       if (this.activeBatches.size === 0) {
         this.completedWaveBatches = 0;
       }
+      // On high-RTT single-asset teleports, launch a fast 16-page highest-error hero pilot on Socket 1
+      // so foreground occluders refine by t~75ms and expose disocclusions 60-80ms earlier!
       const isPilot =
         this.transportMode !== 'range' &&
         this.activeBatches.size === 0 &&
-        rem > 20 &&
-        candidates[cursor].lod > 0;
-      const isRamp =
-        !this.fastLinkDetected &&
-        this.transportMode !== 'range' &&
-        this.activeBatches.size === 1 &&
-        rem > 36 &&
-        candidates[cursor].lod > 0;
-      const isRamp2 =
-        !this.fastLinkDetected &&
-        this.transportMode !== 'range' &&
-        this.activeBatches.size === 2 &&
-        this.completedWaveBatches === 0 &&
-        rem > 60 &&
-        candidates[cursor].lod > 0;
+        rem > (hasCoarse ? 64 : 80) &&
+        (!this.fastLinkDetected || hasCoarse);
 
-      const bulkCap =
-        (this.fastLinkDetected && rem > 160) || (this.completedWaveBatches >= 2 && rem > 360)
-          ? this.bulkMaxPagesPerBatch
-          : this.maxPagesPerBatch;
       const batchLimit =
         this.transportMode === 'range'
           ? 1
           : isPilot
-          ? 14
-          : isRamp
-          ? 28
-          : isRamp2
-          ? 48
-          : bulkCap;
+          ? 16
+          : this.fastLinkDetected
+          ? rem > 360
+            ? this.fastLinkMaxPagesPerBatch
+            : 28
+          : this.completedWaveBatches === 0
+          ? hasCoarse
+            ? 64
+            : 96
+          : rem > 600
+          ? this.bulkMaxPagesPerBatch
+          : rem > 280
+          ? this.maxPagesPerBatch
+          : 80;
 
-      // Exact N-way byte-balanced parallel scheduling across open HTTP connections:
-      // when filling a parallel wave (initialFreeSlots >= 2), divide by remaining open slots (6,5,4,3,2,1)
-      // so 100% of remBytes lands in ONE parallel wave with 0% straggler tail;
-      // when a single socket returns mid-wave, divide by maxConcurrentBatches (6) for smooth work-stealing!
-      const useByteBalance = this.transportMode !== 'range' && !isPilot && !isRamp && !isRamp2;
-      const remSlots = Math.max(1, this.maxConcurrentBatches - this.activeNetBatches);
-      const divisor = initialFreeSlots >= 2 && this.activeNetBatches < this.maxConcurrentBatches
-        ? remSlots
-        : this.maxConcurrentBatches;
-      const minBatchBytes = this.fastLinkDetected ? 180 * 1024 : 240 * 1024;
-      const minBatchPages = this.fastLinkDetected ? 16 : 24;
-      const targetBytes = useByteBalance
-        ? Math.max(minBatchBytes, Math.ceil(remBytes / divisor))
+      // Exact water-filling over all 6 sockets' estimated completion times (zero Zeno/Wave-6 tiny tails!)
+      const useWaterFill = this.transportMode !== 'range' && !isPilot;
+      const now = performance.now();
+      const rttMs = this.fastLinkDetected ? 4 : 40;
+      const rateBPerMs = this.fastLinkDetected ? Math.max(this.estRawBytesPerMs, 24000) : this.estRawBytesPerMs;
+      const minBatchBytes = this.fastLinkDetected ? 96 * 1024 : 140 * 1024;
+      const minBatchPages = this.fastLinkDetected ? 10 : 14;
+      const wfBytes = useWaterFill
+        ? this.computeWaterFillTargetBytes(now, remBytes, rttMs, rateBPerMs)
         : 0x7fffffff;
+      const targetBytes = useWaterFill ? Math.max(minBatchBytes, wfBytes) : 0x7fffffff;
 
       const batchIds: number[] = [];
       let batchBytes = 0;
@@ -1335,19 +1387,22 @@ export class StreamingManager {
         this.inFlightPages.add(pid);
       }
       if (batchIds.length > 0) {
-        this.dispatchBatch(batchIds);
+        this.dispatchBatch(batchIds, batchBytes, now + rttMs + batchBytes / rateBPerMs);
       }
     }
   }
 
-  private dispatchBatch(pageIds: number[]): void {
+  private dispatchBatch(pageIds: number[], rawBytes = 0, estEndAt = 0): void {
     const batchId = this.nextBatchId++;
     const controller = new AbortController();
+    const now = performance.now();
     const batch: ActiveBatch = {
       id: batchId,
       pageIds,
       controller,
-      startedAt: performance.now(),
+      startedAt: now,
+      estEndAt: estEndAt > now ? estEndAt : now + 40,
+      rawBytes,
       networkActive: true,
     };
     this.activeBatches.set(batchId, batch);
@@ -1379,10 +1434,16 @@ export class StreamingManager {
           batch.controller.signal,
           () => {
             const fetchDurMs = performance.now() - batch.startedAt;
-            if (batch.pageIds.length >= 10 && fetchDurMs < 24) {
+            if (batch.pageIds.length >= 10 && fetchDurMs < 24 + batch.pageIds.length * 0.35) {
               this.fastLinkDetected = true;
-            } else if (fetchDurMs > 55) {
+            } else if (fetchDurMs > 34 + batch.pageIds.length * 0.65) {
               this.fastLinkDetected = false;
+            }
+            const rttEst = this.fastLinkDetected ? 4 : 40;
+            if (batch.rawBytes >= 64 * 1024 && fetchDurMs > rttEst + 4) {
+              const sample = Math.max(400, Math.min(500000, batch.rawBytes / (fetchDurMs - rttEst)));
+              const alpha = this.completedWaveBatches < 4 ? 0.5 : 0.35;
+              this.estRawBytesPerMs = this.estRawBytesPerMs * (1 - alpha) + sample * alpha;
             }
             this.completedWaveBatches++;
             this.releaseNetworkSlot(batch);
@@ -1486,7 +1547,6 @@ export class StreamingManager {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
-    this.fastLinkDetected = false;
     this.inFlightPages.clear();
     this.pageDemandPriorities.clear();
     this.lastKnownPriorities.fill(0);
@@ -1524,12 +1584,18 @@ export class StreamingManager {
         return false;
       }
       if (this.lastRawRequestedGroups > 0) {
-        const settleFrames =
-          'tightPoolSettleFrames' in this.pool
-            ? (this.pool as unknown as { tightPoolSettleFrames: number }).tightPoolSettleFrames
-            : 8;
-        if (this.lastFeedbackFrame - this.lastInstallFrame < settleFrames) {
-          return false;
+        const hasCooldown =
+          'hasPendingCooldownVictims' in this.pool
+            ? (this.pool as unknown as { hasPendingCooldownVictims: () => boolean }).hasPendingCooldownVictims()
+            : true;
+        if (hasCooldown) {
+          const settleFrames =
+            'tightPoolSettleFrames' in this.pool
+              ? (this.pool as unknown as { tightPoolSettleFrames: number }).tightPoolSettleFrames
+              : 8;
+          if (this.lastFeedbackFrame - this.lastInstallFrame < settleFrames) {
+            return false;
+          }
         }
       }
     }
@@ -1561,7 +1627,6 @@ export class StreamingManager {
     this.activeBatches.clear();
     this.activeNetBatches = 0;
     this.completedWaveBatches = 0;
-    this.fastLinkDetected = false;
     this.inFlightPages.clear();
     this.readyToInstall.clear();
   }

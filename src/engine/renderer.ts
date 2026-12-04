@@ -151,6 +151,7 @@ export class VirtualMeshRenderer {
   private cullPhase1Pipeline!: GPUComputePipeline;
   private preparePhase2Pipeline!: GPUComputePipeline;
   private cullPhase2Pipeline!: GPUComputePipeline;
+  private cullWarmupRequestsPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
   private hizReduce4Pipeline!: GPUComputePipeline;
@@ -379,6 +380,11 @@ export class VirtualMeshRenderer {
       label: 'vgm-cull-phase2',
       layout: computeLayout,
       compute: { module: cullModule, entryPoint: 'cull_phase2' },
+    });
+    this.cullWarmupRequestsPipeline = this.device.createComputePipeline({
+      label: 'vgm-cull-warmup-requests',
+      layout: computeLayout,
+      compute: { module: cullModule, entryPoint: 'cull_warmup_requests' },
     });
 
     // Hi-Z Build Pipelines
@@ -1022,7 +1028,7 @@ export class VirtualMeshRenderer {
     this.prevHizValid = false;
     this.stationarySteadyFrames = 0;
     this.cameraMovingFrames = 24;
-    this.pool?.notifyCameraOrLodChanged(this.frameIndex);
+    this.pool?.notifyCameraOrLodChanged(this.frameIndex, true);
   }
 
   private writeUniforms(
@@ -1197,7 +1203,7 @@ export class VirtualMeshRenderer {
     const moved = this.camera.update(dtSec, width / height, snapCamera);
     if (moved) {
       this.cameraMovingFrames = 20;
-      this.pool.notifyCameraOrLodChanged(this.frameIndex);
+      this.pool.notifyCameraOrLodChanged(this.frameIndex, !this.prevHizValid);
     } else if (this.cameraMovingFrames > 0) {
       this.cameraMovingFrames--;
     }
@@ -1353,6 +1359,11 @@ export class VirtualMeshRenderer {
         p2Compute.setBindGroup(1, this.computeBG1);
         p2Compute.setPipeline(this.cullPhase2Pipeline);
         p2Compute.dispatchWorkgroupsIndirect(this.phase2DispatchBuffer, 0);
+      } else if (doTwoPhaseHiZ) {
+        p2Compute.setBindGroup(0, this.computeBG0);
+        p2Compute.setBindGroup(1, this.computeBG1);
+        p2Compute.setPipeline(this.cullWarmupRequestsPipeline);
+        p2Compute.dispatchWorkgroups(totalWg);
       }
       p2Compute.end();
 
