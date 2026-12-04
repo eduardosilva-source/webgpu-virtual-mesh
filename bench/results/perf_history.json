@@ -1918,5 +1918,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "c52b-vmz8-seam-zipper",
+    "timestamp": "2026-12-04T01:17:04.812Z",
+    "steadyAvgGpuMs": 1.45,
+    "steadyAvgFps": 689.6,
+    "steadyPassAvg": {
+      "cullMs": 0,
+      "shadowMs": 0,
+      "prezMs": 0.635,
+      "gtaoMs": 0.106,
+      "mainMs": 0.378,
+      "volMs": 0.075,
+      "postMs": 0.102
+    },
+    "flightAvgGpuP50Ms": 1.44,
+    "flightAvgGpuP95Ms": 2.11,
+    "flightAvgGpuFps": 673.3,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 33.93,
+    "flightMaxRafMs": 35.1,
+    "flightAvgCpuP50Ms": 0.9,
+    "flightAvgCpuP95Ms": 1.67,
+    "flightMaxCpuMs": 3,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 64.06,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]

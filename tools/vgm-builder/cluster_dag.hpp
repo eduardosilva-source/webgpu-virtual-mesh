@@ -13,8 +13,10 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vgm {
@@ -1716,13 +1718,54 @@ inline DagBuildStats buildAndWriteVgm(
 
         auto flushPage = [&]() {
             if (curPage.clusterRefs.empty()) return;
-            // Order clusters inside each page by 3D Morton code so VMZ7 prevClX0/Y0/Z0 deltas are minimal!
-            std::sort(curPage.clusterRefs.begin(), curPage.clusterRefs.end(), [&](const auto& a, const auto& b) {
-                uint32_t ma = morton3D(levels[a.first][a.second].cullSphere.center, quantGrid.minB, quantGrid.invExtent);
-                uint32_t mb = morton3D(levels[b.first][b.second].cullSphere.center, quantGrid.minB, quantGrid.invExtent);
-                if (ma != mb) return ma < mb;
-                return a.second < b.second;
-            });
+            // Order clusters inside each page by Morton-seeded greedy max-shared-vertex connectivity
+            // so adjacent clusters always follow each other, maximizing VMZ8 seam-edge zippering!
+            const size_t kCl = curPage.clusterRefs.size();
+            std::vector<uint32_t> clMort(kCl);
+            for (size_t i = 0; i < kCl; ++i) {
+                const auto& r = curPage.clusterRefs[i];
+                clMort[i] = morton3D(levels[r.first][r.second].cullSphere.center, quantGrid.minB, quantGrid.invExtent);
+            }
+            if (kCl > 1) {
+                std::vector<size_t> ordIdx(kCl);
+                std::iota(ordIdx.begin(), ordIdx.end(), 0);
+                std::sort(ordIdx.begin(), ordIdx.end(), [&](size_t a, size_t b) {
+                    if (clMort[a] != clMort[b]) return clMort[a] < clMort[b];
+                    return curPage.clusterRefs[a].second < curPage.clusterRefs[b].second;
+                });
+                std::vector<std::pair<uint32_t, uint32_t>> ordered;
+                ordered.reserve(kCl);
+                std::vector<uint8_t> used(kCl, 0u);
+                std::unordered_set<uint32_t> seenVerts;
+                seenVerts.reserve(kCl * 80);
+                auto takeCl = [&](size_t oi) {
+                    used[oi] = 1u;
+                    const auto ref = curPage.clusterRefs[oi];
+                    ordered.push_back(ref);
+                    for (uint32_t gv : levels[ref.first][ref.second].globalVerts) {
+                        seenVerts.insert(gv);
+                    }
+                };
+                takeCl(ordIdx[0]);
+                for (size_t step = 1; step < kCl; ++step) {
+                    size_t bestOi = ordIdx[0];
+                    int bestShared = -1;
+                    for (size_t idx : ordIdx) {
+                        if (used[idx]) continue;
+                        const auto& gvList = levels[curPage.clusterRefs[idx].first][curPage.clusterRefs[idx].second].globalVerts;
+                        int shared = 0;
+                        for (uint32_t gv : gvList) {
+                            if (seenVerts.count(gv)) shared++;
+                        }
+                        if (shared > bestShared) {
+                            bestShared = shared;
+                            bestOi = idx;
+                        }
+                    }
+                    takeCl(bestOi);
+                }
+                curPage.clusterRefs = std::move(ordered);
+            }
             uint32_t pid = static_cast<uint32_t>(pages.size());
             for (const auto& ref : curPage.clusterRefs) {
                 levels[ref.first][ref.second].pageId = pid;
@@ -1903,11 +1946,14 @@ inline DagBuildStats buildAndWriteVgm(
         }
     }
 
-    // 5b. Pre-encode EVERY page into self-contained VMZ7 16-stream Edgebreaker + predictive wire blobs (OpenMP)!
+    // 5b. Pre-encode EVERY page into self-contained VMZ8 19-stream Edgebreaker + Seam-Zipper wire blobs (OpenMP)!
     //     100% integer-exact deterministic predictors across C++ & JS (zero ULP drift!):
     //       - Active-Frontier Edgebreaker (0=C, 1=L, 2=R, 3=E, 4=S, 5=B; implicit first tri & restarts)
+    //       - Inter-Cluster Seam-Edge Zippering (`sZip`): copies exact (gx,gy,gz) along shared cluster seams (~0.6b/vert!)
+    //       - Seam Attribute Copy (`sSeamAttr` / `sSeamNor`): 0-bit exact copy of cav/UV/normals on shared page seams!
+    //       - Page-Wide 360-deg Geometric Normal Accumulation across all clusters in a page (full 1-ring geoN on seams!)
     //       - Multi-Parallelogram + in-place Wiener-3/4 integer plane-lifting + Par/Other stream split
-    //       - Area-weighted smooth geometric normal + interior/boundary split + 0.5x boundary residual prediction
+    //       - Area-weighted smooth geometric normal + interior/perimeter split + 0.5x perimeter residual prediction
     //       - Multi-neighbor midpoint 6-bit cavity OR exact integer 3D-guided affine UV prediction
     //       - K=192 Exp+RawBits moving |v|<=95 into direct 11-bit rANS symbols
     const double sx = static_cast<double>(quantGrid.extent.x) / static_cast<double>(quantGrid.posMax);
@@ -1938,7 +1984,7 @@ inline DagBuildStats buildAndWriteVgm(
         }
     };
 
-    // VMZ7 K=192 shifted 4-bucket Exp+RawBits: symbols 0..191 encode |v|<=95 directly (0 raw bits!)
+    // VMZ8 K=192 shifted 4-bucket Exp+RawBits: symbols 0..191 encode |v|<=95 directly (0 raw bits!)
     auto pushExpSym192 = [](std::vector<uint8_t>& symOut, RawBitWriter& rb, int32_t v) {
         uint32_t u = (static_cast<uint32_t>(v) << 1) ^ static_cast<uint32_t>(v >> 31);
         if (u < 192u) {
@@ -1958,6 +2004,19 @@ inline DagBuildStats buildAndWriteVgm(
         return static_cast<int32_t>((num >= 0 ? (num + half) : (num - half)) / den);
     };
 
+    struct PageClusterPass1 {
+        uint32_t nv = 0;
+        uint8_t nx[256];
+        uint8_t ny[256];
+        uint8_t isBnd[256];
+        int32_t seamId[256];
+        uint8_t adjCnt[256];
+        uint8_t adjV[256 * 8];
+        double gnx[256];
+        double gny[256];
+        double gnz[256];
+    };
+
     #pragma omp parallel for schedule(dynamic, 8)
     for (size_t pid = 0; pid < pages.size(); ++pid) {
         auto& page = pages[pid];
@@ -1966,40 +2025,101 @@ inline DagBuildStats buildAndWriteVgm(
         std::vector<uint8_t> clHdrBytes;
         clHdrBytes.reserve(clCount * 2);
 
-        std::vector<uint8_t> sEb, sEbExtra, sDxP, sDyP, sDzP, sDxO, sDyO, sDzO;
+        std::vector<uint8_t> sEb, sEbExtra, sZip, sSeamAttr, sSeamNor;
+        std::vector<uint8_t> sDxP, sDyP, sDzP, sDxO, sDyO, sDzO;
         std::vector<uint8_t> sNxInt, sNyInt, sNxBnd, sNyBnd, sCav, sUvU, sUvV;
         RawBitWriter sRawBits;
         sEb.reserve(clCount * 160);
         sEbExtra.reserve(clCount * 12);
-        sDxP.reserve(clCount * 96); sDyP.reserve(clCount * 96); sDzP.reserve(clCount * 96);
+        sZip.reserve(clCount * 32);
+        sSeamAttr.reserve(clCount * 32);
+        sSeamNor.reserve(clCount * 32);
+        sDxP.reserve(clCount * 80); sDyP.reserve(clCount * 80); sDzP.reserve(clCount * 80);
         sDxO.reserve(clCount * 24); sDyO.reserve(clCount * 24); sDzO.reserve(clCount * 24);
         sNxInt.reserve(clCount * 80); sNyInt.reserve(clCount * 80);
-        sNxBnd.reserve(clCount * 40); sNyBnd.reserve(clCount * 40);
-        if (!hasUvs) sCav.reserve(clCount * 96);
-        else { sUvU.reserve(clCount * 96); sUvV.reserve(clCount * 96); }
-        sRawBits.bytes.reserve(clCount * 128);
+        sNxBnd.reserve(clCount * 32); sNyBnd.reserve(clCount * 32);
+        if (!hasUvs) sCav.reserve(clCount * 80);
+        else { sUvU.reserve(clCount * 80); sUvV.reserve(clCount * 80); }
+        sRawBits.bytes.reserve(clCount * 112);
 
+        // Per-page deterministic seam hash table (exact match to TS decoder!)
+        std::array<int32_t, 8192> htHead;
+        htHead.fill(-1);
+        std::vector<int32_t> svNext, svKeyLo, svKeyHi, svGx, svGy, svGz;
+        std::vector<uint8_t> svCav, svHasAttr, svNx, svNy, svHasNor, svRevNextCnt, svRevPrevCnt;
+        std::vector<uint16_t> svU, svV, svGeoCnt;
+        std::vector<double> svGeoX, svGeoY, svGeoZ;
+        std::vector<int32_t> svRevNext, svRevPrev; // 4 slots per sid
+        const size_t estSv = static_cast<size_t>(clCount) * 48 + 64;
+        svNext.reserve(estSv); svKeyLo.reserve(estSv); svKeyHi.reserve(estSv);
+        svGx.reserve(estSv); svGy.reserve(estSv); svGz.reserve(estSv);
+        svCav.reserve(estSv); svHasAttr.reserve(estSv); svNx.reserve(estSv); svNy.reserve(estSv);
+        svHasNor.reserve(estSv); svRevNextCnt.reserve(estSv); svRevPrevCnt.reserve(estSv);
+        svU.reserve(estSv); svV.reserve(estSv); svGeoCnt.reserve(estSv);
+        svGeoX.reserve(estSv); svGeoY.reserve(estSv); svGeoZ.reserve(estSv);
+        svRevNext.reserve(estSv * 4); svRevPrev.reserve(estSv * 4);
+
+        auto findOrInsertSeamVert = [&](uint32_t x, uint32_t y, uint32_t z) -> int32_t {
+            uint32_t h = ((x * 73856093u) ^ (y * 19349663u) ^ (z * 83492791u)) & 8191u;
+            int32_t kLo = static_cast<int32_t>((x & 0x7FFFu) | ((y & 0x7FFFu) << 15));
+            int32_t kHi = static_cast<int32_t>(z & 0x7FFFu);
+            for (int32_t id = htHead[h]; id >= 0; id = svNext[id]) {
+                if (svKeyLo[id] == kLo && svKeyHi[id] == kHi) return id;
+            }
+            int32_t id = static_cast<int32_t>(svNext.size());
+            svNext.push_back(htHead[h]);
+            htHead[h] = id;
+            svKeyLo.push_back(kLo);
+            svKeyHi.push_back(kHi);
+            svGx.push_back(static_cast<int32_t>(x));
+            svGy.push_back(static_cast<int32_t>(y));
+            svGz.push_back(static_cast<int32_t>(z));
+            svCav.push_back(0);
+            svHasAttr.push_back(0);
+            svNx.push_back(0);
+            svNy.push_back(0);
+            svHasNor.push_back(0);
+            svU.push_back(0);
+            svV.push_back(0);
+            svGeoCnt.push_back(0);
+            svGeoX.push_back(0.0);
+            svGeoY.push_back(0.0);
+            svGeoZ.push_back(0.0);
+            svRevNextCnt.push_back(0);
+            svRevPrevCnt.push_back(0);
+            svRevNext.resize(static_cast<size_t>(id + 1) * 4, -1);
+            svRevPrev.resize(static_cast<size_t>(id + 1) * 4, -1);
+            return id;
+        };
+
+        std::vector<PageClusterPass1> pageCl(clCount);
         int32_t prevClX0 = 0, prevClY0 = 0, prevClZ0 = 0;
         int32_t prevClU0 = 32768, prevClV0 = 32768;
 
+        // Page Pass 1: Edgebreaker + Topology + Seam-Edge Zippering + Seam Attr Copy + GeoN Accumulation
         for (uint32_t c = 0; c < clCount; ++c) {
             const auto& ref = page.clusterRefs[c];
             const ClusterBuild& cl = levels[ref.first][ref.second];
             const ClusterBitPackInfo& pInfo = levelPackInfo[ref.first][ref.second];
+            PageClusterPass1& pc1 = pageCl[c];
 
             const uint32_t nv = static_cast<uint32_t>(cl.globalVerts.size());
             const uint32_t nt = static_cast<uint32_t>(cl.localIndices.size() / 3);
+            pc1.nv = nv;
             clHdrBytes.push_back(static_cast<uint8_t>(nv));
             clHdrBytes.push_back(static_cast<uint8_t>(nt));
             sEb.insert(sEb.end(), pInfo.ebCodes.begin(), pInfo.ebCodes.end());
             sEbExtra.insert(sEbExtra.end(), pInfo.ebExtra.begin(), pInfo.ebExtra.end());
 
-            uint32_t gx[256], gy[256], gz[256], nx[256], ny[256], cav[256], u16[256], v16[256];
+            uint32_t gx[256], gy[256], gz[256], cav[256], u16[256], v16[256];
             for (uint32_t i = 0; i < nv; ++i) {
                 uint32_t gv = cl.globalVerts[i];
                 quantGrid.quantize(mesh.positions[gv], gx[i], gy[i], gz[i]);
+                uint32_t qnx = 128, qny = 128;
                 packOctDeterministic(mesh.normals[gv].x, mesh.normals[gv].y, mesh.normals[gv].z,
-                                     127, 128, 0xFFu, nx[i], ny[i]);
+                                     127, 128, 0xFFu, qnx, qny);
+                pc1.nx[i] = static_cast<uint8_t>(qnx);
+                pc1.ny[i] = static_cast<uint8_t>(qny);
                 cav[i] = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(std::floor(mesh.cavity[gv] * 63.0f + 0.5f)), 0, 63)) & 0x3Fu;
                 if (hasUvs) {
                     u16[i] = quantizeUvLinear(mesh.uvs[gv].u);
@@ -2020,25 +2140,35 @@ inline DagBuildStats buildAndWriteVgm(
                 if (heOpp[c0 * nv + a] < 0) heOpp[c0 * nv + a] = static_cast<int16_t>(b);
             }
 
-            uint8_t isBnd[256] = {0};
+            std::memset(pc1.isBnd, 0, nv);
+            std::memset(pc1.adjCnt, 0, nv);
             uint8_t parCnt[256] = {0};
             uint8_t parA[256 * 4], parB[256 * 4], parC[256 * 4];
-            uint8_t adjCnt[256] = {0};
-            uint8_t adjV[256 * 8];
+            uint8_t bndFromCnt[256] = {0}, bndToCnt[256] = {0};
+            uint8_t bndFrom[256 * 4], bndTo[256 * 4];
+            uint8_t bndEdgeU[384], bndEdgeV[384];
+            uint32_t bndEdgeCnt = 0;
+
             for (uint32_t t = 0; t < nt; ++t) {
                 uint32_t a = cl.localIndices[t * 3 + 0];
                 uint32_t b = cl.localIndices[t * 3 + 1];
                 uint32_t c0 = cl.localIndices[t * 3 + 2];
-                if (heOpp[b * nv + a] < 0) { isBnd[a] = 1u; isBnd[b] = 1u; }
-                if (heOpp[c0 * nv + b] < 0) { isBnd[b] = 1u; isBnd[c0] = 1u; }
-                if (heOpp[a * nv + c0] < 0) { isBnd[c0] = 1u; isBnd[a] = 1u; }
                 const uint32_t vs[3] = {a, b, c0};
                 for (int k = 0; k < 3; ++k) {
                     uint32_t u = vs[k];
                     uint32_t v = vs[(k + 1) % 3];
                     uint32_t w = vs[(k + 2) % 3];
+                    int16_t opp = heOpp[v * nv + u];
+                    if (opp < 0) {
+                        pc1.isBnd[u] = 1u;
+                        pc1.isBnd[v] = 1u;
+                        bndEdgeU[bndEdgeCnt] = static_cast<uint8_t>(u);
+                        bndEdgeV[bndEdgeCnt] = static_cast<uint8_t>(v);
+                        bndEdgeCnt++;
+                        if (u < v && bndFromCnt[v] < 4u) bndFrom[v * 4u + bndFromCnt[v]++] = static_cast<uint8_t>(u);
+                        if (v < u && bndToCnt[u] < 4u) bndTo[u * 4u + bndToCnt[u]++] = static_cast<uint8_t>(v);
+                    }
                     if (u < w && v < w) {
-                        int16_t opp = heOpp[v * nv + u];
                         if (opp >= 0 && static_cast<uint32_t>(opp) < w && parCnt[w] < 4u) {
                             uint32_t slot = w * 4u + parCnt[w]++;
                             parA[slot] = static_cast<uint8_t>(u);
@@ -2047,144 +2177,245 @@ inline DagBuildStats buildAndWriteVgm(
                         }
                     }
                     if (u < v) {
-                        if (adjCnt[v] < 8u) adjV[v * 8u + adjCnt[v]++] = static_cast<uint8_t>(u);
+                        if (pc1.adjCnt[v] < 8u) pc1.adjV[v * 8u + pc1.adjCnt[v]++] = static_cast<uint8_t>(u);
                     } else if (v < u) {
-                        if (adjCnt[u] < 8u) adjV[u * 8u + adjCnt[u]++] = static_cast<uint8_t>(v);
+                        if (pc1.adjCnt[u] < 8u) pc1.adjV[u * 8u + pc1.adjCnt[u]++] = static_cast<uint8_t>(v);
                     }
                 }
             }
 
-            // Pass 1: Multi-Parallelogram + Wiener-3/4 Plane-Lifting + Midpoint Cavity / Integer Affine UV
+            // Vertex Pass 1: Seam-Edge Zippering + Multi-Parallelogram/Wiener + Seam Attr Copy
             for (uint32_t i = 0; i < nv; ++i) {
                 const uint32_t nPar = parCnt[i];
-                int32_t px = prevClX0, py = prevClY0, pz = prevClZ0;
-                int32_t pcav = 32;
-                int32_t pu = prevClU0, pv = prevClV0;
-                int32_t refA = -1, refB = -1, refC = -1;
+                const int32_t refA = nPar > 0u ? static_cast<int32_t>(parA[i * 4u]) : -1;
+                const int32_t refB = nPar > 0u ? static_cast<int32_t>(parB[i * 4u]) : -1;
+                const int32_t refC = nPar > 0u ? static_cast<int32_t>(parC[i * 4u]) : -1;
 
-                if (nPar > 0u) {
-                    int64_t sumX = 0, sumY = 0, sumZ = 0, sumCav = 0, sumU = 0, sumV = 0;
-                    const uint32_t base = i * 4u;
-                    refA = parA[base]; refB = parB[base]; refC = parC[base];
-                    for (uint32_t k = 0; k < nPar; ++k) {
-                        uint32_t a = parA[base + k], b = parB[base + k], c0 = parC[base + k];
-                        sumX += static_cast<int32_t>(gx[a]) + static_cast<int32_t>(gx[b]) - static_cast<int32_t>(gx[c0]);
-                        sumY += static_cast<int32_t>(gy[a]) + static_cast<int32_t>(gy[b]) - static_cast<int32_t>(gy[c0]);
-                        sumZ += static_cast<int32_t>(gz[a]) + static_cast<int32_t>(gz[b]) - static_cast<int32_t>(gz[c0]);
-                        sumCav += static_cast<int32_t>(cav[a]) + static_cast<int32_t>(cav[b]);
-                        sumU += static_cast<int32_t>(u16[a]) + static_cast<int32_t>(u16[b]) - static_cast<int32_t>(u16[c0]);
-                        sumV += static_cast<int32_t>(v16[a]) + static_cast<int32_t>(v16[b]) - static_cast<int32_t>(v16[c0]);
-                    }
-                    px = roundDivExact(sumX, nPar);
-                    py = roundDivExact(sumY, nPar);
-                    pz = roundDivExact(sumZ, nPar);
-                    pcav = static_cast<int32_t>((sumCav + static_cast<int64_t>(nPar)) / (2LL * static_cast<int64_t>(nPar)));
-                    pu = roundDivExact(sumU, nPar);
-                    pv = roundDivExact(sumV, nPar);
-                } else if (adjCnt[i] > 0u) {
-                    int64_t sumX = 0, sumY = 0, sumZ = 0, sumCav = 0, sumU = 0, sumV = 0;
-                    const uint32_t kCnt = adjCnt[i];
-                    const uint32_t base = i * 8u;
-                    for (uint32_t k = 0; k < kCnt; ++k) {
-                        uint32_t u = adjV[base + k];
-                        sumX += gx[u]; sumY += gy[u]; sumZ += gz[u];
-                        sumCav += cav[u]; sumU += u16[u]; sumV += v16[u];
-                    }
-                    px = roundDivExact(sumX, kCnt);
-                    py = roundDivExact(sumY, kCnt);
-                    pz = roundDivExact(sumZ, kCnt);
-                    pcav = roundDivExact(sumCav, kCnt);
-                    pu = roundDivExact(sumU, kCnt);
-                    pv = roundDivExact(sumV, kCnt);
-                } else if (i > 0u) {
-                    px = static_cast<int32_t>(gx[i - 1]);
-                    py = static_cast<int32_t>(gy[i - 1]);
-                    pz = static_cast<int32_t>(gz[i - 1]);
-                    pcav = static_cast<int32_t>(cav[i - 1]);
-                    pu = static_cast<int32_t>(u16[i - 1]);
-                    pv = static_cast<int32_t>(v16[i - 1]);
-                }
-
-                int32_t dx = static_cast<int32_t>(gx[i]) - px;
-                int32_t dy = static_cast<int32_t>(gy[i]) - py;
-                int32_t dz = static_cast<int32_t>(gz[i]) - pz;
-                int32_t ldx = dx, ldy = dy, ldz = dz;
-                if (refC >= 0) {
-                    int64_t e1x = static_cast<int32_t>(gx[refA]) - static_cast<int32_t>(gx[refC]);
-                    int64_t e1y = static_cast<int32_t>(gy[refA]) - static_cast<int32_t>(gy[refC]);
-                    int64_t e1z = static_cast<int32_t>(gz[refA]) - static_cast<int32_t>(gz[refC]);
-                    int64_t e2x = static_cast<int32_t>(gx[refB]) - static_cast<int32_t>(gx[refC]);
-                    int64_t e2y = static_cast<int32_t>(gy[refB]) - static_cast<int32_t>(gy[refC]);
-                    int64_t e2z = static_cast<int32_t>(gz[refB]) - static_cast<int32_t>(gz[refC]);
-                    int64_t nxT = e1y * e2z - e1z * e2y;
-                    int64_t nyT = e1z * e2x - e1x * e2z;
-                    int64_t nzT = e1x * e2y - e1y * e2x;
-                    int64_t ax = std::abs(nxT), ay = std::abs(nyT), az = std::abs(nzT);
-                    if (az >= ax && az >= ay && az > 0) {
-                        ldz = dz - static_cast<int32_t>((-3LL * (nxT * dx + nyT * dy)) / (4LL * nzT));
-                    } else if (ay >= ax && ay > 0) {
-                        ldy = dy - static_cast<int32_t>((-3LL * (nxT * dx + nzT * dz)) / (4LL * nyT));
-                    } else if (ax > 0) {
-                        ldx = dx - static_cast<int32_t>((-3LL * (nyT * dy + nzT * dz)) / (4LL * nxT));
-                    }
-                    pushExpSym192(sDxP, sRawBits, ldx);
-                    pushExpSym192(sDyP, sRawBits, ldy);
-                    pushExpSym192(sDzP, sRawBits, ldz);
-                } else {
-                    pushExpSym192(sDxO, sRawBits, ldx);
-                    pushExpSym192(sDyO, sRawBits, ldy);
-                    pushExpSym192(sDzO, sRawBits, ldz);
-                }
-
-                if (!hasUvs) {
-                    int32_t dc = (static_cast<int32_t>(cav[i]) - pcav) & 0x3F;
-                    if (dc >= 32) dc -= 64;
-                    sCav.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(dc) << 1) ^ static_cast<uint32_t>(dc >> 31)) & 0x3Fu));
-                } else {
-                    // Exact integer 3D-guided affine UV prediction (0 FP ops -> 100% bit-exact C++ <-> JS!)
-                    if (refC >= 0) {
-                        int32_t e1x = static_cast<int32_t>(gx[refA]) - static_cast<int32_t>(gx[refC]);
-                        int32_t e1y = static_cast<int32_t>(gy[refA]) - static_cast<int32_t>(gy[refC]);
-                        int32_t e1z = static_cast<int32_t>(gz[refA]) - static_cast<int32_t>(gz[refC]);
-                        int32_t e2x = static_cast<int32_t>(gx[refB]) - static_cast<int32_t>(gx[refC]);
-                        int32_t e2y = static_cast<int32_t>(gy[refB]) - static_cast<int32_t>(gy[refC]);
-                        int32_t e2z = static_cast<int32_t>(gz[refB]) - static_cast<int32_t>(gz[refC]);
-                        int32_t dpx = static_cast<int32_t>(gx[i]) - static_cast<int32_t>(gx[refC]);
-                        int32_t dpy = static_cast<int32_t>(gy[i]) - static_cast<int32_t>(gy[refC]);
-                        int32_t dpz = static_cast<int32_t>(gz[i]) - static_cast<int32_t>(gz[refC]);
-                        int32_t maxC = std::max({std::abs(e1x), std::abs(e1y), std::abs(e1z),
-                                                 std::abs(e2x), std::abs(e2y), std::abs(e2z),
-                                                 std::abs(dpx), std::abs(dpy), std::abs(dpz)});
-                        int sh = 0;
-                        while (maxC > 255) { maxC >>= 1; sh++; }
-                        int64_t a1x = e1x >> sh, a1y = e1y >> sh, a1z = e1z >> sh;
-                        int64_t a2x = e2x >> sh, a2y = e2y >> sh, a2z = e2z >> sh;
-                        int64_t bpx = dpx >> sh, bpy = dpy >> sh, bpz = dpz >> sh;
-                        int64_t d11 = a1x * a1x + a1y * a1y + a1z * a1z;
-                        int64_t d12 = a1x * a2x + a1y * a2y + a1z * a2z;
-                        int64_t d22 = a2x * a2x + a2y * a2y + a2z * a2z;
-                        int64_t det = d11 * d22 - d12 * d12;
-                        if (det > 0) {
-                            int64_t r1 = bpx * a1x + bpy * a1y + bpz * a1z;
-                            int64_t r2 = bpx * a2x + bpy * a2y + bpz * a2z;
-                            int64_t alQ = ((r1 * d22 - r2 * d12) * 256LL) / det;
-                            int64_t beQ = ((d11 * r2 - d12 * r1) * 256LL) / det;
-                            if (alQ > -1024 && alQ < 1024 && beQ > -1024 && beQ < 1024) {
-                                int32_t duA = ((static_cast<int32_t>(u16[refA]) - static_cast<int32_t>(u16[refC]) + 32768) & 0xFFFF) - 32768;
-                                int32_t duB = ((static_cast<int32_t>(u16[refB]) - static_cast<int32_t>(u16[refC]) + 32768) & 0xFFFF) - 32768;
-                                int32_t dvA = ((static_cast<int32_t>(v16[refA]) - static_cast<int32_t>(v16[refC]) + 32768) & 0xFFFF) - 32768;
-                                int32_t dvB = ((static_cast<int32_t>(v16[refB]) - static_cast<int32_t>(v16[refC]) + 32768) & 0xFFFF) - 32768;
-                                pu = (static_cast<int32_t>(u16[refC]) + static_cast<int32_t>((alQ * duA + beQ * duB) / 256LL)) & 0xFFFF;
-                                pv = (static_cast<int32_t>(v16[refC]) + static_cast<int32_t>((alQ * dvA + beQ * dvB) / 256LL)) & 0xFFFF;
-                            }
+                bool zipped = false;
+                int32_t hitSid = -1;
+                if (pc1.isBnd[i] && (bndFromCnt[i] > 0u || bndToCnt[i] > 0u)) {
+                    int32_t cand[3];
+                    int candCnt = 0;
+                    for (uint32_t k = 0; k < bndFromCnt[i] && candCnt < 3; ++k) {
+                        int32_t uSid = pc1.seamId[bndFrom[i * 4u + k]];
+                        if (uSid < 0) continue;
+                        uint8_t rCnt = svRevNextCnt[uSid];
+                        for (uint8_t r = 0; r < rCnt && candCnt < 3; ++r) {
+                            int32_t tSid = svRevNext[static_cast<size_t>(uSid) * 4 + r];
+                            bool dup = false;
+                            for (int m = 0; m < candCnt; ++m) if (cand[m] == tSid) { dup = true; break; }
+                            if (!dup) cand[candCnt++] = tSid;
                         }
                     }
-                    int32_t du = (static_cast<int32_t>(u16[i]) - pu) & 0xFFFF;
-                    if (du >= 32768) du -= 65536;
-                    int32_t dv = (static_cast<int32_t>(v16[i]) - pv) & 0xFFFF;
-                    if (dv >= 32768) dv -= 65536;
-                    pushExpSym192(sUvU, sRawBits, du);
-                    pushExpSym192(sUvV, sRawBits, dv);
+                    for (uint32_t k = 0; k < bndToCnt[i] && candCnt < 3; ++k) {
+                        int32_t uSid = pc1.seamId[bndTo[i * 4u + k]];
+                        if (uSid < 0) continue;
+                        uint8_t rCnt = svRevPrevCnt[uSid];
+                        for (uint8_t r = 0; r < rCnt && candCnt < 3; ++r) {
+                            int32_t tSid = svRevPrev[static_cast<size_t>(uSid) * 4 + r];
+                            bool dup = false;
+                            for (int m = 0; m < candCnt; ++m) if (cand[m] == tSid) { dup = true; break; }
+                            if (!dup) cand[candCnt++] = tSid;
+                        }
+                    }
+                    if (candCnt > 0) {
+                        int matchIdx = -1;
+                        for (int m = 0; m < candCnt; ++m) {
+                            int32_t cs = cand[m];
+                            if (svGx[cs] == static_cast<int32_t>(gx[i]) &&
+                                svGy[cs] == static_cast<int32_t>(gy[i]) &&
+                                svGz[cs] == static_cast<int32_t>(gz[i])) {
+                                matchIdx = m;
+                                break;
+                            }
+                        }
+                        sZip.push_back(static_cast<uint8_t>(matchIdx + 1));
+                        if (matchIdx >= 0) {
+                            zipped = true;
+                            hitSid = cand[matchIdx];
+                        }
+                    }
+                }
+
+                if (!zipped) {
+                    int32_t px = prevClX0, py = prevClY0, pz = prevClZ0;
+                    if (nPar > 0u) {
+                        int64_t sumX = 0, sumY = 0, sumZ = 0;
+                        const uint32_t base = i * 4u;
+                        for (uint32_t k = 0; k < nPar; ++k) {
+                            uint32_t a = parA[base + k], b = parB[base + k], c0 = parC[base + k];
+                            sumX += static_cast<int32_t>(gx[a]) + static_cast<int32_t>(gx[b]) - static_cast<int32_t>(gx[c0]);
+                            sumY += static_cast<int32_t>(gy[a]) + static_cast<int32_t>(gy[b]) - static_cast<int32_t>(gy[c0]);
+                            sumZ += static_cast<int32_t>(gz[a]) + static_cast<int32_t>(gz[b]) - static_cast<int32_t>(gz[c0]);
+                        }
+                        px = roundDivExact(sumX, nPar);
+                        py = roundDivExact(sumY, nPar);
+                        pz = roundDivExact(sumZ, nPar);
+                        int32_t dx = static_cast<int32_t>(gx[i]) - px;
+                        int32_t dy = static_cast<int32_t>(gy[i]) - py;
+                        int32_t dz = static_cast<int32_t>(gz[i]) - pz;
+                        int32_t ldx = dx, ldy = dy, ldz = dz;
+                        int64_t e1x = static_cast<int32_t>(gx[refA]) - static_cast<int32_t>(gx[refC]);
+                        int64_t e1y = static_cast<int32_t>(gy[refA]) - static_cast<int32_t>(gy[refC]);
+                        int64_t e1z = static_cast<int32_t>(gz[refA]) - static_cast<int32_t>(gz[refC]);
+                        int64_t e2x = static_cast<int32_t>(gx[refB]) - static_cast<int32_t>(gx[refC]);
+                        int64_t e2y = static_cast<int32_t>(gy[refB]) - static_cast<int32_t>(gy[refC]);
+                        int64_t e2z = static_cast<int32_t>(gz[refB]) - static_cast<int32_t>(gz[refC]);
+                        int64_t nxT = e1y * e2z - e1z * e2y;
+                        int64_t nyT = e1z * e2x - e1x * e2z;
+                        int64_t nzT = e1x * e2y - e1y * e2x;
+                        int64_t ax = std::abs(nxT), ay = std::abs(nyT), az = std::abs(nzT);
+                        if (az >= ax && az >= ay && az > 0) {
+                            ldz = dz - static_cast<int32_t>((-3LL * (nxT * dx + nyT * dy)) / (4LL * nzT));
+                        } else if (ay >= ax && ay > 0) {
+                            ldy = dy - static_cast<int32_t>((-3LL * (nxT * dx + nzT * dz)) / (4LL * nyT));
+                        } else if (ax > 0) {
+                            ldx = dx - static_cast<int32_t>((-3LL * (nyT * dy + nzT * dz)) / (4LL * nxT));
+                        }
+                        pushExpSym192(sDxP, sRawBits, ldx);
+                        pushExpSym192(sDyP, sRawBits, ldy);
+                        pushExpSym192(sDzP, sRawBits, ldz);
+                    } else {
+                        if (pc1.adjCnt[i] > 0u) {
+                            int64_t sumX = 0, sumY = 0, sumZ = 0;
+                            const uint32_t kCnt = pc1.adjCnt[i];
+                            const uint32_t base = i * 8u;
+                            for (uint32_t k = 0; k < kCnt; ++k) {
+                                uint32_t u = pc1.adjV[base + k];
+                                sumX += gx[u]; sumY += gy[u]; sumZ += gz[u];
+                            }
+                            px = roundDivExact(sumX, kCnt);
+                            py = roundDivExact(sumY, kCnt);
+                            pz = roundDivExact(sumZ, kCnt);
+                        } else if (i > 0u) {
+                            px = static_cast<int32_t>(gx[i - 1]);
+                            py = static_cast<int32_t>(gy[i - 1]);
+                            pz = static_cast<int32_t>(gz[i - 1]);
+                        }
+                        pushExpSym192(sDxO, sRawBits, static_cast<int32_t>(gx[i]) - px);
+                        pushExpSym192(sDyO, sRawBits, static_cast<int32_t>(gy[i]) - py);
+                        pushExpSym192(sDzO, sRawBits, static_cast<int32_t>(gz[i]) - pz);
+                    }
+                }
+
+                int32_t sid = -1;
+                if (pc1.isBnd[i]) {
+                    sid = zipped ? hitSid : findOrInsertSeamVert(gx[i], gy[i], gz[i]);
+                }
+                pc1.seamId[i] = sid;
+
+                // Attribute (cavity or UV): check page seam cache first!
+                if (!hasUvs) {
+                    if (sid >= 0 && svHasAttr[sid]) {
+                        if (cav[i] == svCav[sid]) {
+                            sSeamAttr.push_back(0u);
+                        } else {
+                            sSeamAttr.push_back(1u);
+                            int32_t dc = (static_cast<int32_t>(cav[i]) - static_cast<int32_t>(svCav[sid])) & 0x3F;
+                            if (dc >= 32) dc -= 64;
+                            sCav.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(dc) << 1) ^ static_cast<uint32_t>(dc >> 31)) & 0x3Fu));
+                        }
+                    } else {
+                        int32_t pcav = 32;
+                        if (nPar > 0u) {
+                            int64_t sumCav = 0;
+                            const uint32_t base = i * 4u;
+                            for (uint32_t k = 0; k < nPar; ++k) sumCav += static_cast<int32_t>(cav[parA[base + k]]) + static_cast<int32_t>(cav[parB[base + k]]);
+                            pcav = static_cast<int32_t>((sumCav + static_cast<int64_t>(nPar)) / (2LL * static_cast<int64_t>(nPar)));
+                        } else if (pc1.adjCnt[i] > 0u) {
+                            int64_t sumCav = 0;
+                            const uint32_t kCnt = pc1.adjCnt[i];
+                            const uint32_t base = i * 8u;
+                            for (uint32_t k = 0; k < kCnt; ++k) sumCav += cav[pc1.adjV[base + k]];
+                            pcav = roundDivExact(sumCav, kCnt);
+                        } else if (i > 0u) {
+                            pcav = static_cast<int32_t>(cav[i - 1]);
+                        }
+                        int32_t dc = (static_cast<int32_t>(cav[i]) - pcav) & 0x3F;
+                        if (dc >= 32) dc -= 64;
+                        sCav.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(dc) << 1) ^ static_cast<uint32_t>(dc >> 31)) & 0x3Fu));
+                        if (sid >= 0) { svCav[sid] = static_cast<uint8_t>(cav[i]); svHasAttr[sid] = 1u; }
+                    }
+                } else {
+                    bool needUvEnc = true;
+                    if (sid >= 0 && svHasAttr[sid]) {
+                        if (u16[i] == svU[sid] && v16[i] == svV[sid]) {
+                            sSeamAttr.push_back(0u);
+                            needUvEnc = false;
+                        } else {
+                            sSeamAttr.push_back(1u);
+                        }
+                    }
+                    if (needUvEnc) {
+                        int32_t pu = prevClU0, pv = prevClV0;
+                        if (nPar > 0u) {
+                            int64_t sumU = 0, sumV = 0;
+                            const uint32_t base = i * 4u;
+                            for (uint32_t k = 0; k < nPar; ++k) {
+                                uint32_t a = parA[base + k], b = parB[base + k], c0 = parC[base + k];
+                                sumU += static_cast<int32_t>(u16[a]) + static_cast<int32_t>(u16[b]) - static_cast<int32_t>(u16[c0]);
+                                sumV += static_cast<int32_t>(v16[a]) + static_cast<int32_t>(v16[b]) - static_cast<int32_t>(v16[c0]);
+                            }
+                            pu = roundDivExact(sumU, nPar);
+                            pv = roundDivExact(sumV, nPar);
+                            int32_t e1x = static_cast<int32_t>(gx[refA]) - static_cast<int32_t>(gx[refC]);
+                            int32_t e1y = static_cast<int32_t>(gy[refA]) - static_cast<int32_t>(gy[refC]);
+                            int32_t e1z = static_cast<int32_t>(gz[refA]) - static_cast<int32_t>(gz[refC]);
+                            int32_t e2x = static_cast<int32_t>(gx[refB]) - static_cast<int32_t>(gx[refC]);
+                            int32_t e2y = static_cast<int32_t>(gy[refB]) - static_cast<int32_t>(gy[refC]);
+                            int32_t e2z = static_cast<int32_t>(gz[refB]) - static_cast<int32_t>(gz[refC]);
+                            int32_t dpx = static_cast<int32_t>(gx[i]) - static_cast<int32_t>(gx[refC]);
+                            int32_t dpy = static_cast<int32_t>(gy[i]) - static_cast<int32_t>(gy[refC]);
+                            int32_t dpz = static_cast<int32_t>(gz[i]) - static_cast<int32_t>(gz[refC]);
+                            int32_t maxC = std::max({std::abs(e1x), std::abs(e1y), std::abs(e1z),
+                                                     std::abs(e2x), std::abs(e2y), std::abs(e2z),
+                                                     std::abs(dpx), std::abs(dpy), std::abs(dpz)});
+                            int sh = 0;
+                            while (maxC > 255) { maxC >>= 1; sh++; }
+                            int64_t a1x = e1x >> sh, a1y = e1y >> sh, a1z = e1z >> sh;
+                            int64_t a2x = e2x >> sh, a2y = e2y >> sh, a2z = e2z >> sh;
+                            int64_t bpx = dpx >> sh, bpy = dpy >> sh, bpz = dpz >> sh;
+                            int64_t d11 = a1x * a1x + a1y * a1y + a1z * a1z;
+                            int64_t d12 = a1x * a2x + a1y * a2y + a1z * a2z;
+                            int64_t d22 = a2x * a2x + a2y * a2y + a2z * a2z;
+                            int64_t det = d11 * d22 - d12 * d12;
+                            if (det > 0) {
+                                int64_t r1 = bpx * a1x + bpy * a1y + bpz * a1z;
+                                int64_t r2 = bpx * a2x + bpy * a2y + bpz * a2z;
+                                int64_t alQ = ((r1 * d22 - r2 * d12) * 256LL) / det;
+                                int64_t beQ = ((d11 * r2 - d12 * r1) * 256LL) / det;
+                                if (alQ > -1024 && alQ < 1024 && beQ > -1024 && beQ < 1024) {
+                                    int32_t duA = ((static_cast<int32_t>(u16[refA]) - static_cast<int32_t>(u16[refC]) + 32768) & 0xFFFF) - 32768;
+                                    int32_t duB = ((static_cast<int32_t>(u16[refB]) - static_cast<int32_t>(u16[refC]) + 32768) & 0xFFFF) - 32768;
+                                    int32_t dvA = ((static_cast<int32_t>(v16[refA]) - static_cast<int32_t>(v16[refC]) + 32768) & 0xFFFF) - 32768;
+                                    int32_t dvB = ((static_cast<int32_t>(v16[refB]) - static_cast<int32_t>(v16[refC]) + 32768) & 0xFFFF) - 32768;
+                                    pu = (static_cast<int32_t>(u16[refC]) + static_cast<int32_t>((alQ * duA + beQ * duB) / 256LL)) & 0xFFFF;
+                                    pv = (static_cast<int32_t>(v16[refC]) + static_cast<int32_t>((alQ * dvA + beQ * dvB) / 256LL)) & 0xFFFF;
+                                }
+                            }
+                        } else if (pc1.adjCnt[i] > 0u) {
+                            int64_t sumU = 0, sumV = 0;
+                            const uint32_t kCnt = pc1.adjCnt[i];
+                            const uint32_t base = i * 8u;
+                            for (uint32_t k = 0; k < kCnt; ++k) { sumU += u16[pc1.adjV[base + k]]; sumV += v16[pc1.adjV[base + k]]; }
+                            pu = roundDivExact(sumU, kCnt);
+                            pv = roundDivExact(sumV, kCnt);
+                        } else if (i > 0u) {
+                            pu = static_cast<int32_t>(u16[i - 1]);
+                            pv = static_cast<int32_t>(v16[i - 1]);
+                        }
+                        int32_t du = (static_cast<int32_t>(u16[i]) - pu) & 0xFFFF;
+                        if (du >= 32768) du -= 65536;
+                        int32_t dv = (static_cast<int32_t>(v16[i]) - pv) & 0xFFFF;
+                        if (dv >= 32768) dv -= 65536;
+                        pushExpSym192(sUvU, sRawBits, du);
+                        pushExpSym192(sUvV, sRawBits, dv);
+                        if (sid >= 0 && !svHasAttr[sid]) {
+                            svU[sid] = static_cast<uint16_t>(u16[i]);
+                            svV[sid] = static_cast<uint16_t>(v16[i]);
+                            svHasAttr[sid] = 1u;
+                        }
+                    }
                 }
             }
             if (nv > 0) {
@@ -2197,8 +2428,10 @@ inline DagBuildStats buildAndWriteVgm(
                 }
             }
 
-            // Pass 2: Area-weighted smooth geometric normals + interior/boundary split & 0.5x boundary residual prediction
-            double gnx[256] = {0}, gny[256] = {0}, gnz[256] = {0};
+            // Compute cluster area-weighted smooth geometric normals & accumulate across page seams!
+            std::memset(pc1.gnx, 0, nv * sizeof(double));
+            std::memset(pc1.gny, 0, nv * sizeof(double));
+            std::memset(pc1.gnz, 0, nv * sizeof(double));
             for (uint32_t ti = 0; ti < nt; ++ti) {
                 uint32_t n0 = cl.localIndices[ti * 3 + 0];
                 uint32_t n1 = cl.localIndices[ti * 3 + 1];
@@ -2212,67 +2445,134 @@ inline DagBuildStats buildAndWriteVgm(
                 double cx = e1y * e2z - e1z * e2y;
                 double cy = e1z * e2x - e1x * e2z;
                 double cz = e1x * e2y - e1y * e2x;
-                gnx[n0] += cx; gny[n0] += cy; gnz[n0] += cz;
-                gnx[n1] += cx; gny[n1] += cy; gnz[n1] += cz;
-                gnx[n2] += cx; gny[n2] += cy; gnz[n2] += cz;
+                pc1.gnx[n0] += cx; pc1.gny[n0] += cy; pc1.gnz[n0] += cz;
+                pc1.gnx[n1] += cx; pc1.gny[n1] += cy; pc1.gnz[n1] += cz;
+                pc1.gnx[n2] += cx; pc1.gny[n2] += cy; pc1.gnz[n2] += cz;
             }
+            for (uint32_t i = 0; i < nv; ++i) {
+                int32_t sid = pc1.seamId[i];
+                if (sid >= 0) {
+                    svGeoX[sid] += pc1.gnx[i];
+                    svGeoY[sid] += pc1.gny[i];
+                    svGeoZ[sid] += pc1.gnz[i];
+                    svGeoCnt[sid]++;
+                }
+            }
+            // Insert this cluster's directed boundary edges (a -> b) into page reverse-edge zipper tables!
+            for (uint32_t e = 0; e < bndEdgeCnt; ++e) {
+                int32_t sidA = pc1.seamId[bndEdgeU[e]];
+                int32_t sidB = pc1.seamId[bndEdgeV[e]];
+                if (sidA < 0 || sidB < 0) continue;
+                uint8_t nCnt = svRevNextCnt[sidB];
+                if (nCnt < 4u) {
+                    bool dup = false;
+                    for (uint8_t k = 0; k < nCnt; ++k) if (svRevNext[static_cast<size_t>(sidB) * 4 + k] == sidA) { dup = true; break; }
+                    if (!dup) { svRevNext[static_cast<size_t>(sidB) * 4 + nCnt] = sidA; svRevNextCnt[sidB] = nCnt + 1u; }
+                }
+                uint8_t pCnt = svRevPrevCnt[sidA];
+                if (pCnt < 4u) {
+                    bool dup = false;
+                    for (uint8_t k = 0; k < pCnt; ++k) if (svRevPrev[static_cast<size_t>(sidA) * 4 + k] == sidB) { dup = true; break; }
+                    if (!dup) { svRevPrev[static_cast<size_t>(sidA) * 4 + pCnt] = sidB; svRevPrevCnt[sidA] = pCnt + 1u; }
+                }
+            }
+        }
+
+        // Page Pass 2: Page-Wide 360-deg GeoN + Seam Normal Copy + 0.5x Outer-Perimeter Residual Prediction
+        for (uint32_t c = 0; c < clCount; ++c) {
+            const PageClusterPass1& pc1 = pageCl[c];
+            const uint32_t nv = pc1.nv;
             int32_t dnxArr[256], dnyArr[256];
             for (uint32_t i = 0; i < nv; ++i) {
-                uint32_t pgnx = 128, pgny = 128;
-                packOctDeterministic(gnx[i], gny[i], gnz[i], 127, 128, 0xFFu, pgnx, pgny);
-                int32_t dnx = (static_cast<int32_t>(nx[i]) - static_cast<int32_t>(pgnx)) & 0xFF;
-                if (dnx >= 128) dnx -= 256;
-                int32_t dny = (static_cast<int32_t>(ny[i]) - static_cast<int32_t>(pgny)) & 0xFF;
-                if (dny >= 128) dny -= 256;
-                dnxArr[i] = dnx;
-                dnyArr[i] = dny;
-                if (isBnd[i]) {
-                    int32_t sxR = 0, syR = 0, kR = 0;
-                    const uint32_t kCnt = adjCnt[i];
-                    const uint32_t base = i * 8u;
-                    for (uint32_t k = 0; k < kCnt; ++k) {
-                        uint32_t u = adjV[base + k];
-                        if (isBnd[u]) { sxR += dnxArr[u]; syR += dnyArr[u]; kR++; }
-                    }
-                    int32_t pRx = kR > 0 ? (sxR / (2 * kR)) : 0;
-                    int32_t pRy = kR > 0 ? (syR / (2 * kR)) : 0;
-                    int32_t rdx = (dnx - pRx) & 0xFF; if (rdx >= 128) rdx -= 256;
-                    int32_t rdy = (dny - pRy) & 0xFF; if (rdy >= 128) rdy -= 256;
-                    sNxBnd.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(rdx) << 1) ^ static_cast<uint32_t>(rdx >> 31)) & 0xFFu));
-                    sNyBnd.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(rdy) << 1) ^ static_cast<uint32_t>(rdy >> 31)) & 0xFFu));
-                } else {
+                if (!pc1.isBnd[i]) {
+                    uint32_t pgnx = 128, pgny = 128;
+                    packOctDeterministic(pc1.gnx[i], pc1.gny[i], pc1.gnz[i], 127, 128, 0xFFu, pgnx, pgny);
+                    int32_t dnx = (static_cast<int32_t>(pc1.nx[i]) - static_cast<int32_t>(pgnx)) & 0xFF;
+                    if (dnx >= 128) dnx -= 256;
+                    int32_t dny = (static_cast<int32_t>(pc1.ny[i]) - static_cast<int32_t>(pgny)) & 0xFF;
+                    if (dny >= 128) dny -= 256;
+                    dnxArr[i] = dnx;
+                    dnyArr[i] = dny;
                     sNxInt.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(dnx) << 1) ^ static_cast<uint32_t>(dnx >> 31)) & 0xFFu));
                     sNyInt.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(dny) << 1) ^ static_cast<uint32_t>(dny >> 31)) & 0xFFu));
+                } else {
+                    int32_t sid = pc1.seamId[i];
+                    if (svHasNor[sid]) {
+                        if (pc1.nx[i] == svNx[sid] && pc1.ny[i] == svNy[sid]) {
+                            sSeamNor.push_back(0u);
+                        } else {
+                            sSeamNor.push_back(1u);
+                            int32_t rx = (static_cast<int32_t>(pc1.nx[i]) - static_cast<int32_t>(svNx[sid])) & 0xFF;
+                            if (rx >= 128) rx -= 256;
+                            int32_t ry = (static_cast<int32_t>(pc1.ny[i]) - static_cast<int32_t>(svNy[sid])) & 0xFF;
+                            if (ry >= 128) ry -= 256;
+                            sNxBnd.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(rx) << 1) ^ static_cast<uint32_t>(rx >> 31)) & 0xFFu));
+                            sNyBnd.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(ry) << 1) ^ static_cast<uint32_t>(ry >> 31)) & 0xFFu));
+                        }
+                        dnxArr[i] = 0;
+                        dnyArr[i] = 0;
+                    } else {
+                        uint32_t pgnx = 128, pgny = 128;
+                        packOctDeterministic(svGeoX[sid], svGeoY[sid], svGeoZ[sid], 127, 128, 0xFFu, pgnx, pgny);
+                        int32_t dnx = (static_cast<int32_t>(pc1.nx[i]) - static_cast<int32_t>(pgnx)) & 0xFF;
+                        if (dnx >= 128) dnx -= 256;
+                        int32_t dny = (static_cast<int32_t>(pc1.ny[i]) - static_cast<int32_t>(pgny)) & 0xFF;
+                        if (dny >= 128) dny -= 256;
+                        dnxArr[i] = dnx;
+                        dnyArr[i] = dny;
+                        if (svGeoCnt[sid] >= 2u) {
+                            sNxInt.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(dnx) << 1) ^ static_cast<uint32_t>(dnx >> 31)) & 0xFFu));
+                            sNyInt.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(dny) << 1) ^ static_cast<uint32_t>(dny >> 31)) & 0xFFu));
+                        } else {
+                            int32_t sxR = 0, syR = 0, kR = 0;
+                            const uint32_t kCnt = pc1.adjCnt[i];
+                            const uint32_t base = i * 8u;
+                            for (uint32_t k = 0; k < kCnt; ++k) {
+                                uint32_t u = pc1.adjV[base + k];
+                                if (pc1.isBnd[u]) { sxR += dnxArr[u]; syR += dnyArr[u]; kR++; }
+                            }
+                            int32_t pRx = kR > 0 ? (sxR / (2 * kR)) : 0;
+                            int32_t pRy = kR > 0 ? (syR / (2 * kR)) : 0;
+                            int32_t rdx = (dnx - pRx) & 0xFF; if (rdx >= 128) rdx -= 256;
+                            int32_t rdy = (dny - pRy) & 0xFF; if (rdy >= 128) rdy -= 256;
+                            sNxBnd.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(rdx) << 1) ^ static_cast<uint32_t>(rdx >> 31)) & 0xFFu));
+                            sNyBnd.push_back(static_cast<uint8_t>(((static_cast<uint32_t>(rdy) << 1) ^ static_cast<uint32_t>(rdy >> 31)) & 0xFFu));
+                        }
+                        svNx[sid] = pc1.nx[i];
+                        svNy[sid] = pc1.ny[i];
+                        svHasNor[sid] = 1u;
+                    }
                 }
             }
         }
 
         sRawBits.flush();
 
-        // Assemble self-contained VMZ7 page blob (80-byte header + clHdrBytes + 16 SoA streams):
-        //   [u32 magic="VMZ7", u32 decodedByteSize, u32 clusterCount, u32 flags, u32 streamLens[16], clHdrBytes[clCount*2], 16 SoA streams]
-        const std::vector<uint8_t>* streams[16] = {
-            &sEb, &sEbExtra, &sDxP, &sDyP, &sDzP, &sDxO, &sDyO, &sDzO,
+        // Assemble self-contained VMZ8 page blob (92-byte header + clHdrBytes + 19 SoA streams):
+        //   [u32 magic="VMZ8", u32 decodedByteSize, u32 clusterCount, u32 flags, u32 streamLens[19], clHdrBytes[clCount*2], 19 SoA streams]
+        const std::vector<uint8_t>* streams[19] = {
+            &sEb, &sEbExtra, &sZip, &sSeamAttr, &sSeamNor,
+            &sDxP, &sDyP, &sDzP, &sDxO, &sDyO, &sDzO,
             &sNxInt, &sNyInt, &sNxBnd, &sNyBnd, &sCav, &sUvU, &sUvV, &sRawBits.bytes
         };
         uint32_t streamTotal = 0;
-        for (int s = 0; s < 16; ++s) streamTotal += static_cast<uint32_t>(streams[s]->size());
-        uint32_t blobSize = 16u + 64u + static_cast<uint32_t>(clHdrBytes.size()) + streamTotal;
+        for (int s = 0; s < 19; ++s) streamTotal += static_cast<uint32_t>(streams[s]->size());
+        uint32_t blobSize = 16u + 76u + static_cast<uint32_t>(clHdrBytes.size()) + streamTotal;
         page.vmz3Blob.resize(blobSize);
         uint8_t* dst = page.vmz3Blob.data();
 
-        uint32_t vmzFlags = (hasUvs ? 1u : 0u) | (quantGrid.posBits == 15u ? 2u : 0u) | 8u;
-        uint32_t hdr4[4] = { VMZ7_MAGIC, page.decodedByteSize, clCount, vmzFlags };
+        uint32_t vmzFlags = (hasUvs ? 1u : 0u) | (quantGrid.posBits == 15u ? 2u : 0u) | 16u;
+        uint32_t hdr4[4] = { VMZ8_MAGIC, page.decodedByteSize, clCount, vmzFlags };
         std::memcpy(dst, hdr4, 16);
-        uint32_t slens[16];
-        for (int s = 0; s < 16; ++s) slens[s] = static_cast<uint32_t>(streams[s]->size());
-        std::memcpy(dst + 16, slens, 64);
-        uint32_t off = 80;
+        uint32_t slens[19];
+        for (int s = 0; s < 19; ++s) slens[s] = static_cast<uint32_t>(streams[s]->size());
+        std::memcpy(dst + 16, slens, 76);
+        uint32_t off = 92;
         if (!clHdrBytes.empty()) {
             std::memcpy(dst + off, clHdrBytes.data(), clHdrBytes.size());
             off += static_cast<uint32_t>(clHdrBytes.size());
         }
-        for (int s = 0; s < 16; ++s) {
+        for (int s = 0; s < 19; ++s) {
             if (!streams[s]->empty()) {
                 std::memcpy(dst + off, streams[s]->data(), streams[s]->size());
                 off += static_cast<uint32_t>(streams[s]->size());

@@ -57,11 +57,14 @@ export {
   decodeVzb5Batch,
   VGM2_MAGIC,
   VGM7_MAGIC,
+  VGM8_MAGIC,
   VMZ5_MAGIC,
   VMZ6_MAGIC,
   VMZ7_MAGIC,
+  VMZ8_MAGIC,
   VZB5_MAGIC,
   VZB7_MAGIC,
+  VZB8_MAGIC,
   type DecodedVgmPage,
 } from './meshlet-decoder.ts';
 export { getSharedDecodePool } from './decode-pool.ts';

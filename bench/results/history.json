@@ -3180,5 +3180,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "c52b-vmz8-seam-zipper",
+    "timestamp": "2026-12-04T01:15:55.616Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 49.66,
+      "avgPsnrMasked": 47.12,
+      "avgSsim": 0.9921,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 15.23,
+      "avgResidentMB": 8.73,
+      "avgWireStreamedMB": 4.32,
+      "avgGpuTotalMs": 0.406,
+      "avgRefGpuTotalMs": 1.64,
+      "gpuSpeedupVsRef": 4.04,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 560,
+      "avgConvergeMs": 205.1,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.41,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 146,
+      "midFlightFallbackClusters": 1269,
+      "midFlightInteriorCrackPx": 2,
+      "midFlightPsnr": 22.04,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

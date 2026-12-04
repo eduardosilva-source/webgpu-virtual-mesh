@@ -289,9 +289,10 @@ function ransOrder1EncodeBuf(data, off, totalLen) {
 
 parentPort.on('message', (msg) => {
   const { id, rawBuf, rawLens, prefixBuf, lenTableOffset } = msg;
+  const numChunks = rawLens.length; // 17 for VMZ7/VZB7/VGM7, 20 for VMZ8/VZB8/VGM8
   const rawU8 = new Uint8Array(rawBuf);
-  const chunks = new Array(17);
-  const encLens = new Uint32Array(17);
+  const chunks = new Array(numChunks);
+  const encLens = new Uint32Array(numChunks);
   let off = 0;
   let bodyLen = 0;
 
@@ -307,18 +308,19 @@ parentPort.on('message', (msg) => {
   off += rawLens[1];
   bodyLen += encLens[1];
 
-  // Chunks 2..15: s1..s14 (rANS4)
-  for (let k = 2; k < 16; k++) {
+  // Chunks 2..numChunks-2: predictive streams (rANS4)
+  for (let k = 2; k < numChunks - 1; k++) {
     chunks[k] = rans4EncodeBuf(rawU8, off, rawLens[k]);
     encLens[k] = chunks[k].length;
     off += rawLens[k];
     bodyLen += encLens[k];
   }
 
-  // Chunk 16: sRawBits (raw passthrough)
-  const rbLen = rawLens[16];
-  chunks[16] = rbLen > 0 ? rawU8.subarray(off, off + rbLen) : new Uint8Array(0);
-  encLens[16] = rbLen;
+  // Last chunk: sRawBits (raw passthrough)
+  const rbIdx = numChunks - 1;
+  const rbLen = rawLens[rbIdx];
+  chunks[rbIdx] = rbLen > 0 ? rawU8.subarray(off, off + rbLen) : new Uint8Array(0);
+  encLens[rbIdx] = rbLen;
   bodyLen += rbLen;
 
   const prefixU8 = new Uint8Array(prefixBuf);
@@ -326,12 +328,13 @@ parentPort.on('message', (msg) => {
   const outU8 = new Uint8Array(outBuf);
   const outDv = new DataView(outBuf);
   outU8.set(prefixU8, 0);
-  for (let k = 0; k < 17; k++) {
+  const encTableOff = lenTableOffset + numChunks * 4;
+  for (let k = 0; k < numChunks; k++) {
     outDv.setUint32(lenTableOffset + k * 4, rawLens[k], true);
-    outDv.setUint32(lenTableOffset + 68 + k * 4, encLens[k], true);
+    outDv.setUint32(encTableOff + k * 4, encLens[k], true);
   }
   let writeOff = prefixU8.length;
-  for (let k = 0; k < 17; k++) {
+  for (let k = 0; k < numChunks; k++) {
     if (chunks[k].length > 0) {
       outU8.set(chunks[k], writeOff);
       writeOff += chunks[k].length;

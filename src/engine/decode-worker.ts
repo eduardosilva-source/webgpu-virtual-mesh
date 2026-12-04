@@ -5,8 +5,10 @@ import {
   measureVzb5DecodedBytes,
   VGM2_MAGIC,
   VGM7_MAGIC,
+  VGM8_MAGIC,
   VZB5_MAGIC,
   VZB7_MAGIC,
+  VZB8_MAGIC,
 } from './meshlet-decoder.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
@@ -110,8 +112,8 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
       const rawBytes = Number.isFinite(parsedRaw) ? parsedRaw : buf.byteLength;
       const dv = new DataView(buf);
       const magic = buf.byteLength >= 4 ? dv.getUint32(0, true) : 0;
-      if (magic !== VZB5_MAGIC && magic !== VZB7_MAGIC) {
-        throw new Error('Invalid VZB5/VZB7 batch magic');
+      if (magic !== VZB5_MAGIC && magic !== VZB7_MAGIC && magic !== VZB8_MAGIC) {
+        throw new Error('Invalid VZB5/VZB7/VZB8 batch magic');
       }
       const totalBytes = measureVzb5DecodedBytes(buf, 0);
       const packedBuffer = new ArrayBuffer(totalBytes);
@@ -146,7 +148,7 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
     // VGM7 / VGM2 global cross-asset SoA batch (or legacy VGMM per-asset batch): decode off-thread into ONE packedBuffer!
     const dv = new DataView(buf);
     const topMagic = buf.byteLength >= 8 ? dv.getUint32(0, true) : 0;
-    if (topMagic === VGM2_MAGIC || topMagic === VGM7_MAGIC) {
+    if (topMagic === VGM2_MAGIC || topMagic === VGM7_MAGIC || topMagic === VGM8_MAGIC) {
       const dec = decodeVgm2BatchPacked(buf, msg.extents, wireBytes);
       const transfers: Transferable[] = [dec.packedBuffer];
       for (let g = 0; g < dec.groups.length; g++) {
@@ -203,7 +205,7 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
       const ext = msg.extents[p.assetId];
       if (!ext) continue;
       const subMagic = p.subLen >= 4 ? dv.getUint32(p.subOff, true) : 0;
-      if (subMagic === VZB5_MAGIC || subMagic === VZB7_MAGIC) {
+      if (subMagic === VZB5_MAGIC || subMagic === VZB7_MAGIC || subMagic === VZB8_MAGIC) {
         totalPackedBytes += measureVzb5DecodedBytes(buf, p.subOff);
         const wireShare =
           sumSubLen > 0 ? Math.round((wireBytes * p.subLen) / sumSubLen) : wireBytes;

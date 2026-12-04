@@ -5,8 +5,10 @@ import {
   decodeVzb5Batch,
   VGM2_MAGIC,
   VGM7_MAGIC,
+  VGM8_MAGIC,
   VZB5_MAGIC,
   VZB7_MAGIC,
+  VZB8_MAGIC,
 } from './meshlet-decoder.ts';
 import type { NetworkSimulationConfig, StreamingManager, TransportMode } from './streaming-manager.ts';
 
@@ -400,7 +402,7 @@ export class MultiAssetStreamCoordinator {
 
       const dv = new DataView(buf);
       const topMagic = buf.byteLength >= 8 ? dv.getUint32(0, true) : 0;
-      if (topMagic === VGM2_MAGIC || topMagic === VGM7_MAGIC) {
+      if (topMagic === VGM2_MAGIC || topMagic === VGM7_MAGIC || topMagic === VGM8_MAGIC) {
         const extents: Record<string, Vec3> = {};
         for (let i = 0; i < items.length; i++) {
           const id = items[i].member.assetId;
@@ -458,7 +460,7 @@ export class MultiAssetStreamCoordinator {
         const wireShare =
           sumSubLen > 0 ? Math.round((wireBytesTotal * p.subLen) / sumSubLen) : wireBytesTotal;
         const subMagic = p.subLen >= 4 ? dv.getUint32(p.subOff, true) : 0;
-        if (subMagic === VZB5_MAGIC || subMagic === VZB7_MAGIC) {
+        if (subMagic === VZB5_MAGIC || subMagic === VZB7_MAGIC || subMagic === VZB8_MAGIC) {
           const decoded = decodeVzb5Batch(
             buf,
             member.streaming.meta.header.aabbExtent,

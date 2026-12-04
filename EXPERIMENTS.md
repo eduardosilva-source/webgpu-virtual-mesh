@@ -8,24 +8,24 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 
 ---
 
-## 1. Multi-Axis Pareto Summary (Baseline `d646a55` → Cycle 52A)
+## 1. Multi-Axis Pareto Summary (Baseline `d646a55` → Cycle 52B)
 
-| Axis | Metric | Baseline (`d646a55`) | Cycle 52A | Gain |
+| Axis | Metric | Baseline (`d646a55`) | Cycle 52B | Gain |
 | :--- | :--- | ---: | ---: | ---: |
-| **Steady FPS (`1440×840`)** | 6-View Steady Avg GPU (`bench:perf`) | `10.421 ms` (`96.0 FPS`) | **`1.452 ms` (`688.5 FPS`)** (`0.848 ms` / `1,180 FPS` warmed) | **7.18× faster** (`12.3×` warmed) |
-| **Flight FPS (`1440×840`)** | 3-World Live Flight GPU p50/p95 | `8.79 / 12.12 ms` (`115.1 FPS`) | **`1.47 / 2.10 ms` (`668.4 FPS`)** (`733.7` Fjord, `688.3` Cloister, `583.2` Canyon) | **5.81× faster** (`p95 -82.7%`) |
-| **Hitches & Frame Skips** | rAF Hitches `>40ms / >60ms` | `23 / 1` | **`0 / 0`** (`p95 33.9 ms`, `max 37.0 ms`) | **Eliminated** |
-| **CPU Usage** | Flight Main-Thread CPU p50/p95/Max | `— / 12.5 / 53.3 ms` | **`0.93 / 1.53 / 4.5 ms`** | **8×–12× lower** |
+| **Steady FPS (`1440×840`)** | 6-View Steady Avg GPU (`bench:perf`) | `10.421 ms` (`96.0 FPS`) | **`1.450 ms` (`689.6 FPS`)** (`0.848 ms` / `1,180 FPS` warmed) | **7.19× faster** (`12.3×` warmed) |
+| **Flight FPS (`1440×840`)** | 3-World Live Flight GPU p50/p95 | `8.79 / 12.12 ms` (`115.1 FPS`) | **`1.44 / 2.11 ms` (`673.3 FPS`)** (`749.5` Fjord, `675.7` Cloister, `594.8` Canyon) | **5.85× faster** (`p95 -82.6%`) |
+| **Hitches & Frame Skips** | rAF Hitches `>40ms / >60ms` | `23 / 1` | **`0 / 0`** (`p95 33.93 ms`, `max 35.1 ms`) | **Eliminated** |
+| **CPU Usage** | Flight Main-Thread CPU p50/p95/Max | `— / 12.5 / 53.3 ms` | **`0.90 / 1.67 / 3.0 ms`** | **8×–17× lower** |
 | **Perceptual Quality** | Studio Avg PSNR / SSIM / Cracks | `39.07 dB` / `0.9884` / `0` | **`49.66 dB` / `0.99210` / `0 px`** (`99.00 dB` close-up) | **+10.59 dB, 0 cracks** |
-| **Active Flight & Studio Wire** | 3-World Flight Wire / Studio Wire & VRAM | `~140+ MB` / `11.10 MB` / `17.02 MB` | **`77.37 MB` flight (`-28.6%` vs C51!)** / **`5.25 MB`** Studio wire / **`8.73 MB`** VRAM / **`560 B/f`** | **-52.7% Studio wire, -48.7% VRAM** |
-| **4G Multi-World Convergence** | S4 / S5 / S6 Fast-4G Avg Conv | `1,285 / 985 / 1,213 ms` | **`605 / 505 / 545 ms`** (`S4 15.38 MB`, `S5 24.01 MB`, `S6 22.88 MB`) | **-49% to -55% faster** |
+| **Active Flight & Studio Wire** | 3-World Flight Wire / Studio Wire & VRAM | `~140+ MB` / `11.10 MB` / `17.02 MB` | **`64.06 MB` flight (`-40.9%` vs C51!)** / **`4.32 MB`** Studio wire / **`8.73 MB`** VRAM / **`560 B/f`** | **-61.1% Studio wire, -48.7% VRAM** |
+| **4G Multi-World Convergence** | S4 / S5 / S6 Fast-4G Avg Conv | `1,285 / 985 / 1,213 ms` | **`568 / 452 / 489 ms`** (`S4 12.46 MB`, `S5 20.27 MB`, `S6 19.37 MB`) | **-54% to -60% faster** |
 | **Multi-World Streaming** | S1–S6 Drops / Waste | S5 `35`, S6 `17`, Flight `112` | **`0` drops / `1.00×` waste (6/6)** | **100% zero-drop** |
-| **4G Flight Smoothness** | S2 Flight Avg Fallbacks / GPU | `3,539` / `7.58 ms` | **`561` / `1.54 ms`** | **-84% FB, 4.92× GPU** |
+| **4G Flight Smoothness** | S2 Flight Avg Fallbacks / GPU | `3,539` / `7.58 ms` | **`488` / `1.58 ms`** | **-86% FB, 4.80× GPU** |
 | **Library Architecture** | Demo/World Refs in `src/engine/` | Coupled (`canyon-renderer.ts`) | **`0` refs (100% generic library)** | **Fully decoupled** |
 
 ---
 
-## 2. Multi-World GPU FPS, CPU & Hitch Trajectory (`npm run bench:perf`, Cycles 18–51)
+## 2. Multi-World GPU FPS, CPU & Hitch Trajectory (`npm run bench:perf`, Cycles 18–52)
 
 | Cycle | Commit | Key Optimization | Steady GPU (FPS) | Flight GPU p50/p95 (GPU-FPS) | CPU p95/Max | Hitches >40/60 | Flight Drops | Verdict |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -65,11 +65,12 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 | **50C** | `6f65d2c` | Pre-cached `uvMin`, backface-first tri-cull, idempotent cull/Hi-Z cache, 6f flight shadows | `1.489 ms` (671.7) | `1.49 / 2.81 ms` (632.7) | `1.73 / 2.5 ms` | **`0 / 0`** | **`0`** | **KEEP** |
 | **51A** | `3849afd` | FEM $L^2$ normal/cavity projection, 1D edge QEM, `targetG=8` DAG (44 assets rebuilt) | **`1.437 ms` (695.7)** | `1.50 / 3.00 ms` (632.4) | `1.77 / 3.1 ms` | **`0 / 0`** | **`0`** | **KEEP** |
 | **51B** | `296c967` | Exact ortho shadow scale, watertight `shadowStopLod` cap (-88–93% shadow), single-burst Studio decode | `1.471 ms` (680.0) | **`1.40 / 1.98 ms` (712.0)** | `1.70 / 3.4 ms` | **`0 / 0`** | **`0`** | **KEEP** |
-| **52A** | *(HEAD)* | **`VMZ7` Edgebreaker + `VZB7`/`VGM7` per-stream `rANS4`/Order-1 + 3D spatial page packer (`-28.6%` flight wire!)** | **`1.452 ms` (688.5)** | `1.47 / 2.10 ms` (668.4) | **`1.53 / 4.5 ms`** (`p50 0.93`) | **`0 / 0`** | **`0`** | **KEEP (FINAL)** |
+| **52A** | `305106f` | `VMZ7` Edgebreaker + `VZB7`/`VGM7` per-stream `rANS4`/Order-1 + 3D spatial page packer (`77.37 MB` flight wire, `-28.6%`) | `1.452 ms` (688.5) | `1.47 / 2.10 ms` (668.4) | `1.53 / 4.5 ms` (`p50 0.93`) | **`0 / 0`** | **`0`** | **KEEP** |
+| **52B** | *(HEAD)* | **`VMZ8` inter-cluster seam-edge zippering + seam attr copy + page-wide 360° GeoN (`64.06 MB` flight wire, `-40.9%` vs C51!)** | **`1.450 ms` (689.6)** | **`1.44 / 2.11 ms` (673.3)** | **`1.67 / 3.0 ms`** (`p50 0.90`) | **`0 / 0`** | **`0`** | **KEEP (FINAL)** |
 
 ---
 
-## 3. Studio Ground-Truth Perceptual Trajectory (`npm run bench`, Cycles 0–51)
+## 3. Studio Ground-Truth Perceptual Trajectory (`npm run bench`, Cycles 0–52)
 
 | Cycle | Label | Avg PSNR (dB) | Masked PSNR | Avg SSIM | Cracks | Active Tris | VRAM (MB) | Wire (MB) | Avg GPU (ms) | Speedup | Steady Bus | Avg Conv | Verdict |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -89,11 +90,12 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 | **50** | `cycle50-cpu-lru-gpu` | 40.44 | 37.58 | 0.98965 | **0** | **14.90%** | 13.52 | 8.56 | 0.262 (`0.11` close) | 6.55× | **560** | 179.0 ms | **KEEP** |
 | **51A** | `c51a-fem-l2-g8` | **49.66** | **47.12** | **0.99210** | **0** (`0` stress) | 15.23% | **11.01** | **6.95** | **0.245** (`0.11` close) | **6.40×** | **560** | **169.0 ms** | **KEEP** |
 | **51B** | `c51b-final` | **49.66** | **47.12** | **0.99210** | **0** (`0` stress) | 15.23% | 11.00 | 6.94 | 0.409 (`0.11` close / `0.20` ov) | 3.82×* | **560** | **171.7 ms** | **KEEP** |
-| **52A** | `c52a-final` (`VMZ7`+`rANS4`+3D pack) | **49.66** | **47.12** | **0.99210** | **0** | 15.23% | **8.73** (`-20.6%`!) | **5.25** (`-24.4%`!) | **0.380** (`0.18` micro / `0.23` ov) | **4.31×** | **560** | 184.7 ms | **KEEP (FINAL)** |
+| **52A** | `c52a-final` (`VMZ7`+`rANS4`+3D pack) | **49.66** | **47.12** | **0.99210** | **0** | 15.23% | **8.73** (`-20.6%`!) | 5.25 (`-24.4%`!) | **0.380** (`0.18` micro / `0.23` ov) | **4.31×** | **560** | 184.7 ms | **KEEP** |
+| **52B** | `c52b-vmz8-seam-zipper` (`VMZ8`+`VZB8`) | **49.66** | **47.12** | **0.99210** | **0** | 15.23% | **8.73** | **4.32** (`-37.8%`!) | 0.406 (`0.13` close / `0.18` ov) | 4.04× | **560** | 205.1 ms | **KEEP (FINAL)** |
 
 ---
 
-## 4. Multi-World Streaming Stability & Wire Trajectory (`npm run bench:stream`, Cycles 8–51)
+## 4. Multi-World Streaming Stability & Wire Trajectory (`npm run bench:stream`, Cycles 8–52)
 
 | Cycle | Label | S1 Avg Conv | S1 Wire (Drop) | S2 4G Flight Wire (Drop / AvgFB / GPU) | S3 Tight 32MB Wire (Drop / Waste) | S4 Citadel 16MB 4G (Wire / Drop) | S5 Fjord 56MB 4G (Wire / Conv / Drop) | S6 Cloister 36MB 4G (Wire / Conv / Drop) | Val Errs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -110,11 +112,12 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 | **50** | `cycle50-cpu-lru-gpu` | 252 ms | 15.16 MB (**0**) | 20.24 MB (**0** / 630 / 1.66 ms) | 15.28 MB (**0** / **1.00×**) | 19.04 MB / 855 ms (**0**) | 34.63 MB / 653 ms (**0**) | 37.17 MB / 802 ms (**0**) | **0** |
 | **51A** | `c51a-fem-l2-g8` | **250 ms** | **13.46 MB** (**0**) | **18.13 MB** (**0** / 543 / 1.64 ms) | 13.59 MB (**0** / **1.00×**) | 18.99 MB / **785 ms** (**0**) | **27.72 MB** / 543 ms (**0**) | **36.29 MB** / 835 ms (**0**) | **0** |
 | **51B** | `c51b-final` | 254 ms | 13.55 MB (**0**) | 18.25 MB (**0** / **542** / **1.53 ms**) | 13.47 MB (**0** / **1.00×**) | 19.02 MB / 796 ms (**0**) | 27.72 MB / 537 ms (**0**) | 36.69 MB / 796 ms (**0**) | **0** |
-| **52A** | `c52a-final` | **252 ms** | **11.35 MB** (**0**) | **15.27 MB** (**0** / 561 / 1.54 ms) | **11.45 MB** (**0** / **1.00×**) | **15.38 MB** / **605 ms** (**0**) | **24.01 MB** / **505 ms** (**0**) | **22.88 MB** / **545 ms** (**0**) | **0** |
+| **52A** | `c52a-final` | **252 ms** | 11.35 MB (**0**) | 15.27 MB (**0** / 561 / 1.54 ms) | 11.45 MB (**0** / **1.00×**) | 15.38 MB / 605 ms (**0**) | 24.01 MB / 505 ms (**0**) | 22.88 MB / 545 ms (**0**) | **0** |
+| **52B** | `c52b-vmz8-seam-zipper` | 254 ms | **9.63 MB** (**0**) | **12.91 MB** (**0** / **488** / 1.58 ms) | **9.83 MB** (**0** / **1.00×**) | **12.46 MB** / **568 ms** (**0**) | **20.27 MB** / **452 ms** (**0**) | **19.37 MB** / **489 ms** (**0**) | **0** |
 
 ---
 
-## 5. Detailed Cycle Highlights (Cycles 19–51)
+## 5. Detailed Cycle Highlights (Cycles 19–52)
 
 - **Cycles 19–22 (Hardware VisBuffer, Zero-Hitch Eviction & Indirect Buckets):**
   - Replaced redundant Pre-Z + full forward shading with a single-pass **`r32uint` Hardware Visibility Buffer + deferred screen-tile resolve** (`10.42 → 4.30 ms`), built O(1) amortized batch eviction + 4 MB coalesced staging + global frame install pacing (`53.3 → 4.5 ms` max CPU, **`23/1 → 0/0` hitches**), and added GPU-precomputed `instMvpNorm` + 3-bucket `drawIndirect` (`4.36 → 3.52 ms`, `284 FPS`).
@@ -155,7 +158,7 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
 - **Cycle 51 (`3849afd` → HEAD) — FEM $L^2$ Perceptual Quality Overhaul, `targetG=8` DAG & Watertight Shadow Bypass-Cap (`712 GPU-FPS` Flight!):**
   - **51A (`3849afd`) — Perceptual Visual Quality & Compact DAG (`+9.22 dB` PSNR & `-19–20%` Wire!):** Upgraded [`tools/vgm-builder/cluster_dag.hpp`](tools/vgm-builder/cluster_dag.hpp) with exact 3-point degree-2 Hammer-Stroud area-weighted consistent FEM $L^2$ normal & cavity projection onto simplified cluster groups with Dirichlet-locked seam boundary conditions (eliminating coarse-face normal washout), analytical 1D optimal edge-segment QEM placement (`p(t)=u+t(v-u)` when 3D solve is ill-conditioned), `2×` locked-seam attribute cost + sharper crease/cavity QEM ordering (`18.0/14.0`), and `targetG: 4 → 8` cluster grouping (-46.5% DAG groups, 84% fill on 16 KB pages), rebuilding all 44 `.vgm` assets (**Studio PSNR `40.44 → 49.66 dB` (`+9.22 dB`, `99.00 dB / 1.0000` bit-exact close-up, `52.83 dB` grazing), SSIM `0.98965 → 0.99210`, `0` steady & `0` 4 MB 4G stress cracks, Studio VRAM `-18.6%` (`11.00 MB`) & wire `-18.9%` (`6.94 MB`), S5 Fjord 4G `-20.0%` wire (`27.72 MB`) & `-17.8%` conv (`537 ms`), S4 `44.3 dB @250ms` (`+14.4 dB`), S1/S2/S3 wire `-10–12%`**).
   - **51B (`296c967`) — Watertight Shadow Bypass-Cap, Exact Ortho Shadow Error & Single-Burst Studio Decode (`632 → 712 GPU-FPS` Flight!):** Fixed directional shadow error projection in [`scene-renderer.ts`](src/engine/scene-renderer.ts) & [`virtual_mesh_scene.wgsl`](src/engine/shaders/virtual_mesh_scene.wgsl) to exact orthographic `SHADOW_MAP_SIZE / (2 * shadowHalfExt)` (zero sphere loads in shadow `cull_scene`), added exact per-LOD `maxParentErrBelowLod[32]` bypass isolation + empty shadow bucket skipping, and implemented a 100% mathematically watertight non-bypassed directional shadow LOD cap (`shadowStopLod = maxBypassedLod + 1` in `params1.w` bits `16..23`) preventing ghost-bypass from forcing 24+ shadow instances down to LOD 0 — slashing shadow passes **`-88%` to `-93%`** (`2.09 → 0.31 ms` Canyon, `1.15 → 0.06 ms` Fjord, `1.18 → 0.11 ms` Cloister) with visually verified razor-sharp shadows across all 3 worlds. Also added barycentric derivative identity (`db.x+db.y+db.z==0`) in `fs_vis_tile`, fixed `visMode == 2u / 4u` `rClustersRaw` hot/cold offsets, added single-burst contiguous 2/3-word vertex decode + precomputed PBR terms in [`render_mesh.wgsl`](src/engine/shaders/render_mesh.wgsl), and mip-0 fast-path + 1-tap early-out Hi-Z in [`cull_select.wgsl`](src/engine/shaders/cull_select.wgsl) (**Active Flight `632.7 → 712.0 GPU-FPS` (`+12.5%`: `812.5` Fjord, `716.9` Cloister, `606.7` Canyon), Flight p95 `2.81 → 1.98 ms` (`-29.5%`, sub-2ms!), Steady `680.0 FPS` (`1.471 ms`), S2 4G flight GPU `1.66 → 1.53 ms`, `0/0` hitches, `0` drops, `1.00×` waste, `0` val/console errs**). *(Note: Studio avg GPU variance `0.245–0.409 ms` reflects AMD SMU idle clock-down between sequential `mapAsync` reads; warmed steady Studio remains `0.11–0.20 ms`.)*
-- **Cycle 52A (`VMZ7` Edgebreaker + `VZB7`/`VGM7` Per-Stream `rANS4` & Order-1 `rANS` + 3D Spatial Page Packer — `-28.6%` Flight Wire, `-37.6%` S6 Wire, `-24.4%` Studio Wire!):**
+- **Cycle 52A (`305106f`) — `VMZ7` Edgebreaker + `VZB7`/`VGM7` Per-Stream `rANS4` & Order-1 `rANS` + 3D Spatial Page Packer (`-28.6%` Flight Wire, `-37.6%` S6 Wire, `-24.4%` Studio Wire!):**
   - **Lossless `VMZ7` 16-Stream Predictive Meshlet Codec ([`tools/vgm-builder/vgm_format.hpp`](tools/vgm-builder/vgm_format.hpp), [`tools/vgm-builder/cluster_dag.hpp`](tools/vgm-builder/cluster_dag.hpp)):** Replaced LIFO DFS + Edge-FIFO (`VMZ6`, 11 streams) with **Active-Frontier Edgebreaker** (`0=C, 1=L, 2=R, 3=E, 4=S, 5=B`, implicit first tri & restarts, early stop at `outT == nt`: `~5.6 → ~2.0 bits/tri` AND `-12%` to `-17%` GPU `triDeltaBits` shrinking GPU VRAM `-4.1%` to `-6.0%`), **Multi-Parallelogram** (`<= 4` already-decoded parallelograms) + **in-place Wiener-3/4 exact integer plane-lifting** + **Par vs Other residual stream split**, **Interior vs Boundary normal residual split** (`0.5×` boundary neighbor prediction), **multi-neighbor midpoint 6-bit cavity** for laser scans, **exact integer 3D-guided affine UV prediction** (`-26%` to `-32%` smaller UVs, zero FP ULP drift), and **`K=192` `Exp+RawBits`**.
   - **3D Morton + Nearest-Centroid + Parent-Affinity Page Packer ([`tools/vgm-builder/cluster_dag.hpp`](tools/vgm-builder/cluster_dag.hpp)):** Replaced the old 12-slot largest-byte-size greedy group packer (which had `3.03` unit average LOD 0–1 page 3D diagonal and `92%` cross-parent mixing!) with pure 3D Morton ordering, running-centroid nearest-neighbor packing with `0.65×` shared-parent bonus + outlier orphan distance gates, and in-page 3D Morton cluster sorting — collapsing average LOD 0–1 page 3D diagonal **`4.2×` (`3.03 → 0.72`)** and parent-page fan-in **`-28%` (`4.49 → 3.24`)**, slashing frustum/Hi-Z over-fetch, resident VRAM, and tight-pool eviction thrash across all 45 rebuilt `.vgm` assets (`32,875` pages).
   - **Pre-Warmed 6-Thread `rANS4`/Order-1 Server & Split-Phase Web Worker Decoder ([`server/rans-worker.mjs`](server/rans-worker.mjs), [`server/index.mjs`](server/index.mjs), [`src/engine/rans-codec.ts`](src/engine/rans-codec.ts), [`src/engine/meshlet-decoder.ts`](src/engine/meshlet-decoder.ts), [`src/engine/streaming-manager.ts`](src/engine/streaming-manager.ts)):** Replaced generic cross-stream `zstd l=3` with per-stream 11-bit 4-way interleaved `rANS4` (`8 KB` L1 LUT) + 8-bit 6-context Order-1 `rANS` (`6 KB` L1 LUT) encoded across 6 pre-warmed `worker_threads` (`6–7 ms` wall time for `6×48` concurrent pages, `X-No-Compress: 1`, zero redundant zstd!) and decoded on client Web Workers via 5 compact register-resident phases (`>400 MB/s` rANS decode, `3×` faster cold JIT), plus `rANS4`-tuned `bulkMaxPagesPerBatch = 72`.
@@ -163,3 +166,14 @@ Every architectural, algorithmic, codec, streaming, and shader optimization is m
     - **Active Flight Wire (`bench:perf`):** **`108.41 → 77.37 MB` (`-28.6%`!!)** (`Canyon 21.51 → 16.98`, `Fjord 50.70 → 33.89` `-33.2%`, `Cloister 36.20 → 26.50` `-26.8%`), Steady **`688.5 FPS` (`1.452 ms`)**, CPU **`0.93 / 1.53 ms`**.
     - **Studio (`bench`):** Wire **`6.94 → 5.25 MB` (`-24.4%`!)**, VRAM **`11.00 → 8.73 MB` (`-20.6%`!)**, GPU **`0.409 → 0.380 ms` (`4.31×`)**, bus **`560 B/f`**.
     - **Streaming (`bench:stream`):** S1 **`13.55 → 11.35 MB` (`-16.2%`)** / **`252 ms`**, S2 **`18.25 → 15.27 MB` (`-16.3%`)**, S3 **`13.47 → 11.45 MB` (`-15.0%`)**, S4 **`19.02 → 15.38 MB` (`-19.1%`)** / **`796 → 605 ms` (`-24.0%`)** / `1303 → 1052` evicts, S5 **`27.72 → 24.01 MB` (`-13.4%`)** / **`537 → 505 ms`** / **`0` EndFB / `0` evicts**, S6 **`36.69 → 22.88 MB` (`-37.6%`!!)** / **`796 → 545 ms` (`-31.5%`!!)** / **`75 → 1` EndFB / `2,534 → 723` evicts (`-71.5%`!!)**.
+- **Cycle 52B (`VMZ8` Inter-Cluster Seam-Edge Zippering + Seam Attribute Copy + Page-Wide 360° GeoN — `-40.9%` Flight Wire, `-37.8%` Studio Wire, `-47.2%` S6 Wire, Sub-10 MB S1 Canyon!):**
+  - **Morton-Seeded Greedy Max-Shared-Vertex In-Page Cluster Ordering ([`tools/vgm-builder/cluster_dag.hpp`](tools/vgm-builder/cluster_dag.hpp)):** Orders clusters inside every 16 KB page by shared boundary vertex count from a 3D Morton seed so adjacent meshlets always decode consecutively, maximizing inter-cluster seam overlap.
+  - **Lossless `VMZ8` 19-Stream Seam-Zippered Codec & `VZB8`/`VGM8` 20-Chunk `rANS4` ([`tools/vgm-builder/vgm_format.hpp`](tools/vgm-builder/vgm_format.hpp), [`tools/vgm-builder/cluster_dag.hpp`](tools/vgm-builder/cluster_dag.hpp), [`server/rans-worker.mjs`](server/rans-worker.mjs), [`server/index.mjs`](server/index.mjs), [`src/engine/meshlet-decoder.ts`](src/engine/meshlet-decoder.ts)):**
+    - **Inter-Cluster Seam-Edge Zippering (`sZip`):** Records directed boundary half-edges `(A→B)` of decoded clusters in a deterministic per-page 8192-bucket generation-stamped hash table; when a later cluster encounters the opposite boundary half-edge `(B→A)`, it copies vertex `A`'s exact global `(gx, gy, gz)` lattice coordinates in `~0.6 bits` (`~91–92%` hit rate), removing **18.8%–19.7% of ALL vertices** on laser scans and **10.7%–13.0%** on UV photogrammetry from position residual streams!
+    - **Exact Seam Normal & Attribute Copy (`sSeamNor`, `sSeamAttr`):** Copies exact quantized normals, cavities, and UVs directly across matched seam vertices (`100.0%` hit rate on laser scans, `99.5%` on cliffs, `87–92%` on UV-seamed rocks — collapsing to 2 bytes via `rANS4` Mode 2 Constant RLE and skipping cavity/3D-affine-UV/`octEncode8` on decode!).
+    - **Page-Wide 360° Geometric Normal Accumulation:** Accumulates area-weighted triangle normals across ALL clusters in a 16 KB page before Pass 2, giving first-visit internal seam vertices full 360° 1-ring `geoN` (routed into tight `sNxInt/sNyInt` instead of noisy half-ring `sNxBnd/sNyBnd`).
+    - Rebuilt all 45 `.vgm` assets (`32,875` pages, `0` bad, total on-disk `449.97 → 424.77 MB`) with full backward compatibility for `VMZ5`/`VMZ6`/`VMZ7` and zero-GC split-phase Web Worker decoding.
+  - **Verified Results (100% Bit-Exact `49.66 dB` PSNR / `0.99210` SSIM / `0` Steady Cracks / `0/0` Hitches / `0` Drops / `1.00×` Waste / `0` Errors, Visually Verified Across All 3 Worlds):**
+    - **Active Flight Wire (`bench:perf`):** **`108.41` (C51B) → `77.37` (C52A) → `64.06 MB` (`-40.9%` vs C51B / `-17.2%` vs C52A!!)** (`Canyon 14.05 MB`, `Fjord 28.00 MB`, `Cloister 22.01 MB`), Steady **`689.6 FPS` (`1.450 ms`)**, Flight **`673.3 GPU-FPS` (`1.44 / 2.11 ms`)**, CPU **`0.90 / 1.67 / 3.0 ms`**, rAF **`33.93 / 35.1 ms` max**, **`0/0` hitches**, **`0` drops**.
+    - **Studio (`bench`):** Wire **`6.94 → 5.25 → 4.32 MB` (`-37.8%` vs C51B / `-17.7%` vs C52A / `-91.7%` vs Cycle 0!!)**, VRAM **`8.73 MB`**, GPU `0.406 ms` (`4.04×`, `0.13 ms` close-up / `0.18 ms` overview), bus **`560 B/f`**.
+    - **Streaming (`bench:stream`):** **S1 `9.63 MB` (SUB-10 MB for 107.5M tris!, `-28.9%` vs C51B) / `254 ms`**, **S2 `12.91 MB` (`-29.3%`) / `488` AvgFB**, **S3 `9.83 MB` (`-27.0%`) / `56` EndFB / `0` evict**, **S4 `12.46 MB` (`-34.5%`) / `568 ms` (`-28.6%`) / `57.4 dB @250ms` (`+13.1 dB`)**, **S5 `20.27 MB` (`-26.9%`, `11.3%` of pack) / `452 ms` (`-15.8%`) / `0` EndFB / `0` evict**, **S6 `19.37 MB` (`-47.2%` vs C51B!!) / `489 ms` (`-38.6%`) / `1` EndFB**.

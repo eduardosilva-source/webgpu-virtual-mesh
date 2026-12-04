@@ -5,6 +5,7 @@ import {
   decodeVzb5Batch,
   VZB5_MAGIC,
   VZB7_MAGIC,
+  VZB8_MAGIC,
 } from './meshlet-decoder.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 
@@ -1417,8 +1418,8 @@ export class StreamingManager {
 
       const dv = new DataView(buf);
       const magic = buf.byteLength >= 4 ? dv.getUint32(0, true) : 0;
-      if (magic !== VZB5_MAGIC && magic !== VZB7_MAGIC) {
-        throw new Error(`Invalid VZB5/VZB7 batch magic`);
+      if (magic !== VZB5_MAGIC && magic !== VZB7_MAGIC && magic !== VZB8_MAGIC) {
+        throw new Error(`Invalid VZB5/VZB7/VZB8 batch magic`);
       }
       const decoded = decodeVzb5Batch(buf, this.meta.header.aabbExtent);
       for (let i = 0; i < decoded.length; i++) {
