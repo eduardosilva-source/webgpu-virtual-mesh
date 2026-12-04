@@ -140,18 +140,9 @@ fn shadeSceneFloor(
   let dist = length(toCam);
   let V = toCam / max(dist, 0.001);
   let p = worldPos.xz;
-
-  let w1 = vnoise2(p * 0.24 + vec2<f32>(timeSec * 0.42, -timeSec * 0.28));
-  let w2 = vnoise2(p * 0.72 + vec2<f32>(-timeSec * 0.58, timeSec * 0.46));
-  let w3 = vnoise2(p * 2.15 + vec2<f32>(timeSec * 0.85, timeSec * 0.64));
-  let dx = (vnoise2(p * 0.24 + vec2<f32>(0.08 + timeSec * 0.42, -timeSec * 0.28)) - w1) * 0.44
-         + (vnoise2(p * 0.72 + vec2<f32>(0.08 - timeSec * 0.58, timeSec * 0.46)) - w2) * 0.26
-         + (vnoise2(p * 2.15 + vec2<f32>(0.08 + timeSec * 0.85, timeSec * 0.64)) - w3) * 0.14;
-  let dz = (vnoise2(p * 0.24 + vec2<f32>(timeSec * 0.42, 0.08 - timeSec * 0.28)) - w1) * 0.44
-         + (vnoise2(p * 0.72 + vec2<f32>(-timeSec * 0.58, 0.08 + timeSec * 0.46)) - w2) * 0.26
-         + (vnoise2(p * 2.15 + vec2<f32>(timeSec * 0.85, 0.08 + timeSec * 0.64)) - w3) * 0.14;
+  let wave = waterWaveGrad(p, timeSec, 1.05, 0.26);
   let fade = exp(-dist * 0.0042);
-  let N = normalize(vec3<f32>(-dx * fade, 1.0, -dz * fade));
+  let N = normalize(vec3<f32>(-wave.y * fade, 1.0, -wave.z * fade));
   let sunVis = sampleSceneShadowPCF(worldPos, vec3<f32>(0.0, 1.0, 0.0), sunDir, clipXY);
 
   let NdotV = max(dot(N, V), 0.001);
@@ -163,7 +154,7 @@ fn shadeSceneFloor(
   let deepAegean = vec3<f32>(0.008, 0.115, 0.195);
   let reefTurquoise = vec3<f32>(0.022, 0.56, 0.52);
   let shoalFactor = clamp(1.0 - gtao, 0.0, 1.0);
-  let causticRipple = 0.84 + 0.16 * w2;
+  let causticRipple = 0.84 + 0.16 * wave.x;
   let waterBody = mix(deepAegean, reefTurquoise * causticRipple, pow(shoalFactor, 0.72) * 0.88) * (0.58 + 0.42 * sunVis);
 
   let H = normalize(V + sunDir);

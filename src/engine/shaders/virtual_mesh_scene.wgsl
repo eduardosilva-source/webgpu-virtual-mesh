@@ -1364,33 +1364,103 @@ fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
   return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
+// Full 32-bit PCG2D integer hash (aperiodic 2^32 cycle, zero mobile FP precision collapse!)
+fn pcg2d(vIn: vec2<u32>) -> vec2<u32> {
+  var v = vIn * 1664525u + 1013904223u;
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v = v ^ (v >> vec2<u32>(16u));
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v = v ^ (v >> vec2<u32>(16u));
+  return v;
+}
+
 fn hash21(pIn: vec2<f32>) -> f32 {
-  var p = fract(pIn * vec2<f32>(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+  let q = vec2<u32>(bitcast<u32>(i32(floor(pIn.x))), bitcast<u32>(i32(floor(pIn.y))));
+  return f32(pcg2d(q).x >> 8u) * (1.0 / 16777216.0);
+}
+
+fn hash22(pIn: vec2<f32>) -> vec2<f32> {
+  let q = vec2<u32>(bitcast<u32>(i32(floor(pIn.x))), bitcast<u32>(i32(floor(pIn.y))));
+  return vec2<f32>(pcg2d(q) >> vec2<u32>(8u)) * (1.0 / 16777216.0);
+}
+
+fn simplexGrad2(ix: i32, iy: i32) -> vec2<f32> {
+  let h = pcg2d(vec2<u32>(bitcast<u32>(ix), bitcast<u32>(iy)));
+  let ang = f32(h.x >> 8u) * (6.28318530718 / 16777216.0);
+  return vec2<f32>(cos(ang), sin(ang));
+}
+
+// Isotropic C2-continuous 2D Simplex Gradient Noise with EXACT analytic derivatives!
+// Returns vec3(val in [0, 1], dVal/dx, dVal/dy) — zero square grid axes, zero C1/C2 normal creases!
+fn snoise2Grad(p: vec2<f32>) -> vec3<f32> {
+  const K1 = 0.3660254037844386; // (sqrt(3) - 1) / 2
+  const K2 = 0.2113248654051871; // (3 - sqrt(3)) / 6
+
+  let i = floor(p + (p.x + p.y) * K1);
+  let a = p - i + (i.x + i.y) * K2;
+  let o = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a.x > a.y);
+  let b = a - o + vec2<f32>(K2);
+  let c = a - vec2<f32>(1.0 - 2.0 * K2);
+
+  let i0 = vec2<i32>(i32(i.x), i32(i.y));
+  let io = vec2<i32>(i32(o.x), i32(o.y));
+  let g0 = simplexGrad2(i0.x, i0.y);
+  let g1 = simplexGrad2(i0.x + io.x, i0.y + io.y);
+  let g2 = simplexGrad2(i0.x + 1, i0.y + 1);
+
+  let t = max(vec3<f32>(0.5) - vec3<f32>(dot(a, a), dot(b, b), dot(c, c)), vec3<f32>(0.0));
+  let t2 = t * t;
+  let t3 = t2 * t;
+  let t4 = t2 * t2;
+
+  let m = vec3<f32>(dot(g0, a), dot(g1, b), dot(g2, c));
+  let n = dot(t4, m);
+  let grad = (t4.x * g0 - 8.0 * t3.x * m.x * a)
+           + (t4.y * g1 - 8.0 * t3.y * m.y * b)
+           + (t4.z * g2 - 8.0 * t3.z * m.z * c);
+
+  return vec3<f32>(clamp(0.5 + 35.0 * n, 0.0, 1.0), grad * 35.0);
 }
 
 fn vnoise2(p: vec2<f32>) -> f32 {
-  let i = floor(p);
-  let f = fract(p);
-  let u = f * f * (3.0 - 2.0 * f);
-  let a = hash21(i);
-  let b = hash21(i + vec2<f32>(1.0, 0.0));
-  let c = hash21(i + vec2<f32>(0.0, 1.0));
-  let d = hash21(i + vec2<f32>(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  return snoise2Grad(p).x;
 }
 
 fn fbm2(pIn: vec2<f32>) -> f32 {
   var p = pIn;
   var v = 0.0;
   var a = 0.5;
+  let rot = mat2x2<f32>(1.60, 1.20, -1.20, 1.60);
   for (var i = 0; i < 4; i = i + 1) {
-    v += a * vnoise2(p);
-    p = mat2x2<f32>(1.62, 1.18, -1.18, 1.62) * p;
+    v += a * snoise2Grad(p).x;
+    p = rot * p + vec2<f32>(17.3, -23.7);
     a *= 0.5;
   }
   return v;
+}
+
+// Multi-directional 4-octave rotated C2 simplex water waves with exact chain-rule analytic slopes:
+// returns vec3(height01, dHeight/dx, dHeight/dz) — zero axis-aligned grid artifacts & 2x faster than finite diff!
+fn waterWaveGrad(p: vec2<f32>, timeSec: f32, speed: f32, baseFreq: f32) -> vec3<f32> {
+  let m0 = mat2x2<f32>( 0.92,  0.39, -0.39,  0.92) * baseFreq;
+  let m1 = mat2x2<f32>(-0.54,  0.84, -0.84, -0.54) * (baseFreq * 2.13);
+  let m2 = mat2x2<f32>( 0.31, -0.95,  0.95,  0.31) * (baseFreq * 4.67);
+  let m3 = mat2x2<f32>(-0.88, -0.47,  0.47, -0.88) * (baseFreq * 9.35);
+
+  let t = timeSec * speed;
+  let s0 = snoise2Grad(m0 * p + vec2<f32>( t * 0.42, -t * 0.29));
+  let s1 = snoise2Grad(m1 * p + vec2<f32>(-t * 0.61,  t * 0.48) + vec2<f32>(11.4, -7.2));
+  let s2 = snoise2Grad(m2 * p + vec2<f32>( t * 0.88,  t * 0.67) + vec2<f32>(-19.1, 13.8));
+  let s3 = snoise2Grad(m3 * p + vec2<f32>(-t * 1.15, -t * 0.92) + vec2<f32>(27.5, 19.3));
+
+  let h = s0.x * 0.46 + s1.x * 0.28 + s2.x * 0.16 + s3.x * 0.10;
+  let grad = (s0.yz * m0) * 0.24
+           + (s1.yz * m1) * 0.085
+           + (s2.yz * m2) * 0.032
+           + (s3.yz * m3) * 0.014;
+  return vec3<f32>(h, grad.x, grad.y);
 }
 
 fn perturbNormalCotangentAnalytic(

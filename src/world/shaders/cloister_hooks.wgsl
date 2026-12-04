@@ -126,13 +126,9 @@ fn shadeSceneFloor(
   let dist = length(toCam);
   let V = toCam / max(dist, 0.001);
   let p = worldPos.xz;
-  let rip1 = vnoise2(p * 0.75 + vec2<f32>(timeSec * 0.20, -timeSec * 0.15));
-  let rip2 = vnoise2(p * 2.10 + vec2<f32>(-timeSec * 0.30, timeSec * 0.26));
-  let rdx = (vnoise2(p * 0.75 + vec2<f32>(0.07 + timeSec * 0.20, -timeSec * 0.15)) - rip1) * 0.15
-          + (vnoise2(p * 2.10 + vec2<f32>(0.07 - timeSec * 0.30, timeSec * 0.26)) - rip2) * 0.08;
-  let rdz = (vnoise2(p * 0.75 + vec2<f32>(timeSec * 0.20, 0.07 - timeSec * 0.15)) - rip1) * 0.15
-          + (vnoise2(p * 2.10 + vec2<f32>(-timeSec * 0.30, 0.07 + timeSec * 0.26)) - rip2) * 0.08;
-  let waterN = normalize(vec3<f32>(-rdx, 1.0, -rdz));
+  let wave = waterWaveGrad(p, timeSec, 0.55, 0.55);
+  let fade = exp(-dist * 0.0065);
+  let waterN = normalize(vec3<f32>(-wave.y * 0.42 * fade, 1.0, -wave.z * 0.42 * fade));
   let stoneN = normalize(vec3<f32>(norRaw.x * 0.45, 1.0, norRaw.y * 0.45));
   let sunVis = sampleSceneShadowPCF(worldPos, stoneN, sunDir, clipXY);
 

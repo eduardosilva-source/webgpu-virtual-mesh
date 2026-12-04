@@ -35,10 +35,11 @@ fn evalSceneSky(dir: vec3<f32>, sunDir: vec3<f32>, timeSec: f32) -> vec3<f32> {
     let starGrid = floor(skyProj * 42.0);
     let starRnd = hash21(starGrid);
     if (starRnd > 0.992) {
-      let f = fract(skyProj * 42.0) - 0.5;
+      let jitter = (hash22(starGrid + vec2<f32>(71.0, -37.0)) - 0.5) * 0.68;
+      let f = fract(skyProj * 42.0) - 0.5 - jitter;
       let d = dot(f, f);
       let tw = 0.65 + 0.35 * sin(timeSec * 2.4 + starRnd * 90.0);
-      sky += vec3<f32>(0.75, 0.90, 1.0) * smoothstep(0.06, 0.0, d) * smoothstep(0.20, 0.55, dir.y) * tw * 1.5;
+      sky += vec3<f32>(0.75, 0.90, 1.0) * smoothstep(0.045, 0.0, d) * smoothstep(0.20, 0.55, dir.y) * tw * 1.5;
     }
   }
   return sky;
@@ -152,17 +153,9 @@ fn shadeSceneFloor(
   let dist = length(toCam);
   let V = toCam / max(dist, 0.001);
   let p = worldPos.xz;
-  let w1 = vnoise2(p * 0.22 + vec2<f32>(timeSec * 0.35, -timeSec * 0.24));
-  let w2 = vnoise2(p * 0.68 + vec2<f32>(-timeSec * 0.52, timeSec * 0.41));
-  let w3 = vnoise2(p * 1.95 + vec2<f32>(timeSec * 0.78, timeSec * 0.62));
-  let dx = (vnoise2(p * 0.22 + vec2<f32>(0.08 + timeSec * 0.35, -timeSec * 0.24)) - w1) * 0.42
-         + (vnoise2(p * 0.68 + vec2<f32>(0.08 - timeSec * 0.52, timeSec * 0.41)) - w2) * 0.24
-         + (vnoise2(p * 1.95 + vec2<f32>(0.08 + timeSec * 0.78, timeSec * 0.62)) - w3) * 0.12;
-  let dz = (vnoise2(p * 0.22 + vec2<f32>(timeSec * 0.35, 0.08 - timeSec * 0.24)) - w1) * 0.42
-         + (vnoise2(p * 0.68 + vec2<f32>(-timeSec * 0.52, 0.08 + timeSec * 0.41)) - w2) * 0.24
-         + (vnoise2(p * 1.95 + vec2<f32>(timeSec * 0.78, 0.08 + timeSec * 0.62)) - w3) * 0.12;
+  let wave = waterWaveGrad(p, timeSec, 0.90, 0.24);
   let fade = exp(-dist * 0.0045);
-  let N = normalize(vec3<f32>(-dx * fade, 1.0, -dz * fade));
+  let N = normalize(vec3<f32>(-wave.y * fade, 1.0, -wave.z * fade));
   let sunVis = sampleSceneShadowPCF(worldPos, vec3<f32>(0.0, 1.0, 0.0), sunDir, clipXY);
 
   let NdotV = max(dot(N, V), 0.001);
