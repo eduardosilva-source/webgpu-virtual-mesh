@@ -3414,6 +3414,41 @@ export function decodeVzb5BatchInto(
 }
 
 /**
+ * Decode a single VMZ8 page directly from pre-decoded `VGS1` stream cursors (zero LUT rebuild, zero allocation!).
+ */
+export function decodeVmz8FromVgsStreamsInto(
+  clHdr: Uint8Array,
+  clCount: number,
+  decodedBytes: number,
+  vgsFlags: number,
+  aabbExtent: Vec3,
+  cursors: Array<{ bytes: Uint8Array; pos: number }>,
+  rb: { bytes: Uint8Array; pos: number; bitAcc: number; bitCnt: number },
+  targetBuf: ArrayBuffer,
+  targetByteOffset: number
+): void {
+  const hasUvs = (vgsFlags & 1) !== 0;
+  const isPos15 = (vgsFlags & 2) !== 0;
+  const invPosQ = isPos15 ? 1.0 / 32767.0 : 1.0 / 65535.0;
+  decodeVmz8ClustersIntoGpuBitPack(
+    clHdr,
+    0,
+    0,
+    clCount,
+    decodedBytes,
+    hasUvs,
+    isPos15,
+    aabbExtent[0] * invPosQ,
+    aabbExtent[1] * invPosQ,
+    aabbExtent[2] * invPosQ,
+    cursors as StreamCursor[],
+    rb as RawBitReader,
+    targetBuf,
+    targetByteOffset
+  );
+}
+
+/**
  * Decode a `VZB5` multi-page SoA coalesced batch directly into O(1) GPU bit-packed page payloads!
  */
 export function decodeVzb5Batch(

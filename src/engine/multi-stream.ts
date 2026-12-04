@@ -11,6 +11,7 @@ import {
   VZB8_MAGIC,
 } from './meshlet-decoder.ts';
 import type { NetworkSimulationConfig, StreamingManager, TransportMode } from './streaming-manager.ts';
+import { planVgsRangesForAsset, type PlannedVgsRange } from './static-range-source.ts';
 
 const VGMM_MAGIC = 0x4d4d4756; // "VGMM" multi-asset coalesced batch
 
@@ -193,20 +194,30 @@ export class MultiAssetStreamCoordinator {
       this.fastLinkDetected = false;
       this.estRawBytesPerMs = 2000;
     }
-    const maxNetPipe = this.maxConcurrentBatches + 2;
-    const maxTotalActive = this.maxConcurrentBatches + 6;
-    if (this.activeNetBatches >= maxNetPipe || this.activeBatches.size >= maxTotalActive) return;
-
-    // Fast-exit BEFORE collecting/sorting when all 6 primary HTTP slots are full and pipelining isn't eligible!
     const mList = this.memberList;
     const mCount = mList.length;
     if (mCount === 0) return;
+
+    let isStaticVgs = false;
+    for (let mi = 0; mi < mCount; mi++) {
+      if (mList[mi].streaming.vgsIndex !== null) {
+        isStaticVgs = true;
+        break;
+      }
+    }
+
+    const maxNetPipe = isStaticVgs ? 16 : this.maxConcurrentBatches + 2;
+    const maxTotalActive = isStaticVgs ? 24 : this.maxConcurrentBatches + 6;
+    if (this.activeNetBatches >= maxNetPipe || this.activeBatches.size >= maxTotalActive) return;
+
+    // Fast-exit BEFORE collecting/sorting when all primary HTTP slots are full and pipelining isn't eligible!
     let totalDemandHint = 0;
     for (let mi = 0; mi < mCount; mi++) {
       totalDemandHint += mList[mi].streaming.getPendingDemandHint();
     }
     if (totalDemandHint === 0) return;
     if (
+      !isStaticVgs &&
       this.activeNetBatches >= this.maxConcurrentBatches &&
       (this.transportMode === 'range' ||
         (!this.fastLinkDetected && (this.completedWaveBatches < 2 || totalDemandHint <= 160)) ||
@@ -254,6 +265,11 @@ export class MultiAssetStreamCoordinator {
     //   2. Tier 1 (fine subtree-coherent lod <= 2) by (subtreePrio desc, assetId asc, subtreeId asc, lod desc, prio desc, pageId asc)
     if (t0Count > 1) t0Keys.subarray(0, t0Count).sort();
     if (t1Count > 1) t1Keys.subarray(0, t1Count).sort();
+
+    if (isStaticVgs) {
+      this.pumpStaticVgs(mList, t0Keys, t0Count, t1Keys, t1Count, maxNetPipe, maxTotalActive);
+      return;
+    }
 
     let cursor = 0;
     const entryMap = this.batchEntryMap;
@@ -372,6 +388,146 @@ export class MultiAssetStreamCoordinator {
       }
       activeMembers.length = 0;
       this.dispatchMultiBatch(items, batchBytes, now + rttMs + batchBytes / rateBPerMs);
+    }
+  }
+
+  private pumpStaticVgs(
+    mList: CoordinatedMember[],
+    t0Keys: Float64Array,
+    t0Count: number,
+    t1Keys: Float64Array,
+    t1Count: number,
+    maxNetPipe: number,
+    maxTotalActive: number
+  ): void {
+    const mCount = mList.length;
+    const perMemberPids: number[][] = Array.from({ length: mCount }, () => []);
+    const perMemberRanks: number[][] = Array.from({ length: mCount }, () => []);
+    const totalCands = t0Count + t1Count;
+    const cap = Math.min(totalCands, 1024);
+
+    for (let idx = 0; idx < cap; idx++) {
+      let mIdx: number;
+      let pid: number;
+      if (idx < t0Count) {
+        const k = t0Keys[idx];
+        const lo24 = k - Math.floor(k * (1 / 16777216)) * 16777216;
+        mIdx = lo24 & 255;
+        pid = (lo24 >>> 8) & 0xffff;
+      } else {
+        const k = t1Keys[idx - t0Count];
+        const hi20 = Math.floor(k * (1 / 8589934592));
+        mIdx = hi20 & 63;
+        pid = (k - hi20 * 8589934592) & 0xffff;
+      }
+      perMemberPids[mIdx].push(pid);
+      perMemberRanks[mIdx].push(idx);
+    }
+
+    const isHighRtt = this.netSim.delayMs > 0 || (!this.fastLinkDetected && this.completedWaveBatches > 0);
+    const maxGapBytes = isHighRtt ? 8192 : 0;
+    const maxSpanBytes = isHighRtt ? 320 * 1024 : 192 * 1024;
+
+    const allPlans: Array<{ member: CoordinatedMember; plan: PlannedVgsRange }> = [];
+    for (let mi = 0; mi < mCount; mi++) {
+      const pids = perMemberPids[mi];
+      if (pids.length === 0) continue;
+      const member = mList[mi];
+      const vgsIndex = member.streaming.vgsIndex;
+      if (!vgsIndex) continue;
+      const plans = planVgsRangesForAsset(
+        member.streaming.meta,
+        vgsIndex,
+        member.streaming.vgsGapCache,
+        pids,
+        perMemberRanks[mi],
+        maxGapBytes,
+        maxSpanBytes,
+        this.netSim.delayMs,
+        this.netSim.kbps
+      );
+      for (let j = 0; j < plans.length; j++) {
+        allPlans.push({ member, plan: plans[j] });
+      }
+    }
+
+    // Prioritize instant 0 ms local/inline/gap-cache decodes first, then coarse-LOD spans, then global pixel-error priority!
+    allPlans.sort((a, b) => {
+      const la = a.plan.wireSpanBytes === 0 ? 0 : 1;
+      const lb = b.plan.wireSpanBytes === 0 ? 0 : 1;
+      if (la !== lb) return la - lb;
+      const ca = a.plan.hasCoarse ? 0 : 1;
+      const cb = b.plan.hasCoarse ? 0 : 1;
+      if (ca !== cb) return ca - cb;
+      return a.plan.bestCandRank - b.plan.bestCandRank;
+    });
+
+    for (let i = 0; i < allPlans.length; i++) {
+      const { member, plan } = allPlans[i];
+      const isLocal = plan.wireSpanBytes === 0;
+      if (!isLocal && this.activeNetBatches >= maxNetPipe) break;
+      if (this.activeBatches.size >= maxTotalActive) break;
+      member.streaming.markExternalInFlight(plan.pageIds);
+      this.dispatchStaticVgsPlan(member, plan);
+    }
+  }
+
+  private async dispatchStaticVgsPlan(
+    member: CoordinatedMember,
+    plan: PlannedVgsRange
+  ): Promise<void> {
+    const batchId = this.nextBatchId++;
+    const controller = new AbortController();
+    const isLocal = plan.wireSpanBytes === 0;
+    const now = performance.now();
+    const batch: ActiveGlobalBatch = {
+      id: batchId,
+      items: [{ member, pageIds: plan.pageIds }],
+      controller,
+      startedAt: now,
+      estEndAt: now + (isLocal ? 2 : 35),
+      rawBytes: plan.rawDecodedBytes,
+      pageCount: plan.pageIds.length,
+      networkActive: !isLocal,
+    };
+    this.activeBatches.set(batchId, batch);
+    if (!isLocal) this.activeNetBatches++;
+
+    try {
+      const decodePool = getSharedDecodePool();
+      const res = await decodePool.fetchAndDecodeVgsRange(
+        plan.spec,
+        controller.signal,
+        () => {
+          if (!isLocal) {
+            const fetchDurMs = performance.now() - batch.startedAt;
+            if (fetchDurMs < 24) this.fastLinkDetected = true;
+            else if (fetchDurMs > 36) this.fastLinkDetected = false;
+            this.completedWaveBatches++;
+          }
+          this.releaseNetworkSlot(batch);
+          if (!this.destroyed) {
+            this.pump();
+          }
+        }
+      );
+      if (this.destroyed || controller.signal.aborted) return;
+      if (res.gapPages && res.gapPages.length > 0) {
+        member.streaming.putVgsGapPages(res.gapPages);
+      }
+      member.streaming.onExternalBatchDecoded(res.pages, res.wireBytes, res.rawBytes);
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        console.warn('[multi-stream] Static VGS1 Range error:', err);
+      }
+    } finally {
+      this.releaseNetworkSlot(batch);
+      if (this.activeBatches.delete(batch.id)) {
+        member.streaming.clearExternalInFlight(plan.pageIds, controller.signal.aborted);
+      }
+      if (!this.destroyed) {
+        this.pump();
+      }
     }
   }
 

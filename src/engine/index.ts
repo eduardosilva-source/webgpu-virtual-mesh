@@ -69,3 +69,9 @@ export {
 } from './meshlet-decoder.ts';
 export { getSharedDecodePool } from './decode-pool.ts';
 export { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
+export {
+  getStaticBasePath,
+  isStaticSourceMode,
+  setStaticSourceMode,
+} from './static-range-source.ts';
+export type { VgsAssetIndex } from './vgs-codec.ts';

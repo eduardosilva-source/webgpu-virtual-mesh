@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-static/
 data_cache/
 tools/vgm-builder/vgm-builder
 assets/*.vgm

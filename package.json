@@ -11,6 +11,7 @@
     "build:more-worlds": "python3 tools/fetch_more_worlds.py && npm run build:compiler && for f in data_cache/more_worlds/*.vmesh2; do base=$(basename \"$f\" .vmesh2); extra=\"\"; case \"$base\" in af_fir_tree_*|af_abbey_portal|sa_wood_pier|sa_coastal_tree) extra=\"--merge-disconnected\" ;; esac; ./tools/vgm-builder/vgm-builder --vmesh2 \"$f\" $extra --out \"assets/${base}.vgm\"; done",
     "build:assets": "npm run build:compiler && ./tools/vgm-builder/vgm-builder --preset citadel --out assets/basalt_citadel.vgm && ./tools/vgm-builder/vgm-builder --preset reliquary --out assets/obsidian_reliquary.vgm",
     "build:web": "vite build",
+    "pack:static": "npm run build:web && node tools/pack-static.mjs",
     "dev": "vite",
     "serve": "node server/index.mjs",
     "typecheck": "tsc --noEmit",

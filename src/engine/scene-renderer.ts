@@ -26,6 +26,8 @@ import { MultiAssetStreamCoordinator } from './multi-stream.ts';
 import { StreamingManager } from './streaming-manager.ts';
 import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
 import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
+import { fetchStaticWorldMetas, isStaticSourceMode } from './static-range-source.ts';
+import type { VgsAssetIndex } from './vgs-codec.ts';
 import {
   buildInstanceMat4,
   buildNormalMat4,
@@ -57,6 +59,7 @@ interface SceneAssetGroup {
   globalInstOffset: number;
   spec: VirtualMeshAssetSpec;
   meta: VgmMetadata;
+  vgsIndex: VgsAssetIndex | null;
   pool: SharedGpuPagePoolSlice;
   streaming: StreamingManager;
   feedback: { getLatest: () => FeedbackSnapshot | null };
@@ -1187,22 +1190,35 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.floorDiffTex = this.texCache.get(this.scene.floorDiffUrl)!;
     this.floorNorTex = this.texCache.get(this.scene.floorNorUrl)!;
 
-    // Fetch all .vgm metadata prefixes in parallel FIRST so we know exact page ceilings for water-filling budget allocation!
-    const fetchedMetas = await Promise.all(
-      activeSpecs.map(async (spec) => {
-        const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta?v=6`);
-        if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
-        const clHeader = resp.headers.get('content-length');
-        const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
-        const buf = await resp.arrayBuffer();
-        if (this.destroyed) return null;
-        return { spec, meta: parseVgmMetaPrefix(spec.id, buf, wireLen) };
-      })
-    );
-    if (this.destroyed) return;
-    const validMetas = fetchedMetas.filter(
-      (x): x is { spec: VirtualMeshAssetSpec; meta: VgmMetadata } => x !== null
-    );
+    // Fetch all metadata prefixes (1 single bundled WMT1 request in static mode, or parallel /meta in server mode!)
+    type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex | null };
+    let validMetas: LoadedMetaEntry[];
+    if (isStaticSourceMode()) {
+      const staticMap = await fetchStaticWorldMetas(
+        this.scene.id,
+        activeSpecs.map((s) => s.id)
+      );
+      if (this.destroyed) return;
+      validMetas = [];
+      for (const spec of activeSpecs) {
+        const loaded = staticMap.get(spec.id);
+        if (loaded) validMetas.push({ spec, meta: loaded.meta, vgsIndex: loaded.vgsIndex });
+      }
+    } else {
+      const fetchedMetas = await Promise.all(
+        activeSpecs.map(async (spec): Promise<LoadedMetaEntry | null> => {
+          const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta?v=6`);
+          if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
+          const clHeader = resp.headers.get('content-length');
+          const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
+          const buf = await resp.arrayBuffer();
+          if (this.destroyed) return null;
+          return { spec, meta: parseVgmMetaPrefix(spec.id, buf, wireLen), vgsIndex: null };
+        })
+      );
+      if (this.destroyed) return;
+      validMetas = fetchedMetas.filter((x): x is LoadedMetaEntry => x !== null);
+    }
     // Unified 4 KB-granular cross-asset GPU page arena: 100% of VRAM dynamically shared across all assets!
     const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
     this.sharedArena = arena;
@@ -1257,11 +1273,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
     });
 
-    const loadedGroups = validMetas.map(({ spec, meta }, groupIndex) => {
+    const loadedGroups = validMetas.map(({ spec, meta, vgsIndex }, groupIndex) => {
         const list = byAsset.get(spec.id)!;
         const globalInstOffset = groupInstOffsets[groupIndex];
         const pool = arena.createSlice(meta);
         const streaming = new StreamingManager(meta, pool, list.length);
+        streaming.vgsIndex = vgsIndex;
         this.streamCoord.register(spec.id, streaming);
 
         // Repack 80B AoS ClusterMeta into 20B Hot (parentSphere + parentError) + 60B Cold
@@ -1507,6 +1524,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           globalInstOffset,
           spec,
           meta,
+          vgsIndex,
           pool,
           streaming,
           feedback: { getLatest: () => this.feedbackRing?.getLatest(groupIndex) ?? null },
@@ -2107,6 +2125,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const g = this.groups[i];
       g.pool = arena.createSlice(g.meta);
       g.streaming = new StreamingManager(g.meta, g.pool, g.instanceCount);
+      g.streaming.vgsIndex = g.vgsIndex;
       this.streamCoord.register(g.spec.id, g.streaming);
       this.bindAssetGroup(g);
     }

@@ -1,4 +1,6 @@
 import {
+  isStaticSourceMode,
+  setStaticSourceMode,
   VirtualMeshRenderer,
   type CameraPose,
   type VgmCatalogEntry,
@@ -187,6 +189,9 @@ async function bootstrap() {
 
   const urlParams = new URLSearchParams(window.location.search);
   const benchMode = urlParams.get('bench') === '1';
+  const forceStatic =
+    urlParams.get('static') === '1' ||
+    Boolean((window as unknown as { __VGM_STATIC_MODE__?: boolean }).__VGM_STATIC_MODE__);
 
   const resizeCanvas = () => {
     const dpr = benchMode ? 1 : Math.min(window.devicePixelRatio || 1, 2);
@@ -200,12 +205,37 @@ async function bootstrap() {
   resizeCanvas();
   window.addEventListener('resize', resizeCanvas);
 
-  // Fetch asset catalog from streaming server
-  const catalogResp = await fetch('/api/assets');
-  const catalog: VgmCatalogEntry[] = await catalogResp.json();
+  // Fetch asset catalog: try live streaming server `/api/assets` unless `?static=1`,
+  // and seamlessly fall back to 100% zero-server static VGS1 hosting (`/static-assets/catalog.json`)!
+  let catalog: VgmCatalogEntry[] = [];
+  if (forceStatic) {
+    setStaticSourceMode(true);
+    const resp = await fetch('/static-assets/catalog.json');
+    if (resp.ok) catalog = await resp.json();
+  } else {
+    let loadedApi = false;
+    try {
+      const apiResp = await fetch('/api/assets');
+      const ct = apiResp.headers.get('content-type') || '';
+      if (apiResp.ok && ct.includes('application/json')) {
+        catalog = await apiResp.json();
+        loadedApi = true;
+      }
+    } catch {
+      // No live server — fall through to static hosting!
+    }
+    if (!loadedApi) {
+      setStaticSourceMode(true);
+      const staticResp = await fetch('/static-assets/catalog.json');
+      if (staticResp.ok) catalog = await staticResp.json();
+    }
+  }
   if (catalog.length === 0) {
-    showError('No compiled .vgm assets found in assets/. Run `npm run build:assets` first.');
+    showError('No compiled .vgm or static .vgs assets found. Run `npm run build:assets` or `npm run pack:static` first.');
     return;
+  }
+  if (isStaticSourceMode()) {
+    gpuBadge.textContent += ' · Static VGS1';
   }
 
   // UI elements

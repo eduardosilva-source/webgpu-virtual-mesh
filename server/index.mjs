@@ -202,7 +202,7 @@ function deltaEncodeU16(arr) {
  * - Zigzag varint group/dep deltas + byte-transposed 16b/32b arrays for maximum Brotli compression.
  * Falls back to VMT2 if any invariant doesn't hold.
  */
-function buildVmt3MetaBuffer(rawBuf) {
+export function buildVmt3MetaBuffer(rawBuf) {
   const dv = new DataView(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
   if (rawBuf.length < 128 || dv.getUint32(0, true) !== VGM_MAGIC) return rawBuf;
 
@@ -884,7 +884,7 @@ async function getAssetIndex(assetId) {
   }
 }
 
-async function listAssets() {
+export async function listAssets() {
   let files = [];
   try {
     files = await fsp.readdir(ASSETS_DIR);
@@ -1536,6 +1536,70 @@ export function createVgmServer(options = {}) {
           },
           { delayMs, kbps }
         );
+        return;
+      }
+
+      // 4b. Static VGS1 files (from static-assets/ or dist-static/static-assets/) with standard HTTP Byte-Range support
+      if (pathname.startsWith('/static-assets/')) {
+        const rel = pathname.slice('/static-assets/'.length);
+        const baseStatic = path.join(ROOT_DIR, 'dist-static', 'static-assets');
+        const filePath = path.resolve(baseStatic, rel);
+        if (!filePath.startsWith(baseStatic)) {
+          res.writeHead(403);
+          res.end('Forbidden');
+          return;
+        }
+        try {
+          const st = await fsp.stat(filePath);
+          const ext = path.extname(filePath).toLowerCase();
+          const mime = MIME_TYPES[ext] || 'application/octet-stream';
+          const rangeHeader = req.headers.range;
+          if (rangeHeader) {
+            const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+            if (!m) {
+              res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
+              res.end();
+              return;
+            }
+            const start = m[1] ? Number.parseInt(m[1], 10) : 0;
+            const end = m[2] ? Math.min(st.size - 1, Number.parseInt(m[2], 10)) : st.size - 1;
+            if (start > end || start >= st.size) {
+              res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
+              res.end();
+              return;
+            }
+            const len = end - start + 1;
+            const buf = Buffer.allocUnsafe(len);
+            const fh = await fsp.open(filePath, 'r');
+            try {
+              await fh.read(buf, 0, len, start);
+            } finally {
+              await fh.close();
+            }
+            res.writeHead(206, {
+              'Content-Type': mime,
+              'Content-Length': String(len),
+              'Content-Range': `bytes ${start}-${end}/${st.size}`,
+              'Accept-Ranges': 'bytes',
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            });
+            res.end(buf);
+          } else {
+            const data = await fsp.readFile(filePath);
+            res.writeHead(200, {
+              'Content-Type': mime,
+              'Content-Length': String(data.length),
+              'Accept-Ranges': 'bytes',
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': ext === '.json' ? 'no-cache' : 'public, max-age=31536000, immutable',
+            });
+            res.end(data);
+          }
+        } catch {
+          res.writeHead(404);
+          res.end('Static asset not found');
+        }
         return;
       }
 
