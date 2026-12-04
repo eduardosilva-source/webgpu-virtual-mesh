@@ -140,7 +140,6 @@ Autumn alpine conifer cathedral with solid 3D-needle firs (`--merge-disconnected
 ```ts
 import {
   VirtualMeshRenderer,
-  VirtualMeshSceneRenderer,
   setStaticBasePath,
   type VirtualMeshSceneDefinition,
   type VirtualMeshShaderHooks,
@@ -150,29 +149,38 @@ import {
 setStaticBasePath('/static-assets');
 
 // 1. Optional compile-time WGSL material, lighting, sky, floor & volumetric hooks
+//    (omit shaderHooks to use the engine's built-in neutral PBR + Rayleigh sky defaults)
 const shaderHooks: VirtualMeshShaderHooks = {
-  sceneWgsl: myCustomSceneHooksWgsl,
-  volumetricWgsl: myCustomVolumetricDensityWgsl,
+  materialAndEnvWgsl: myCustomSceneHooksWgsl,
+  volumetricDensityWgsl: myCustomVolumetricDensityWgsl,
   proceduralFloor: false,
 };
 
 // 2. Define any multi-asset instanced virtualized scene
-const myScene: VirtualMeshSceneDefinition = {
+const buildMyScene = (): VirtualMeshSceneDefinition => ({
   id: 'my_game_level',
-  label: 'My Level',
+  title: 'My Level',
+  badgeTitle: 'MY LEVEL',
+  vis0Label: '1 · World PBR',
+  subtitle: 'Custom virtualized WebGPU scene',
   sunDir: [0.55, 0.72, 0.42],
   floorY: 0.0,
-  assets: [ /* VirtualMeshAssetSpec[] pointing to packed static .vgs assets */ ],
-  bookmarks: [ /* SceneCameraBookmark[] */ ],
+  floorDiffUrl: '/assets/floor_diff.jpg',
+  floorNorUrl: '/assets/floor_nor.jpg',
+  volumetric: { beamColor: [1.0, 0.85, 0.65], strength: 0.35, maxRayDist: 140 },
+  assets: [/* VirtualMeshAssetSpec[] pointing to packed static .vgs assets */],
+  instances: [/* VirtualMeshInstanceSpec[] world TRS placements */],
+  bookmarks: [/* SceneCameraBookmark[] */],
+  tourKeyframes: [/* SceneTourKeyframe[] */],
   shaderHooks,
-};
+});
 
-// 3. Register and run on any WebGPU canvas (4 KB SharedGpuPageArena, VisBuffer + 8x8 resolve,
-//    ping-pong Hi-Z, XeGTAO, cached shadows, and 12-worker HTTP Range streaming included)
-renderer.registerSceneFactory(myScene.id, (device, canvasFormat, onStatus) =>
-  new VirtualMeshSceneRenderer(device, canvasFormat, myScene, onStatus)
-);
-await renderer.loadScene(myScene.id);
+// 3. Initialize on any WebGPU canvas, register the scene factory, and load by ID
+//    (or pass the scene object directly via `await renderer.loadScene(buildMyScene())`)
+const renderer = new VirtualMeshRenderer(canvas);
+await renderer.init();
+renderer.registerSceneFactory('my_game_level', buildMyScene);
+await renderer.loadAsset('my_game_level');
 ```
 
 ### Repository Structure
