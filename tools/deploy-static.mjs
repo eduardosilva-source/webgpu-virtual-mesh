@@ -63,6 +63,12 @@ function refreshClientBundleInDistStatic(distDir, outDir) {
     }
   }
   fs.copyFileSync(path.join(distDir, 'index.html'), path.join(outDir, 'index.html'));
+  const reportSrc = path.join(ROOT, 'report');
+  if (fs.existsSync(reportSrc)) {
+    const reportDst = path.join(outDir, 'report');
+    fs.rmSync(reportDst, { recursive: true, force: true });
+    fs.cpSync(reportSrc, reportDst, { recursive: true });
+  }
 }
 
 async function main() {

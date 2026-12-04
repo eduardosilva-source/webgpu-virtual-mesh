@@ -1,6 +1,7 @@
 # `webgpu-virtual-mesh`
 
 > **Live Demo (Zero-Server Static WebGPU):** **[https://webgpu-virtual-mesh.neuralcolumn.com/](https://webgpu-virtual-mesh.neuralcolumn.com/)**  
+> **54-Cycle Autoresearch & Static vs. Dynamic Report:** **[https://webgpu-virtual-mesh.neuralcolumn.com/report/](https://webgpu-virtual-mesh.neuralcolumn.com/report/)**  
 > Runs directly in Chrome, Edge, or any WebGPU-capable desktop or mobile browser — 5 photogrammetry & museum laser-scan worlds streamed straight from plain static HTTP/2 Range hosting with **no backend server**.
 
 **Generic, zero-server virtualized micro-LOD geometry engine & 5-world interactive showcase for the web, powered by WebGPU.**

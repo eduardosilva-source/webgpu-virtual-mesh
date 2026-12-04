@@ -6,6 +6,7 @@ export default defineConfig({
     proxy: {
       '/static-assets': 'http://127.0.0.1:4173',
       '/assets': 'http://127.0.0.1:4173',
+      '/report': 'http://127.0.0.1:4173',
     },
   },
   build: {

@@ -44,6 +44,11 @@ export function createStaticServer(rootDir) {
       try {
         st = await fsp.stat(filePath);
         if (st.isDirectory()) {
+          if (!url.pathname.endsWith('/')) {
+            res.writeHead(301, { Location: `${url.pathname}/${url.search}` });
+            res.end();
+            return;
+          }
           filePath = path.join(filePath, 'index.html');
           st = await fsp.stat(filePath);
         }

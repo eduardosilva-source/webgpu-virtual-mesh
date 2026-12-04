@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebGPU Virtual Mesh — 54-Cycle Autoresearch &amp; Zero-Server Static Report</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23f5b942'/%3E%3Cstop offset='100%25' stop-color='%2338bdf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%2307090f'/%3E%3Cpolygon points='16,5 27,24 5,24' fill='none' stroke='url(%23g)' stroke-width='2.6' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='18' r='3' fill='%2334d399'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#top" class="brand">
+        <span class="brand-dot"></span>
+        webgpu-virtual-mesh
+      </a>
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#pareto">Pareto</a>
+        <a href="#gpu">GPU &amp; FPS</a>
+        <a href="#cpu">CPU</a>
+        <a href="#quality">Quality</a>
+        <a href="#wire">Static VGS1</a>
+        <a href="#streaming">4G Stream</a>
+        <a href="#worlds">5 Worlds</a>
+        <a href="#ledger">54-Cycle Log</a>
+      </nav>
+      <div class="topbar-right">
+        <span class="head-badge">C54 · Static VGS1</span>
+        <a href="../" class="demo-cta">← Live Demo</a>
+      </div>
+    </div>
+  </header>
+
+  <section id="top" class="hero">
+    <div class="hero-bg"></div>
+    <div class="hero-inner">
+      <div class="eyebrow-row">
+        <span class="chip gold">54 Autonomous Hill-Climb Cycles</span>
+        <span class="chip cyan">253 Hardware WebGPU Benchmark Runs</span>
+        <span class="chip emerald">Zero Backend Server · HTTP/2 Range 206 · 0 Drops · 1.00× Waste</span>
+        <span class="chip violet">AMD Radeon 8060S · RDNA 3.5 · Vulkan RADV</span>
+      </div>
+      <h1>
+        <span class="grad">107.48M Virtualized Triangles</span><br />
+        at 787 FPS in WebGPU — Zero-Server Static &amp; 54-Cycle Study
+      </h1>
+      <p class="hero-lead">
+        An end-to-end virtualized micro-LOD geometry compiler, lossless seam-zippered <code>VMZ8</code> + 3D-Hilbert static <code>VGS1</code> HTTP/2 Range streaming format, BT.709 AVIF 4:4:4 texture packs, 4 KB-granular GPU arena,
+        and 100% scene-agnostic WebGPU 1.0 Core renderer — iteratively hill-climbed across <strong>8 competing engineering dimensions simultaneously</strong>, then moved off a custom Node server onto plain static hosting while <strong>improving steady FPS, wire size, VRAM, and live WAN load times</strong>.
+      </p>
+
+      <div class="hero-actions">
+        <a href="../" class="hero-cta-primary">▶ Launch Live 5-World WebGPU Demo</a>
+        <a href="#static-vs-dynamic" class="hero-cta-secondary">Static VGS1 vs. Dynamic Server ↓</a>
+        <a href="https://github.com/ericflo/webgpu-virtual-mesh" target="_blank" rel="noopener" class="hero-cta-secondary">GitHub Repository ↗</a>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card" style="--accent: var(--cyan);">
+          <div class="kpi-label">Steady GPU Throughput</div>
+          <div class="kpi-value num">787.2 FPS</div>
+          <div class="kpi-sub">
+            <span>96.0 → 687.4 (C53) → 787.2 FPS</span>
+            <span class="delta-pill cyan">8.20× faster</span>
+          </div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--emerald);">
+          <div class="kpi-label">Live-Stream Flight GPU</div>
+          <div class="kpi-value num">609.8 FPS</div>
+          <div class="kpi-sub">
+            <span>8.79/12.12 → 1.64/2.22 ms</span>
+            <span class="delta-pill">5.30× faster</span>
+          </div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--coral);">
+          <div class="kpi-label">rAF Hitches (&gt;40 / &gt;60ms)</div>
+          <div class="kpi-value num">0 / 0</div>
+          <div class="kpi-sub">
+            <span>23 / 1 (64.3ms) → 0 / 0 (37.4ms)</span>
+            <span class="delta-pill">Eliminated</span>
+          </div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--amber);">
+          <div class="kpi-label">Main-Thread Flight CPU</div>
+          <div class="kpi-value num">0.97 / 1.70 ms</div>
+          <div class="kpi-sub">
+            <span>p95 12.5 → 1.70 · max 53.3 → 5.3</span>
+            <span class="delta-pill gold">10× lower max</span>
+          </div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--emerald);">
+          <div class="kpi-label">Studio Ground-Truth PSNR</div>
+          <div class="kpi-value num">49.66 dB</div>
+          <div class="kpi-sub">
+            <span>29.61 dB / 17 cracks → 0 cracks</span>
+            <span class="delta-pill">+20.05 dB</span>
+          </div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--violet);">
+          <div class="kpi-label">Studio &amp; Flight Wire (Static)</div>
+          <div class="kpi-value num">4.15 / 60.7 MB</div>
+          <div class="kpi-sub">
+            <span>Beat C53 Server (4.32 / 64.4 MB)!</span>
+            <span class="delta-pill violet">-92.0% / -52%</span>
+          </div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--gold);">
+          <div class="kpi-label">4G Convergence (S4 / S5 / S6)</div>
+          <div class="kpi-value num">510 / 527 / 558 ms</div>
+          <div class="kpi-sub">
+            <span>S4 beat C53 (543→510) · S3 0 EndFB</span>
+            <span class="delta-pill gold">0 backend CPU</span>
+          </div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--cyan);">
+          <div class="kpi-label">Zero-Server Static CDN</div>
+          <div class="kpi-value num">0 drops · 1.00×</div>
+          <div class="kpi-sub">
+            <span>AVIF 4:4:4 -51.2% · 7.7× WAN load</span>
+            <span class="delta-pill cyan">0 val errs</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main class="container">
+    <!-- SECTION 1: PARETO RADAR -->
+    <section id="pareto" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">01 · Strict Pareto Frontier</div>
+          <h2>8-Axis Simultaneous Progress Explorer</h2>
+          <p class="section-desc">
+            Every cycle was gated by hard non-negotiable invariants across three independent hardware suites
+            (<code>bench</code>, <code>bench:stream</code>, <code>bench:perf</code>). Compare any historical milestone — including <strong>Cycle 53 (Dynamic Node Server)</strong> directly against <strong>Cycle 54 (Zero-Server Static VGS1)</strong>!
+          </p>
+        </div>
+      </div>
+
+      <div class="era-bar" id="eraBar"></div>
+
+      <div class="grid-asymmetric">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">8-Axis Normalized Pareto Envelope (0 = Baseline, 100 = Current Peak)</h3>
+              <p class="card-sub">Gold polygon = Zero-Server Static VGS1 (C54); select C53 Dynamic Server or earlier eras to compare</p>
+            </div>
+          </div>
+          <div class="chart-wrap tall">
+            <canvas id="radarChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title" id="eraTitle">Era Comparison</h3>
+              <p class="card-sub" id="eraSubtitle">Hover or click any era pill to inspect exact hardware measurements</p>
+            </div>
+          </div>
+          <div class="era-stat-grid" id="eraStats"></div>
+          <div class="insight" style="--accent: var(--gold); margin-top: 14px;">
+            <h4>Autoresearch Discipline</h4>
+            <p id="eraNote"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: GPU & FPS -->
+    <section id="gpu" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">02 · GPU Rendering Pipeline (1440×840 · Real Hardware Timestamps)</div>
+          <h2>From 96 FPS to 787 FPS Steady &amp; 610–712 GPU-FPS Flight</h2>
+          <p class="section-desc">
+            Measured across 6 hero &amp; aerial viewpoints of our benchmark worlds (2.1M–5.9M visible triangles per frame out of up to 107.48M effective triangles) plus 360 real <code>requestAnimationFrame</code> active-flight frames.
+          </p>
+        </div>
+        <div class="seg-group" id="gpuModeToggle">
+          <button class="seg-btn active" data-mode="fps">FPS (Higher ↑)</button>
+          <button class="seg-btn" data-mode="ms">GPU ms (Lower ↓)</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title" id="gpuChartTitle">Steady &amp; Active-Flight GPU Throughput (Cycles 18 → 54)</h3>
+              <p class="card-sub">39 verified hardware milestones · 100% WebGPU 1.0 Core (≤8 storage buffers, firstInstance=0)</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="gpuTrajectoryChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">7-Pass GPU Frame Breakdown Collapse (10.42 ms → 1.27 ms)</h3>
+              <p class="card-sub">Watch <code>mainMs</code> shrink 12.9× via VisBuffer + 8×8 tile resolve, and <code>cull/shadow</code> hit 0.00 ms steady</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="gpuPassChart"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="insight-strip">
+        <div class="insight" style="--accent: var(--cyan);">
+          <h4>C20 · Hardware VisBuffer (-58.7% GPU)</h4>
+          <p>Replacing Pre-Z + forward PBR with an <code>r32uint</code> Visibility Buffer + deferred tile resolve slashed <code>mainMs</code> from 4.75 ms to 1.48 ms in a single cycle (96 → 233 FPS).</p>
+        </div>
+        <div class="insight" style="--accent: var(--emerald);">
+          <h4>C45 · Compute Per-Triangle Culling (+36% FPS)</h4>
+          <p><code>vis_tri_cull.wgsl</code> compacted ~75–83% of frustum/backface/subpixel/Hi-Z-dead triangles into ONE unified <code>drawIndirect</code> call, jumping 434 → 588 FPS steady.</p>
+        </div>
+        <div class="insight" style="--accent: var(--gold);">
+          <h4>C51B · Watertight Shadow Bypass-Cap (712 Flight FPS)</h4>
+          <p>Exact orthographic shadow projection + non-bypassed <code>shadowStopLod</code> cut active-flight shadow passes 88–93% (2.09 → 0.31 ms) with razor-sharp shadows.</p>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 18px;">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Cycle 54 Pure-Static Per-Viewpoint &amp; Per-World Hardware Breakdown (<code>perf_latest.json</code>)</h3>
+            <p class="card-sub">6 steady 1440×840 views (avg 1.27 ms / 787.2 FPS) + 3 active 120-frame live-streaming flights over static HTTP Range</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="table-wrap">
+            <table id="steadyTable">
+              <thead>
+                <tr>
+                  <th>Viewpoint</th>
+                  <th class="r">Vis Tris</th>
+                  <th class="r">GPU ms</th>
+                  <th class="r">GPU FPS</th>
+                  <th class="r">PreZ / Main</th>
+                  <th class="r">CPU</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="table-wrap">
+            <table id="flightTable">
+              <thead>
+                <tr>
+                  <th>Active Flight World</th>
+                  <th class="r">GPU p50/p95</th>
+                  <th class="r">GPU FPS</th>
+                  <th class="r">CPU p50/p95</th>
+                  <th class="r">rAF Max</th>
+                  <th class="r">Hitch / Drop</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: CPU & HITCHING -->
+    <section id="cpu" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">03 · Frame Pacing &amp; Main-Thread Engineering</div>
+          <h2>Zero Hitches (0/0) &amp; 17× Lower Peak Main-Thread CPU</h2>
+          <p class="section-desc">
+            Active zoom/flight with burst geometry streaming originally caused 53.3 ms main-thread stalls and 23/1 rAF hitches.
+            O(1) arena eviction, 4 MB coalesced staging, zero-GC TypedArray sweeps, O(1) memoized DAG checks, and staged-bytes pacing crushed CPU max to 3.1 ms.
+          </p>
+        </div>
+        <div class="seg-group" id="cpuScaleToggle">
+          <button class="seg-btn active" data-scale="linear">Linear Scale</button>
+          <button class="seg-btn" data-scale="logarithmic">Log Scale</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Main-Thread Flight CPU (p50 / p95 / Max) &amp; Hitches &gt;40ms</h3>
+              <p class="card-sub">Permanent drop to 0/0 hitches at Cycle 21; p50 fell from 2.27 → 0.83 ms, p95 12.5 → 1.60 ms</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="cpuHitchChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Real rAF Frame-Time Ceiling (p95 vs Worst-Frame Max)</h3>
+              <p class="card-sub">30 Hz headless rAF baseline (33.3 ms); max stayed safely beneath the 40 ms hitch threshold for 30+ straight cycles</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="rafChart"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: PERCEPTUAL QUALITY -->
+    <section id="quality" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">04 · Pixel-Exact Ground-Truth Verification (<code>npm run bench</code>)</div>
+          <h2>+20.05 dB Perceptual PSNR &amp; 0 Interior Cracks vs Full LOD-0</h2>
+          <p class="section-desc">
+            Every Studio viewpoint is rendered pixel-for-pixel against an uncompressed, full-fidelity 100% LOD-0 ground-truth reference
+            (<code>basalt_citadel</code> 3.15M tris &amp; <code>obsidian_reliquary</code> 2.36M tris, τ = 1.0 px).
+          </p>
+        </div>
+      </div>
+
+      <div class="grid-asymmetric">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Perceptual PSNR, Masked PSNR &amp; Crack Elimination (Cycles 0 → 53)</h3>
+              <p class="card-sub">16-bit global lattice killed all cracks at C6/7; Perceptual QEM hit 40.44 dB at C24; FEM L² + G=8 jumped to 49.66 dB at C51A</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="qualityChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Inside the Loop: Cycle 51A Scientific Ablation</h3>
+              <p class="card-sub">Real keep/revert experiments from <code>history.json</code> — failed hypotheses immediately reverted</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="ablationChart"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 18px;">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Cycle 54 Pure-Static Ground-Truth Per-Viewpoint Scorecard (<code>latest.json</code>)</h3>
+            <p class="card-sub">Bit-exact 99.00 dB / 1.0000 SSIM on close-up at 4.15 MB avg wire, 8.33 MB VRAM, and 560 B/f steady bus</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="studioTable">
+            <thead>
+              <tr>
+                <th>Viewpoint</th>
+                <th class="r">Full PSNR</th>
+                <th class="r">Masked PSNR</th>
+                <th class="r">SSIM</th>
+                <th class="r">Cracks</th>
+                <th class="r">Active Tris</th>
+                <th class="r">VRAM</th>
+                <th class="r">Wire</th>
+                <th class="r">GPU (Ref)</th>
+                <th class="r">Conv</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: WIRE BANDWIDTH & VMZ8 ARCHITECTURE -->
+    <section id="wire" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">05 · Zero-Server Static Streaming &amp; Codec Engineering (VMZ8 + VGS1 + AVIF 4:4:4)</div>
+          <h2>-92.0% Studio Wire, -52% Flight Wire &amp; Zero Backend Server</h2>
+          <p class="section-desc">
+            Eliminating the custom Node streaming server with offline 3D-Hilbert <code>VGS1</code>/<code>VMS1</code> static byte-range files, <code>WMT1</code>/<code>WTX1</code> world bundles, and BT.709 AVIF 4:4:4 PBR textures didn't just enable plain CDN hosting — it actually <strong>beat our dynamic server</strong> on Studio wire (<code>4.15 vs 4.32 MB</code>), Studio VRAM (<code>8.33 vs 8.71 MB</code>), 3-world flight wire (<code>60.67 vs 64.39 MB</code>), S4 convergence (<code>510 vs 543 ms</code>), and steady GPU FPS (<code>787 vs 687 FPS</code>).
+          </p>
+        </div>
+      </div>
+
+      <!-- Custom Crisp SVG End-to-End Architecture Pipeline -->
+      <div class="arch-card">
+        <div class="card-head" style="margin-bottom: 10px;">
+          <div>
+            <h3 class="card-title">End-to-End Zero-Server Virtualized Geometry Pipeline (Cycle 54 Static VGS1)</h3>
+            <p class="card-sub">Zero backend process · Plain HTTP/2 <code>206 Partial Content</code> Range requests · 100% lossless bit-exact reconstruction</p>
+          </div>
+        </div>
+        <svg class="arch-svg" viewBox="0 0 1280 236" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="gGold" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#f5b942" stop-opacity="0.22"/><stop offset="100%" stop-color="#f5b942" stop-opacity="0.04"/>
+            </linearGradient>
+            <linearGradient id="gViolet" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.22"/><stop offset="100%" stop-color="#a78bfa" stop-opacity="0.04"/>
+            </linearGradient>
+            <linearGradient id="gCyan" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0.04"/>
+            </linearGradient>
+            <linearGradient id="gEmerald" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#34d399" stop-opacity="0.22"/><stop offset="100%" stop-color="#34d399" stop-opacity="0.04"/>
+            </linearGradient>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M0 1 L10 5 L0 9 Z" fill="#64748b"/>
+            </marker>
+            <marker id="arrGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M0 1 L10 5 L0 9 Z" fill="#f5b942"/>
+            </marker>
+          </defs>
+
+          <!-- Box 1: Offline C++ Builder -->
+          <rect x="8" y="16" width="234" height="176" rx="12" fill="url(#gGold)" stroke="#f5b942" stroke-opacity="0.45"/>
+          <text x="22" y="40" fill="#f5b942" font-family="JetBrains Mono" font-size="10.5" font-weight="700">1 · OFFLINE BUILDER (C++20)</text>
+          <text x="22" y="63" fill="#eef2f9" font-family="Space Grotesk" font-size="15" font-weight="700">DAG + FEM L² + VMZ8</text>
+          <text x="22" y="88" fill="#9aa7bd" font-family="Inter" font-size="11.5">• targetG=8 watertight cluster DAG</text>
+          <text x="22" y="107" fill="#9aa7bd" font-family="Inter" font-size="11.5">• Degree-2 FEM L² normal/cavity fit</text>
+          <text x="22" y="126" fill="#9aa7bd" font-family="Inter" font-size="11.5">• Chebyshev S² cones + 14/15b grid</text>
+          <text x="22" y="145" fill="#9aa7bd" font-family="Inter" font-size="11.5">• 3D Morton 16KB pages (4.2× tight)</text>
+          <text x="22" y="170" fill="#f5b942" font-family="JetBrains Mono" font-size="10.2">→ VMZ8 19-stream seam-zipped</text>
+
+          <line x1="242" y1="104" x2="262" y2="104" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+          <!-- Box 2: Offline Static Packer & CDN -->
+          <rect x="266" y="16" width="234" height="176" rx="12" fill="url(#gViolet)" stroke="#a78bfa" stroke-opacity="0.45"/>
+          <text x="280" y="40" fill="#a78bfa" font-family="JetBrains Mono" font-size="10.5" font-weight="700">2 · STATIC PACKER + CDN</text>
+          <text x="280" y="63" fill="#eef2f9" font-family="Space Grotesk" font-size="15" font-weight="700">VGS1 · WMT1 · WTX1</text>
+          <text x="280" y="88" fill="#9aa7bd" font-family="Inter" font-size="11.5">• 3D-Hilbert LOD-band page order</text>
+          <text x="280" y="107" fill="#9aa7bd" font-family="Inter" font-size="11.5">• Pre-baked VMS1 rANS4 + Ord-1 EB</text>
+          <text x="280" y="126" fill="#9aa7bd" font-family="Inter" font-size="11.5">• 1-req WMT1 meta + WTX1 AVIF 4:4:4</text>
+          <text x="280" y="145" fill="#9aa7bd" font-family="Inter" font-size="11.5">• Plain static HTTP/2 (zero server!)</text>
+          <text x="280" y="170" fill="#a78bfa" font-family="JetBrains Mono" font-size="10.2">→ 269 MB CDN · 0ms server CPU</text>
+
+          <line x1="500" y1="104" x2="520" y2="104" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+          <!-- Box 3: HTTP/2 Range & 12 Workers -->
+          <rect x="524" y="16" width="234" height="176" rx="12" fill="url(#gCyan)" stroke="#38bdf8" stroke-opacity="0.45"/>
+          <text x="538" y="40" fill="#38bdf8" font-family="JetBrains Mono" font-size="10.5" font-weight="700">3 · RANGE 206 + 12 WORKERS</text>
+          <text x="538" y="63" fill="#eef2f9" font-family="Space Grotesk" font-size="15" font-weight="700">?r= Range + VMZ8 Decode</text>
+          <text x="538" y="88" fill="#9aa7bd" font-family="Inter" font-size="11.5">• ?r=s-e breaks Chrome cache lock</text>
+          <text x="538" y="107" fill="#9aa7bd" font-family="Inter" font-size="11.5">• RTT-adaptive 24KB gap bridging</text>
+          <text x="538" y="126" fill="#9aa7bd" font-family="Inter" font-size="11.5">• VgsGapPageCache 0ms RAM hits</text>
+          <text x="538" y="145" fill="#9aa7bd" font-family="Inter" font-size="11.5">• 30 KB worker · zero-copy handoff</text>
+          <text x="538" y="170" fill="#38bdf8" font-family="JetBrains Mono" font-size="10.2">→ 20–24× H2 parallel · 0.38ms/pg</text>
+
+          <line x1="758" y1="104" x2="778" y2="104" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+          <!-- Box 4: 4KB GPU Arena + DAG -->
+          <rect x="782" y="16" width="234" height="176" rx="12" fill="url(#gEmerald)" stroke="#34d399" stroke-opacity="0.45"/>
+          <text x="796" y="40" fill="#34d399" font-family="JetBrains Mono" font-size="10.5" font-weight="700">4 · 4KB SHARED ARENA</text>
+          <text x="796" y="63" fill="#eef2f9" font-family="Space Grotesk" font-size="15" font-weight="700">2-Bit Ghost-Bypass DAG</text>
+          <text x="796" y="88" fill="#9aa7bd" font-family="Inter" font-size="11.5">• Unified 36–56 MB VRAM buffer</text>
+          <text x="796" y="107" fill="#9aa7bd" font-family="Inter" font-size="11.5">• O(1) exact-span &amp; tiered LRU</text>
+          <text x="796" y="126" fill="#9aa7bd" font-family="Inter" font-size="11.5">• Ping-pong Hi-Z dis-occlusion fix</text>
+          <text x="796" y="145" fill="#9aa7bd" font-family="Inter" font-size="11.5">• 960 KB/f coalesced staging cap</text>
+          <text x="796" y="170" fill="#34d399" font-family="JetBrains Mono" font-size="10.2">→ 0 drops · 1.00× waste · 0 cracks</text>
+
+          <line x1="1016" y1="104" x2="1036" y2="104" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+          <!-- Box 5: WebGPU Render Pipeline -->
+          <rect x="1040" y="16" width="232" height="176" rx="12" fill="url(#gCyan)" stroke="#38bdf8" stroke-opacity="0.45"/>
+          <text x="1054" y="40" fill="#38bdf8" font-family="JetBrains Mono" font-size="10.5" font-weight="700">5 · WEBGPU 1.0 CORE</text>
+          <text x="1054" y="63" fill="#eef2f9" font-family="Space Grotesk" font-size="15" font-weight="700">VisBuffer + 8×8 Tile</text>
+          <text x="1054" y="88" fill="#9aa7bd" font-family="Inter" font-size="11.5">• Inst/Cluster Hi-Z + vis_tri_cull</text>
+          <text x="1054" y="107" fill="#9aa7bd" font-family="Inter" font-size="11.5">• 1-draw r32uint VisBuffer + GPU mips</text>
+          <text x="1054" y="126" fill="#9aa7bd" font-family="Inter" font-size="11.5">• 4-mip LDS Hi-Z + 2-mip XeGTAO</text>
+          <text x="1054" y="145" fill="#9aa7bd" font-family="Inter" font-size="11.5">• C² simplex water + 5 biome hooks</text>
+          <text x="1054" y="170" fill="#f5b942" font-family="JetBrains Mono" font-size="10.2">→ 1.27 ms (787 FPS) · 0 val errs</text>
+
+          <!-- Feedback loop arrow -->
+          <path d="M 1156 192 L 1156 211 L 641 211 L 641 196" stroke="#f5b942" stroke-opacity="0.65" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrGold)"/>
+          <text x="898" y="229" text-anchor="middle" fill="#f5b942" font-family="JetBrains Mono" font-size="10.5">Coalesced 1-IPC Async GPU→CPU Residency Feedback + Client-Side 3D-Hilbert Range Planner</text>
+        </svg>
+      </div>
+
+      <!-- Head-to-Head: Dynamic Node Server (C53) vs Zero-Server Static VGS1 (C54) -->
+      <div class="card" id="static-vs-dynamic" style="margin-bottom: 18px;">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Head-to-Head: Dynamic 8-Thread Node Server (C53) vs. Zero-Server Static VGS1 (C54)</h3>
+            <p class="card-sub">Verified side-by-side on identical hardware — static 3D-Hilbert <code>VGS1</code> + <code>WTX1</code> AVIF 4:4:4 beats the custom server across most dimensions while eliminating 100% of backend infrastructure</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="staticVsDynamicTable">
+            <thead>
+              <tr>
+                <th>Benchmark / System Dimension</th>
+                <th class="r">C53 Dynamic Server</th>
+                <th class="r">C54 Static VGS1 (CDN)</th>
+                <th class="r">Delta / Outcome</th>
+                <th>Engineering Reason</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Wire Bandwidth Collapse Across All Workloads (MB)</h3>
+              <p class="card-sub">Major cliffs at C14 (16KB), C48 (Ghost DAG), C51A (G=8), C52A (VMZ7+rANS4), C52B (VMZ8 Seam Zippering)</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="wireChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Studio Resident VRAM &amp; Steady CPU→GPU Bus Traffic</h3>
+              <p class="card-sub">VRAM cut -56.7% (19.23 → 8.33 MB static); steady per-frame upload bus cut -99.2% (74,103 → 560 B/f)</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="vramBusChart"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 6: 4G STREAMING CONVERGENCE & RELIABILITY -->
+    <section id="streaming" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">06 · Multi-World Fast-4G Streaming Stress (<code>npm run bench:stream</code>)</div>
+          <h2>2×–10× Faster 4G Convergence, 0 Drops &amp; -94% Flight Fallbacks</h2>
+          <p class="section-desc">
+            Six punishing scenarios under simulated Fast-4G (35 ms RTT, 25 Mbps) and tight VRAM budgets (16–36 MB) — tracking teleport convergence,
+            early 250 ms PSNR, active-flight fallback smoothness, tight-pool thrashing, and dropped pages.
+          </p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Teleport Convergence Latency Collapse (ms, Cycles 8 → 54)</h3>
+              <p class="card-sub">S1 Canyon (-76%), S4 Citadel 16MB (-71%, faster on Static VGS1!), S5 Fjord (-74%), S6 Cloister (-88%)</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="convChart"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Flight Smoothness (AvgFB / EndFB), Early PSNR@250ms &amp; Drops</h3>
+              <p class="card-sub">S2 AvgFB 5,873 → 348 (-94%), S3 EndFB 7,851 → 0 (-100%), S4 PSNR@250ms 23.2 → 72.5 dB, 0 drops since C41</p>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="smoothnessChart"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="scenario-grid" id="scenarioCards"></div>
+    </section>
+
+    <!-- SECTION 7: FIVE REAL WORLDS GALLERY -->
+    <section id="worlds" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">07 · Visual Verification Across 253.2M Virtualized Triangles (5 Real Biomes)</div>
+          <h2>Five Distinct Virtualized Worlds + X-Ray &amp; Ground-Truth Gallery</h2>
+          <p class="section-desc">
+            100% real CC0 Poly Haven photogrammetry (2K BT.709 AVIF 4:4:4 Diffuse + Cotangent Normal + ARM PBR) and public-domain ThreeDScans museum laser scans —
+            rendered live on WebGPU over static HTTP/2 Range hosting with zero validation errors and 0 steady interior cracks. Click any image to inspect full-resolution or <a href="../" style="color: var(--gold); text-decoration: none; font-weight: 600;">explore all 5 worlds live ↗</a>.
+          </p>
+        </div>
+      </div>
+
+      <div class="gallery-tabs" id="galleryTabs"></div>
+      <div class="gallery-grid" id="galleryGrid"></div>
+    </section>
+
+    <!-- SECTION 8: 54-CYCLE LEDGER -->
+    <section id="ledger" class="section">
+      <div class="section-header">
+        <div>
+          <div class="section-kicker">08 · Complete Autoresearch &amp; Static-CDN Journal</div>
+          <h2>Interactive 54-Cycle Optimization Ledger</h2>
+          <p class="section-desc">
+            Filter by engineering axis or search by technique (e.g., <code>VGS1</code>, <code>AVIF</code>, <code>VisBuffer</code>, <code>rANS4</code>, <code>FEM</code>, <code>Hi-Z</code>, <code>simplex</code>) to explore every major breakthrough from Cycle 0 through Zero-Server Static VGS1.
+          </p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="log-controls">
+          <div class="era-bar" id="axisFilters" style="margin-bottom: 0;"></div>
+          <input type="search" id="logSearch" class="search-input" placeholder="Filter cycles, commits, techniques…" />
+        </div>
+        <div class="table-wrap">
+          <table id="ledgerTable">
+            <thead>
+              <tr>
+                <th>Cycle</th>
+                <th>Commit</th>
+                <th>Axis</th>
+                <th>Breakthrough &amp; Mechanism</th>
+                <th>Verified Quantitative Impact</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <strong>webgpu-virtual-mesh</strong> · 54-Cycle Multi-Axis Autoresearch &amp; Zero-Server Static Report · Commit <span class="mono">f0f6160</span> ·
+    Measured on AMD Radeon 8060S (RDNA 3.5 / Vulkan RADV) across 253 automated WebGPU hardware benchmark runs ·
+    <a href="../">Launch Live 5-World Demo</a> · <a href="https://github.com/ericflo/webgpu-virtual-mesh" target="_blank" rel="noopener">GitHub</a>
+  </footer>
+
+  <!-- Fullscreen Lightbox -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true">
+    <div class="lightbox-inner">
+      <img id="lbImg" src="" alt="" />
+      <div class="lightbox-bar">
+        <div>
+          <strong id="lbTitle"></strong>
+          <div id="lbMeta" class="mono" style="font-size: 12px; color: var(--cyan); margin-top: 2px;"></div>
+          <div id="lbDesc" style="font-size: 12.5px; color: var(--text-muted); margin-top: 2px;"></div>
+        </div>
+        <button class="lightbox-close" id="lbClose">Close (Esc)</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

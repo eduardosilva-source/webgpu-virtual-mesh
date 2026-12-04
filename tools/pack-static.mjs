@@ -877,7 +877,15 @@ async function main() {
     console.log(`  world_${wid}.wmeta.gz : ${(bytes / 1048576).toFixed(2)} MB (${ids.length} assets bundled)`);
   }
 
-  // 6. Write Netlify / NeuralColumn `_headers` for immutable CDN edge & browser caching + CORS
+  // 6. Copy linked autoresearch report sub-page (`report/` -> `dist-static/report/`)
+  const reportSrc = path.join(ROOT, 'report');
+  if (fs.existsSync(reportSrc)) {
+    const reportDst = path.join(OUT_DIR, 'report');
+    fs.rmSync(reportDst, { recursive: true, force: true });
+    fs.cpSync(reportSrc, reportDst, { recursive: true });
+  }
+
+  // 7. Write Netlify / NeuralColumn `_headers` for immutable CDN edge & browser caching + CORS
   const headersTxt = `/static-assets/vgs/*
   Cache-Control: public, max-age=31536000, immutable
   Access-Control-Allow-Origin: *
