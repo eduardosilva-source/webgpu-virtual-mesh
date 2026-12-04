@@ -1,6 +1,5 @@
 import {
-  isStaticSourceMode,
-  setStaticSourceMode,
+  getStaticBasePath,
   VirtualMeshRenderer,
   type CameraPose,
   type VgmCatalogEntry,
@@ -184,14 +183,11 @@ async function bootstrap() {
   const gpuBadge = document.getElementById('gpu-badge') as HTMLSpanElement;
   gpuBadge.textContent =
     renderer.adapterVendor !== 'unknown'
-      ? `WebGPU · ${renderer.adapterVendor.toUpperCase()} ${renderer.adapterArch}`
-      : 'WebGPU';
+      ? `WebGPU · ${renderer.adapterVendor.toUpperCase()} ${renderer.adapterArch} · Static VGS1`
+      : 'WebGPU · Static VGS1';
 
   const urlParams = new URLSearchParams(window.location.search);
   const benchMode = urlParams.get('bench') === '1';
-  const forceStatic =
-    urlParams.get('static') === '1' ||
-    Boolean((window as unknown as { __VGM_STATIC_MODE__?: boolean }).__VGM_STATIC_MODE__);
 
   const resizeCanvas = () => {
     const dpr = benchMode ? 1 : Math.min(window.devicePixelRatio || 1, 2);
@@ -205,37 +201,17 @@ async function bootstrap() {
   resizeCanvas();
   window.addEventListener('resize', resizeCanvas);
 
-  // Fetch asset catalog: try live streaming server `/api/assets` unless `?static=1`,
-  // and seamlessly fall back to 100% zero-server static VGS1 hosting (`/static-assets/catalog.json`)!
+  // Zero-server static asset catalog (`/static-assets/catalog.json`)
   let catalog: VgmCatalogEntry[] = [];
-  if (forceStatic) {
-    setStaticSourceMode(true);
-    const resp = await fetch('/static-assets/catalog.json');
-    if (resp.ok) catalog = await resp.json();
-  } else {
-    let loadedApi = false;
-    try {
-      const apiResp = await fetch('/api/assets');
-      const ct = apiResp.headers.get('content-type') || '';
-      if (apiResp.ok && ct.includes('application/json')) {
-        catalog = await apiResp.json();
-        loadedApi = true;
-      }
-    } catch {
-      // No live server — fall through to static hosting!
-    }
-    if (!loadedApi) {
-      setStaticSourceMode(true);
-      const staticResp = await fetch('/static-assets/catalog.json');
-      if (staticResp.ok) catalog = await staticResp.json();
-    }
+  try {
+    const staticResp = await fetch(`${getStaticBasePath()}/catalog.json`);
+    if (staticResp.ok) catalog = await staticResp.json();
+  } catch {
+    // handled below
   }
   if (catalog.length === 0) {
-    showError('No compiled .vgm or static .vgs assets found. Run `npm run build:assets` or `npm run pack:static` first.');
+    showError('No packed static VGS1 assets found. Run `npm run pack:static` first.');
     return;
-  }
-  if (isStaticSourceMode()) {
-    gpuBadge.textContent += ' · Static VGS1';
   }
 
   // UI elements
@@ -255,7 +231,6 @@ async function bootstrap() {
   const chkFrustum = document.getElementById('chk-frustum') as HTMLInputElement;
   const chkBackface = document.getElementById('chk-backface') as HTMLInputElement;
   const chkHiz = document.getElementById('chk-hiz') as HTMLInputElement;
-  const selTransport = document.getElementById('sel-transport') as HTMLSelectElement;
   const selThrottle = document.getElementById('sel-throttle') as HTMLSelectElement;
   const btnOrbit = document.getElementById('btn-orbit') as HTMLButtonElement;
   const btnFlush = document.getElementById('btn-flush') as HTMLButtonElement;
@@ -603,10 +578,6 @@ async function bootstrap() {
   chkHiz.addEventListener('change', () => {
     renderer.settings.enableOcclusionCulling = chkHiz.checked;
     renderer.invalidateHiZ();
-  });
-
-  selTransport.addEventListener('change', () => {
-    renderer.settings.transportMode = selTransport.value as 'coalesced' | 'range';
   });
 
   selThrottle.addEventListener('change', () => {

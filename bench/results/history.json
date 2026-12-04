@@ -3291,5 +3291,42 @@
       "batchesAborted": 0,
       "validationErrors": 0
     }
+  },
+  {
+    "label": "static-clean-publish",
+    "timestamp": "2026-12-04T06:36:10.181Z",
+    "config": {
+      "resolution": "1280x720",
+      "errorThresholdPx": 1,
+      "memoryBudgetMB": 24
+    },
+    "aggregates": {
+      "avgPsnrFull": 49.66,
+      "avgPsnrMasked": 47.12,
+      "avgSsim": 0.9921,
+      "totalInteriorCracks": 0,
+      "avgActiveTriPct": 15.23,
+      "avgResidentMB": 8.33,
+      "avgWireStreamedMB": 4.15,
+      "avgGpuTotalMs": 0.332,
+      "avgRefGpuTotalMs": 1.315,
+      "gpuSpeedupVsRef": 3.96,
+      "avgCpuP50Ms": 0.1,
+      "avgSteadyUploadBytes": 560,
+      "avgConvergeMs": 215.5,
+      "totalValidationErrors": 0,
+      "consoleErrorCount": 0
+    },
+    "stressTest": {
+      "maxResidentMB": 3.42,
+      "poolBudgetMB": 4,
+      "budgetRespected": true,
+      "totalEvictions": 148,
+      "midFlightFallbackClusters": 1234,
+      "midFlightInteriorCrackPx": 2,
+      "midFlightPsnr": 21.97,
+      "batchesAborted": 0,
+      "validationErrors": 0
+    }
   }
 ]

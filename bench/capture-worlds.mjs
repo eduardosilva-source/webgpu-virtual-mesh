@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { createVgmServer } from '../server/index.mjs';
+import { createStaticServer } from '../tools/static-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -71,7 +71,7 @@ const WORLDS = [
 ];
 
 async function run() {
-  const server = createVgmServer({ distDir: path.join(ROOT_DIR, 'dist') });
+  const server = createStaticServer(path.join(ROOT_DIR, 'dist-static'));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
   const baseUrl = `http://127.0.0.1:${port}`;

@@ -24,12 +24,11 @@ import type { HdrPostProcessor } from './postprocess.ts';
 import type { EngineSettings, GpuTimingStats, TelemetrySnapshot } from './renderer.ts';
 import { MultiAssetStreamCoordinator } from './multi-stream.ts';
 import { StreamingManager } from './streaming-manager.ts';
-import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
+import type { VgmMetadata } from './vgm-format.ts';
 import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
 import {
   fetchStaticWorldMetas,
   fetchStaticWorldTextures,
-  isStaticSourceMode,
 } from './static-range-source.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 import {
@@ -1168,40 +1167,25 @@ export class VirtualMeshSceneRenderer {
       }
     }
 
-    // Launch world metadata + PBR textures IN PARALLEL (eliminates sequential waterfall on WAN!):
-    // In static mode, ONE `world_<id>.wtex` AVIF 4:4:4 pack downloads alongside ONE `world_<id>.wmeta.gz`!
-    type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex | null };
-    const staticMode = isStaticSourceMode();
-    const metaPromise: Promise<LoadedMetaEntry[]> = staticMode
-      ? fetchStaticWorldMetas(
-          this.scene.id,
-          activeSpecs.map((s) => s.id)
-        ).then((staticMap) => {
-          const out: LoadedMetaEntry[] = [];
-          for (const spec of activeSpecs) {
-            const loaded = staticMap.get(spec.id);
-            if (loaded) out.push({ spec, meta: loaded.meta, vgsIndex: loaded.vgsIndex });
-          }
-          return out;
-        })
-      : Promise.all(
-          activeSpecs.map(async (spec): Promise<LoadedMetaEntry | null> => {
-            const resp = await fetch(`/api/assets/${encodeURIComponent(spec.id)}/meta?v=6`);
-            if (!resp.ok) throw new Error(`Failed to fetch ${spec.id} meta: HTTP ${resp.status}`);
-            const clHeader = resp.headers.get('content-length');
-            const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
-            const buf = await resp.arrayBuffer();
-            if (this.destroyed) return null;
-            return { spec, meta: parseVgmMetaPrefix(spec.id, buf, wireLen), vgsIndex: null };
-          })
-        ).then((arr) => arr.filter((x): x is LoadedMetaEntry => x !== null));
+    // Launch 1-request `world_<id>.wmeta.gz` (WMT1) + 1-request `world_<id>.wtex` (WTX1 AVIF 4:4:4) IN PARALLEL!
+    type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex };
+    const metaPromise: Promise<LoadedMetaEntry[]> = fetchStaticWorldMetas(
+      this.scene.id,
+      activeSpecs.map((s) => s.id)
+    ).then((staticMap) => {
+      const out: LoadedMetaEntry[] = [];
+      for (const spec of activeSpecs) {
+        const loaded = staticMap.get(spec.id);
+        if (loaded) out.push({ spec, meta: loaded.meta, vgsIndex: loaded.vgsIndex });
+      }
+      return out;
+    });
 
     const texPromise = (async () => {
-      const wtexMap = staticMode ? await fetchStaticWorldTextures(this.scene.id) : null;
+      const wtexMap = await fetchStaticWorldTextures(this.scene.id);
       if (this.destroyed) return;
       const urls = Array.from(uniqueUrls);
       const uploaded: GPUTexture[] = [];
-      // Parallel decode when backed by 1-request WTX1 pack; bounded concurrency=12 for individual HTTP fallback!
       const concurrency = wtexMap ? urls.length : 12;
       let cursor = 0;
       const runWorker = async () => {
@@ -2699,12 +2683,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Flush ready page installs with a global cross-asset CPU/page budget + single coalesced staging upload!
     let uploadedBytes = LIGHT_UNIFORM_BYTES + GTAO_PARAM_BYTES * 3 + VOL_PARAM_BYTES;
     let totalPagesInstalled = 0;
-    this.streamCoord.transportMode = settings.transportMode;
     this.streamCoord.netSim = settings.netSim;
     let anyPendingInstalls = false;
     for (let i = 0; i < this.groups.length; i++) {
       const g = this.groups[i];
-      g.streaming.transportMode = settings.transportMode;
       g.streaming.netSim = settings.netSim;
       if (g.streaming.getPendingInstallCount() > 0) {
         anyPendingInstalls = true;

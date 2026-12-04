@@ -9,15 +9,10 @@ namespace vgm {
 
 constexpr uint32_t VGM_MAGIC = 0x334D4756u; // "VGM3" little-endian
 constexpr uint32_t VGM_VERSION = 3u;
-constexpr uint32_t VGM_FLAG_SOLARIS_WORLD = 1u;  // Self-contained C++ Hydraulic-Erosion Open World
-constexpr uint32_t VGM_FLAG_BIG_SUR_WORLD = 2u;  // Real 1m USGS LiDAR + 4K Aerial Orthophoto World
 constexpr uint32_t VGM_FLAG_PHOTOGRAMMETRY = 3u; // Real CC0 Photogrammetry multi-instance rock/cliff
 constexpr uint32_t VGM_FLAG_HAS_UVS = 8u;        // Per-vertex float16x2 UV word appended to each vertex!
-constexpr uint32_t VGM_FLAG_BITPACKED = 16u;     // O(1) bit-packed GPU pool + pre-encoded VMZ5 wire pages!
-constexpr uint32_t VMZ5_MAGIC = 0x355A4D56u;     // "VMZ5" adaptive-precision Exp+RawBits predictive meshlet blob
-constexpr uint32_t VMZ6_MAGIC = 0x365A4D56u;     // "VMZ6" K=160 direct-byte Exp+RawBits + direct wrapped Nor/Cav + restart-edge predictor
-constexpr uint32_t VMZ7_MAGIC = 0x375A4D56u;     // "VMZ7" Edgebreaker CLRESB + multi-parallelogram + Wiener plane-lift + bnd normal split + integer affine UV + K=192
-constexpr uint32_t VMZ8_MAGIC = 0x385A4D56u;     // "VMZ8" VMZ7 + inter-cluster seam-edge zippering + seam attribute copy + page-wide 360-deg geoN accumulation
+constexpr uint32_t VGM_FLAG_BITPACKED = 16u;     // O(1) bit-packed GPU pool + pre-encoded VMZ8 wire pages!
+constexpr uint32_t VMZ8_MAGIC = 0x385A4D56u;     // "VMZ8" Edgebreaker CLRESB + seam-zippered predictive meshlet blob
 constexpr uint32_t INVALID_PAGE = 0xFFFFu;
 constexpr uint32_t INVALID_GROUP = 0xFFFFFFFFu;
 constexpr uint32_t MAX_CLUSTER_TRIS = 128u;

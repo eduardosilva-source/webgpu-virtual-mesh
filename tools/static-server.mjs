@@ -1,6 +1,14 @@
+#!/usr/bin/env node
+/**
+ * Pure Static HTTP File Server for `dist-static/` (standard GET + HTTP 206 Partial Content Range).
+ * ZERO `/api/*` routes, ZERO dynamic compression, ZERO server-side mesh logic —
+ * identical semantics to NeuralColumn, Cloudflare Pages/R2, Netlify, S3, or GitHub Pages.
+ */
+
 import http from 'node:http';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -12,17 +20,14 @@ const MIME = {
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
   '.svg': 'image/svg+xml',
   '.vgs': 'application/octet-stream',
+  '.wtex': 'application/octet-stream',
   '.gz': 'application/octet-stream',
 };
 
-/**
- * 100% dumb static file server (ONLY standard GET + HTTP Range 206 Partial Content).
- * ZERO `/api/*` routes, ZERO dynamic compression, ZERO server-side mesh logic —
- * proves our `dist-static/` bundle works identically on NeuralColumn, S3, R2, Netlify, or GitHub Pages!
- */
-export function createDumbStaticServer(rootDir) {
+export function createStaticServer(rootDir) {
   const absRoot = path.resolve(rootDir);
   return http.createServer(async (req, res) => {
     try {
@@ -48,7 +53,6 @@ export function createDumbStaticServer(rootDir) {
           res.end();
           return;
         }
-        console.warn('[dumb-static] 404:', url.pathname);
         res.writeHead(404);
         res.end('Not found');
         return;
@@ -102,5 +106,18 @@ export function createDumbStaticServer(rootDir) {
       res.writeHead(500);
       res.end(String(err));
     }
+  });
+}
+
+// Standalone CLI (`npm run serve`)
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const dir = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(__dirname, '..', 'dist-static');
+  const port = Number.parseInt(process.env.PORT || '4173', 10);
+  const host = process.env.HOST || '127.0.0.1';
+  const server = createStaticServer(dir);
+  server.listen(port, host, () => {
+    console.log(`[static-server] Serving ${dir} at http://${host}:${port}/ (pure static + HTTP Range 206)`);
   });
 }

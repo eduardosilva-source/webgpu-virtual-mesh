@@ -31,7 +31,6 @@ export {
   StreamingManager,
   type NetworkSimulationConfig,
   type StreamingStats,
-  type TransportMode,
 } from './streaming-manager.ts';
 export { MultiAssetStreamCoordinator } from './multi-stream.ts';
 export {
@@ -52,26 +51,14 @@ export {
 } from './math.ts';
 export { parseVgmMetaPrefix, type VgmCatalogEntry, type VgmMetadata } from './vgm-format.ts';
 export {
-  decodeVgm2BatchPacked,
-  decodeVmz5SinglePage,
-  decodeVzb5Batch,
-  VGM2_MAGIC,
-  VGM7_MAGIC,
-  VGM8_MAGIC,
-  VMZ5_MAGIC,
-  VMZ6_MAGIC,
-  VMZ7_MAGIC,
+  decodeVmz8SinglePage,
   VMZ8_MAGIC,
-  VZB5_MAGIC,
-  VZB7_MAGIC,
-  VZB8_MAGIC,
   type DecodedVgmPage,
 } from './meshlet-decoder.ts';
 export { getSharedDecodePool } from './decode-pool.ts';
 export { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
 export {
   getStaticBasePath,
-  isStaticSourceMode,
-  setStaticSourceMode,
+  setStaticBasePath,
 } from './static-range-source.ts';
 export type { VgsAssetIndex } from './vgs-codec.ts';

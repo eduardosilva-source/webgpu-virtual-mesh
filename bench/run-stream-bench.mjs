@@ -3,8 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { PNG } from 'pngjs';
-import { createVgmServer } from '../server/index.mjs';
-import { createDumbStaticServer } from './static-server.mjs';
+import { createStaticServer } from '../tools/static-server.mjs';
 import { mean, percentile } from './metrics.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -182,16 +181,12 @@ async function getCanyonDetailedStats(page, baseline = null) {
   };
 }
 
-const STATIC_MODE = process.argv.includes('--static');
-
 async function run() {
-  const server = STATIC_MODE
-    ? createDumbStaticServer(path.join(ROOT_DIR, 'dist-static'))
-    : createVgmServer({ distDir: path.join(ROOT_DIR, 'dist') });
+  const server = createStaticServer(path.join(ROOT_DIR, 'dist-static'));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
   const baseUrl = `http://127.0.0.1:${port}`;
-  console.log(`[stream-bench] ${STATIC_MODE ? '100% Dumb Static Server (VGS1)' : 'Node VGM Server'} ready at ${baseUrl}`);
+  console.log(`[stream-bench] Static Range Server (VGS1) ready at ${baseUrl}`);
 
   const browser = await chromium.launch({
     executablePath: findChromiumExecutable(),
@@ -236,7 +231,6 @@ async function run() {
       enableBackfaceCulling: true,
       enableOcclusionCulling: true,
       freezeLodCamera: false,
-      transportMode: 'coalesced',
       netSim: { delayMs: 0, kbps: 0 },
     });
     await window.__vgmBench.loadAsset('sanctum_canyon');
@@ -667,18 +661,14 @@ async function run() {
     consoleErrors,
   };
 
-  if (!STATIC_MODE) {
-    fs.writeFileSync(path.join(RESULTS_DIR, 'stream_latest.json'), JSON.stringify(summary, null, 2));
-    const histPath = path.join(RESULTS_DIR, 'stream_history.json');
-    let hist = [];
-    if (fs.existsSync(histPath)) {
-      try { hist = JSON.parse(fs.readFileSync(histPath, 'utf8')); } catch {}
-    }
-    hist.push(summary);
-    fs.writeFileSync(histPath, JSON.stringify(hist, null, 2));
-  } else {
-    fs.writeFileSync(path.join(RESULTS_DIR, 'static_stream_latest.json'), JSON.stringify(summary, null, 2));
+  fs.writeFileSync(path.join(RESULTS_DIR, 'stream_latest.json'), JSON.stringify(summary, null, 2));
+  const histPath = path.join(RESULTS_DIR, 'stream_history.json');
+  let hist = [];
+  if (fs.existsSync(histPath)) {
+    try { hist = JSON.parse(fs.readFileSync(histPath, 'utf8')); } catch {}
   }
+  hist.push(summary);
+  fs.writeFileSync(histPath, JSON.stringify(hist, null, 2));
 
   console.log('\n[stream-bench] === STREAMING STABILITY & BANDWIDTH SUMMARY ===');
   console.log(JSON.stringify({

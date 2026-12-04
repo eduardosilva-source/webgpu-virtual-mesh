@@ -7,16 +7,10 @@ import {
 } from './vgs-codec.ts';
 import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
 
-let _staticEnabled = false;
 let _staticBasePath = '/static-assets';
 
-export function setStaticSourceMode(enabled: boolean, basePath = '/static-assets'): void {
-  _staticEnabled = enabled;
+export function setStaticBasePath(basePath = '/static-assets'): void {
   _staticBasePath = basePath.replace(/\/+$/, '');
-}
-
-export function isStaticSourceMode(): boolean {
-  return _staticEnabled;
 }
 
 export function getStaticBasePath(): string {

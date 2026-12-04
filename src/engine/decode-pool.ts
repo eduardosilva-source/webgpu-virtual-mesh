@@ -3,9 +3,7 @@ import type { DecodedVgmPage } from './meshlet-decoder.ts';
 import type {
   DecodeWorkerRequest,
   DecodeWorkerResponse,
-  VgmmWorkerResult,
   VgsRangeWorkerResult,
-  Vzb5WorkerResult,
 } from './decode-worker.ts';
 
 interface WorkerSlot {
@@ -24,12 +22,6 @@ interface PendingJob {
   onFetched?: () => void;
   cleanupAbort?: () => void;
   aborted?: boolean;
-}
-
-export interface DecodedVzb5Fetch {
-  pages: DecodedVgmPage[];
-  wireBytes: number;
-  rawBytes: number;
 }
 
 export interface DecodedVgsRangeFetch {
@@ -56,18 +48,10 @@ export interface VgsRangeFetchSpec {
   simKbps?: number;
 }
 
-export interface DecodedVgmmGroup {
-  assetId: string;
-  wireShare: number;
-  rawGeomBytes: number;
-  pages: DecodedVgmPage[];
-}
-
 /**
  * Persistent Multi-Core Web Worker Fetch + Decode Pool:
- * Offloads HTTP fetch + native zstd/br decompression + VZB5/VGMM Edge-FIFO/parallelogram/octahedral
- * meshlet decoding off the main thread onto up to 6 parallel CPU worker threads with ZERO-COPY
- * single-ArrayBuffer Transferable handoff!
+ * Offloads static HTTP/2 Range fetches + VGS1 static-codebook rANS4/Order-1 + VMZ8 seam-zippered
+ * Edgebreaker decoding across parallel worker threads with zero-copy single-ArrayBuffer handoff.
  */
 export class DecodeWorkerPool {
   private slots: WorkerSlot[] = [];
@@ -132,7 +116,7 @@ export class DecodeWorkerPool {
     }
   }
 
-  /** Eagerly spawn & warm up all worker threads during engine init (zero cold-start latency on first wave!). */
+  /** Eagerly spawn & warm up all worker threads during engine init (zero cold-start latency on Wave 1). */
   warmUp(): void {
     if (!this.available) return;
     this.ensureWorkers();
@@ -208,7 +192,7 @@ export class DecodeWorkerPool {
 
   /**
    * Broadcast an asset's K static VGS1 rANS codebooks ONCE to all worker threads so every subsequent
-   * HTTP Range fetch decodes directly through pre-built L1 LUTs with ZERO table rebuilds!
+   * HTTP Range fetch decodes directly through pre-built L1 LUTs with zero table rebuilds.
    */
   async registerVgsAsset(
     assetId: string,
@@ -312,82 +296,6 @@ export class DecodeWorkerPool {
       rawBytes: res.rawBytes,
       gapPages,
     };
-  }
-
-  async fetchAndDecodeVzb5(
-    url: string,
-    aabbExtent: Vec3,
-    signal?: AbortSignal,
-    onFetched?: () => void,
-    pageCount = 16
-  ): Promise<DecodedVzb5Fetch> {
-    const jobId = this.nextJobId++;
-    const res = (await this.runJob(
-      {
-        type: 'vzb5',
-        jobId,
-        url: this.resolveUrl(url),
-        aabbExtent,
-      },
-      pageCount,
-      signal,
-      onFetched
-    )) as Vzb5WorkerResult;
-
-    const count = res.pageIds.length;
-    const pages: DecodedVgmPage[] = new Array(count);
-    for (let i = 0; i < count; i++) {
-      pages[i] = {
-        pageId: res.pageIds[i],
-        payload: new Uint8Array(res.packedBuffer, res.byteOffsets[i], res.byteLengths[i]),
-      };
-    }
-    return {
-      pages,
-      wireBytes: res.wireBytes,
-      rawBytes: res.rawBytes,
-    };
-  }
-
-  async fetchAndDecodeVgmm(
-    url: string,
-    extents: Record<string, Vec3>,
-    signal?: AbortSignal,
-    onFetched?: () => void,
-    pageCount = 16
-  ): Promise<DecodedVgmmGroup[]> {
-    const jobId = this.nextJobId++;
-    const res = (await this.runJob(
-      {
-        type: 'vgmm',
-        jobId,
-        url: this.resolveUrl(url),
-        extents,
-      },
-      pageCount,
-      signal,
-      onFetched
-    )) as VgmmWorkerResult;
-
-    const out: DecodedVgmmGroup[] = new Array(res.groups.length);
-    for (let g = 0; g < res.groups.length; g++) {
-      const gr = res.groups[g];
-      const cnt = gr.pageIds.length;
-      const pages: DecodedVgmPage[] = new Array(cnt);
-      for (let i = 0; i < cnt; i++) {
-        pages[i] = {
-          pageId: gr.pageIds[i],
-          payload: new Uint8Array(res.packedBuffer, gr.byteOffsets[i], gr.byteLengths[i]),
-        };
-      }
-      out[g] = {
-        assetId: gr.assetId,
-        wireShare: gr.wireShare,
-        rawGeomBytes: gr.rawGeomBytes,
-        pages,
-      };
-    }
-    return out;
   }
 }
 

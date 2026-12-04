@@ -2,8 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { createVgmServer } from '../server/index.mjs';
-import { createDumbStaticServer } from './static-server.mjs';
+import { createStaticServer } from '../tools/static-server.mjs';
 import {
   computeImageMetrics,
   mean,
@@ -74,16 +73,12 @@ function decodeBase64Rgba(b64) {
   return new Uint8Array(Buffer.from(b64, 'base64'));
 }
 
-const STATIC_MODE = process.argv.includes('--static');
-
 async function run() {
-  const server = STATIC_MODE
-    ? createDumbStaticServer(path.join(ROOT_DIR, 'dist-static'))
-    : createVgmServer({ distDir: path.join(ROOT_DIR, 'dist') });
+  const server = createStaticServer(path.join(ROOT_DIR, 'dist-static'));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   const baseUrl = `http://127.0.0.1:${port}`;
-  console.log(`[bench] ${STATIC_MODE ? '100% Dumb Static Server (VGS1)' : 'Node VGM Server'} ready at ${baseUrl}`);
+  console.log(`[bench] Static Range Server (VGS1) ready at ${baseUrl}`);
 
   const execPath = findChromiumExecutable();
   const browser = await chromium.launch({
@@ -144,7 +139,6 @@ async function run() {
           enableBackfaceCulling: true,
           enablePrefetchFrustum: true,
           freezeLodCamera: false,
-          transportMode: 'coalesced',
           netSim: { delayMs: 0, kbps: 0 },
         });
         await window.__vgmBench.loadAsset(assetId);
@@ -255,7 +249,6 @@ async function run() {
       errorThresholdPx: 1.0,
       memoryBudgetMB: 4,
       visMode: 0,
-      transportMode: 'coalesced',
       netSim: { delayMs: 35, kbps: 25000 },
     });
     await window.__vgmBench.loadAsset('basalt_citadel');
@@ -368,28 +361,24 @@ async function run() {
     consoleErrors,
   };
 
-  if (!STATIC_MODE) {
-    fs.writeFileSync(path.join(RESULTS_DIR, 'latest.json'), JSON.stringify(summary, null, 2));
-    const historyPath = path.join(RESULTS_DIR, 'history.json');
-    let history = [];
-    if (fs.existsSync(historyPath)) {
-      try {
-        history = JSON.parse(fs.readFileSync(historyPath, 'utf8'));
-      } catch {
-        history = [];
-      }
+  fs.writeFileSync(path.join(RESULTS_DIR, 'latest.json'), JSON.stringify(summary, null, 2));
+  const historyPath = path.join(RESULTS_DIR, 'history.json');
+  let history = [];
+  if (fs.existsSync(historyPath)) {
+    try {
+      history = JSON.parse(fs.readFileSync(historyPath, 'utf8'));
+    } catch {
+      history = [];
     }
-    history.push({
-      label: summary.label,
-      timestamp: summary.timestamp,
-      config: summary.config,
-      aggregates: summary.aggregates,
-      stressTest: summary.stressTest,
-    });
-    fs.writeFileSync(historyPath, JSON.stringify(history, null, 2));
-  } else {
-    fs.writeFileSync(path.join(RESULTS_DIR, 'static_studio_latest.json'), JSON.stringify(summary, null, 2));
   }
+  history.push({
+    label: summary.label,
+    timestamp: summary.timestamp,
+    config: summary.config,
+    aggregates: summary.aggregates,
+    stressTest: summary.stressTest,
+  });
+  fs.writeFileSync(historyPath, JSON.stringify(history, null, 2));
 
   console.log('\n[bench] === AGGREGATE SUMMARY ===');
   console.log(JSON.stringify(summary.aggregates, null, 2));

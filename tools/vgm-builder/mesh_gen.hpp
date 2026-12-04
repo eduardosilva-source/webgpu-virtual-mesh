@@ -541,4 +541,45 @@ inline SourceMesh loadObjMesh(const std::string& path) {
     return mesh;
 }
 
+// Fast binary `.vmesh2` loader supporting real photogrammetry UV maps + baked ARM AO and raw laser scans
+inline SourceMesh loadVmesh2(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Failed to open .vmesh2: " + path);
+
+    char magic[4] = {};
+    in.read(magic, 4);
+    if (std::memcmp(magic, "VMS2", 4) != 0) {
+        throw std::runtime_error("Invalid .vmesh2 magic in " + path);
+    }
+    uint32_t flags = 0, nv = 0, nt = 0;
+    in.read(reinterpret_cast<char*>(&flags), 4);
+    in.read(reinterpret_cast<char*>(&nv), 4);
+    in.read(reinterpret_cast<char*>(&nt), 4);
+
+    SourceMesh mesh;
+    mesh.hasUvs = (flags & 1u) != 0u;
+    mesh.positions.resize(nv);
+    mesh.normals.resize(nv);
+    mesh.uvs.resize(nv);
+    mesh.cavity.resize(nv);
+    mesh.indices.resize(static_cast<size_t>(nt) * 3u);
+
+    in.read(reinterpret_cast<char*>(mesh.positions.data()), static_cast<std::streamsize>(nv * sizeof(Vec3)));
+    in.read(reinterpret_cast<char*>(mesh.normals.data()), static_cast<std::streamsize>(nv * sizeof(Vec3)));
+    in.read(reinterpret_cast<char*>(mesh.uvs.data()), static_cast<std::streamsize>(nv * sizeof(Vec2)));
+    in.read(reinterpret_cast<char*>(mesh.cavity.data()), static_cast<std::streamsize>(nv * sizeof(float)));
+    in.read(reinterpret_cast<char*>(mesh.indices.data()), static_cast<std::streamsize>(nt * 3ull * sizeof(uint32_t)));
+
+    if (!mesh.hasUvs) {
+        computeNormalsAndCavity(mesh);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < nv; ++i) {
+            mesh.normals[i] = normalize(mesh.normals[i]);
+            mesh.cavity[i] = std::clamp(mesh.cavity[i], 0.08f, 0.98f);
+        }
+    }
+    return mesh;
+}
+
 } // namespace vgm

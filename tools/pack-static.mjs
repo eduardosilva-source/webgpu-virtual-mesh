@@ -20,7 +20,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildVmt3MetaBuffer, listAssets } from '../server/index.mjs';
+import { buildVmt3MetaBuffer, listAssets } from './vgm-meta.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -508,7 +508,7 @@ function packSingleAsset(assetId, writeStandaloneMeta = false) {
   const posBits = (flags >>> 8) & 31;
   const vgsFlags = (hasUvs ? 1 : 0) | (posBits === 15 ? 2 : 0) | 16; // 16 = VMZ8
 
-  // 1. Build exact VMT3 metadata prefix (100% identical to server/index.mjs!)
+  // 1. Build VMT3 metadata prefix + root pages
   const lastRootOff = Number(dv.getBigUint64(ptOff + (rootPages - 1) * 32, true));
   const lastRootSz = dv.getUint32(ptOff + (rootPages - 1) * 32 + 8, true);
   const vmt3Buf = buildVmt3MetaBuffer(buf.subarray(0, lastRootOff + lastRootSz));
@@ -770,21 +770,11 @@ async function main() {
   await fsp.mkdir(path.join(OUT_DIR, 'assets'), { recursive: true });
 
   // 1. Copy production Vite bundle from dist/ (excluding source maps to keep static deploy lean!)
-  //    and tag dist-static/index.html with window.__VGM_STATIC_MODE__ = true for zero-404 startup!
   if (fs.existsSync(DIST_DIR)) {
     await copyDirRecursive(DIST_DIR, OUT_DIR);
-    const htmlPath = path.join(OUT_DIR, 'index.html');
-    if (fs.existsSync(htmlPath)) {
-      const html = fs.readFileSync(htmlPath, 'utf8');
-      const tagged = html.replace(
-        '</head>',
-        '    <script>window.__VGM_STATIC_MODE__ = true;</script>\n  </head>'
-      );
-      fs.writeFileSync(htmlPath, tagged);
-    }
   }
 
-  // 2. Write static catalog.json (identical schema to `/api/assets`)
+  // 2. Write static catalog.json
   const catalog = await listAssets();
   fs.writeFileSync(path.join(STATIC_DIR, 'catalog.json'), JSON.stringify(catalog, null, 2));
 

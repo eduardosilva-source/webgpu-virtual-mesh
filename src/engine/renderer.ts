@@ -5,26 +5,17 @@ import renderMeshWgsl from './shaders/render_mesh.wgsl?raw';
 import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
 import { GpuPagePool } from './gpu-pool.ts';
 import { OrbitCamera, type CameraPose } from './math.ts';
-import { decodeVzb5Batch } from './meshlet-decoder.ts';
 import {
   StreamingManager,
   type NetworkSimulationConfig,
   type StreamingStats,
-  type TransportMode,
 } from './streaming-manager.ts';
-import {
-  parseVgmMetaPrefix,
-  type VgmMetadata,
-} from './vgm-format.ts';
+import type { VgmMetadata } from './vgm-format.ts';
 import { VirtualMeshSceneRenderer, type FreeFlyInputs } from './scene-renderer.ts';
 import type { VirtualMeshSceneDefinition } from './scene-types.ts';
 import { getSharedDecodePool } from './decode-pool.ts';
 import { HdrPostProcessor } from './postprocess.ts';
-import {
-  fetchStaticAssetMeta,
-  isStaticSourceMode,
-  planVgsRangesForAsset,
-} from './static-range-source.ts';
+import { fetchStaticAssetMeta, planVgsRangesForAsset } from './static-range-source.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 
 export type VisMode =
@@ -44,7 +35,6 @@ export interface EngineSettings {
   enableOcclusionCulling: boolean;
   enablePrefetchFrustum: boolean;
   freezeLodCamera: boolean;
-  transportMode: TransportMode;
   netSim: NetworkSimulationConfig;
 }
 
@@ -120,7 +110,6 @@ export class VirtualMeshRenderer {
     enableOcclusionCulling: true,
     enablePrefetchFrustum: true,
     freezeLodCamera: false,
-    transportMode: 'coalesced',
     netSim: { delayMs: 0, kbps: 0 },
   };
 
@@ -808,22 +797,9 @@ export class VirtualMeshRenderer {
     }
     this.unloadAsset();
 
-    let meta: VgmMetadata;
-    if (isStaticSourceMode()) {
-      const loaded = await fetchStaticAssetMeta(assetId);
-      meta = loaded.meta;
-      this.vgsIndex = loaded.vgsIndex;
-    } else {
-      const resp = await fetch(`/api/assets/${encodeURIComponent(assetId)}/meta?v=6`);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch asset metadata for ${assetId}: HTTP ${resp.status}`);
-      }
-      const clHeader = resp.headers.get('content-length');
-      const wireLen = clHeader ? Number.parseInt(clHeader, 10) : undefined;
-      const buf = await resp.arrayBuffer();
-      meta = parseVgmMetaPrefix(assetId, buf, wireLen);
-      this.vgsIndex = null;
-    }
+    const loaded = await fetchStaticAssetMeta(assetId);
+    const meta = loaded.meta;
+    this.vgsIndex = loaded.vgsIndex;
     this.meta = meta;
 
     this.camera.near = 0.05;
@@ -954,7 +930,6 @@ export class VirtualMeshRenderer {
     this.pool = new GpuPagePool(this.device, this.meta, budgetBytes);
     this.streaming = new StreamingManager(this.meta, this.pool);
     this.streaming.vgsIndex = this.vgsIndex;
-    this.streaming.transportMode = this.settings.transportMode;
     this.streaming.netSim = { ...this.settings.netSim };
 
     this.prevHizValid = false;
@@ -1224,7 +1199,6 @@ export class VirtualMeshRenderer {
       this.cameraMovingFrames--;
     }
 
-    this.streaming.transportMode = this.settings.transportMode;
     this.streaming.netSim = this.settings.netSim;
 
     this.frameIndex++;
@@ -1596,33 +1570,22 @@ export class VirtualMeshRenderer {
     const neededBytes = lod0Pages.length * this.meta.header.maxPageBytes + 64 * 1024;
     const refPool = new GpuPagePool(this.device, this.meta, neededBytes);
 
-    if (this.vgsIndex) {
-      const decodePool = getSharedDecodePool();
-      const nonRootLod0 = lod0Pages.filter((pid) => pid >= this.meta!.header.rootPageCount);
-      const ranks = nonRootLod0.map((_, idx) => idx);
-      const plans = planVgsRangesForAsset(
-        this.meta,
-        this.vgsIndex,
-        null,
-        nonRootLod0,
-        ranks,
-        64 * 1024,
-        2 * 1024 * 1024
-      );
-      for (const pl of plans) {
-        const res = await decodePool.fetchAndDecodeVgsRange(pl.spec);
-        refPool.installPagesBatch(res.pages, 0, true);
-      }
-    } else {
-      for (let i = 0; i < lod0Pages.length; i += 128) {
-        const slice = lod0Pages.slice(i, i + 128);
-        const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${slice.join(',')}&compress=0&v=5`;
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error(`Reference fetch failed: HTTP ${resp.status}`);
-        const buf = await resp.arrayBuffer();
-        const items = decodeVzb5Batch(buf, this.meta.header.aabbExtent);
-        refPool.installPagesBatch(items, 0, true);
-      }
+    if (!this.vgsIndex) throw new Error('VGS1 index not loaded for reference build');
+    const decodePool = getSharedDecodePool();
+    const nonRootLod0 = lod0Pages.filter((pid) => pid >= this.meta!.header.rootPageCount);
+    const ranks = nonRootLod0.map((_, idx) => idx);
+    const plans = planVgsRangesForAsset(
+      this.meta,
+      this.vgsIndex,
+      null,
+      nonRootLod0,
+      ranks,
+      64 * 1024,
+      2 * 1024 * 1024
+    );
+    for (const pl of plans) {
+      const res = await decodePool.fetchAndDecodeVgsRange(pl.spec);
+      refPool.installPagesBatch(res.pages, 0, true);
     }
 
     this.referencePool = refPool;

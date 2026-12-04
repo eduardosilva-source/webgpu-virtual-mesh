@@ -1,12 +1,5 @@
 import type { IPagePool, PoolUploadStats } from './gpu-pool.ts';
 import { getSharedDecodePool } from './decode-pool.ts';
-import {
-  decodeVmz5SinglePage,
-  decodeVzb5Batch,
-  VZB5_MAGIC,
-  VZB7_MAGIC,
-  VZB8_MAGIC,
-} from './meshlet-decoder.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 import {
@@ -15,8 +8,6 @@ import {
   VgsGapPageCache,
   type PlannedVgsRange,
 } from './static-range-source.ts';
-
-export type TransportMode = 'coalesced' | 'range';
 
 export interface NetworkSimulationConfig {
   delayMs: number;
@@ -57,16 +48,11 @@ export class StreamingManager {
   readonly meta: VgmMetadata;
   readonly pool: IPagePool;
 
-  transportMode: TransportMode = 'coalesced';
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
-  /** Attached in zero-server static VGS1 mode: enables 3D-Hilbert coalesced HTTP/2 Range streaming! */
+  /** Static VGS1 Hilbert index & EM codebook metadata for zero-server HTTP/2 Range streaming. */
   vgsIndex: VgsAssetIndex | null = null;
   readonly vgsGapCache = new VgsGapPageCache(16 * 1024 * 1024);
   private estVgsRttMs = isRemoteHttpOrigin() ? 100 : 2;
-  maxConcurrentBatches = 6;
-  maxPagesPerBatch = 96;
-  bulkMaxPagesPerBatch = 128;
-  fastLinkMaxPagesPerBatch = 36;
   maxInstallsPerFrame = 512;
   private lastNetSimKey = '0:0';
 
@@ -74,9 +60,6 @@ export class StreamingManager {
   private activeBatches = new Map<number, ActiveBatch>();
   private activeNetBatches = 0;
   private completedWaveBatches = 0;
-  private fastLinkDetected = false;
-  private estRawBytesPerMs = 1900;
-  private availTimesScratch = new Float64Array(16);
   private nextBatchId = 1;
 
   // Page-level demand derived strictly from visible missing groups + their narrow 1-2 ancestor cones!
@@ -468,13 +451,6 @@ export class StreamingManager {
         this.vgsGapCache.put(gp.pageId, gp.raw);
       }
     }
-  }
-
-  dispatchExternalRangeSingle(pageId: number): void {
-    if (this.inFlightPages.has(pageId)) return;
-    this.inFlightPages.add(pageId);
-    this.blocksCacheDirty = true;
-    this.dispatchBatch([pageId]);
   }
 
   getPendingInstallCount(): number {
@@ -1204,79 +1180,22 @@ export class StreamingManager {
     }
   }
 
-  private computeWaterFillTargetBytes(
-    now: number,
-    remBytes: number,
-    rttMs: number,
-    rateBPerMs: number
-  ): number {
-    const nSlots = this.maxConcurrentBatches;
-    const avail = this.availTimesScratch;
-    let count = 0;
-    const freeSlots = Math.max(1, nSlots - this.activeNetBatches);
-    for (let i = 0; i < freeSlots && count < nSlots; i++) {
-      avail[count++] = now;
-    }
-    for (const b of this.activeBatches.values()) {
-      if (b.networkActive && count < nSlots) {
-        const liveEnd = b.startedAt + rttMs + b.rawBytes / rateBPerMs;
-        avail[count++] = liveEnd > now + 12 ? liveEnd : now + 12;
-      }
-    }
-    if (count <= 1) return remBytes;
-    for (let i = 1; i < count; i++) {
-      const v = avail[i];
-      let j = i - 1;
-      while (j >= 0 && avail[j] > v) {
-        avail[j + 1] = avail[j];
-        j--;
-      }
-      avail[j + 1] = v;
-    }
-    const workMs = remBytes / rateBPerMs;
-    let sumReady = 0;
-    let bestT = now + rttMs + workMs;
-    for (let m = 1; m <= count; m++) {
-      sumReady += avail[m - 1] + rttMs;
-      const tStar = (workMs + sumReady) / m;
-      if (m === count || tStar <= avail[m] + rttMs) {
-        bestT = tStar;
-        break;
-      }
-    }
-    const allocMs = bestT - now - rttMs;
-    return allocMs > 0 ? Math.ceil(allocMs * rateBPerMs) : 0;
-  }
-
   private pumpNetworkQueue(): void {
     if (this.destroyed) return;
     if (this.externalCoordinatorWake) {
       this.externalCoordinatorWake();
       return;
     }
+    if (!this.vgsIndex) return;
+
     const simKey = `${this.netSim.delayMs}:${this.netSim.kbps}`;
     if (simKey !== this.lastNetSimKey) {
       this.lastNetSimKey = simKey;
-      this.fastLinkDetected = false;
-      this.estRawBytesPerMs = 1900;
       this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
     }
-    const isStaticVgs = this.vgsIndex !== null;
-    const isRemoteWan = isStaticVgs && isRemoteHttpOrigin() && this.netSim.delayMs === 0;
-    const maxNetPipe = isStaticVgs
-      ? isRemoteWan
-        ? 20
-        : 12
-      : this.fastLinkDetected
-      ? this.maxConcurrentBatches + 4
-      : this.maxConcurrentBatches + 2;
-    const maxTotalActive = isStaticVgs
-      ? isRemoteWan
-        ? 28
-        : 18
-      : this.fastLinkDetected
-      ? this.maxConcurrentBatches + 8
-      : this.maxConcurrentBatches + 6;
+    const isRemoteWan = isRemoteHttpOrigin() && this.netSim.delayMs === 0;
+    const maxNetPipe = isRemoteWan ? 20 : 12;
+    const maxTotalActive = isRemoteWan ? 28 : 18;
     if (this.activeNetBatches >= maxNetPipe || this.activeBatches.size >= maxTotalActive) return;
 
     const candidates: Array<{ pageId: number; lod: number; prio: number; subtreeId: number; subtreePrio: number }> = [];
@@ -1310,9 +1229,6 @@ export class StreamingManager {
       if (c.lod <= 2) c.subtreePrio = stMax[c.subtreeId];
     }
 
-    // Coarse checkpoints (lod >= 3) strictly top-down first for instant silhouette & Hi-Z refinement;
-    // then subtree-coherent fine detail (lod <= 2) ordered by highest-error foreground hero subtree so
-    // ghost-bypassed hero patches complete & snap straight to LOD 0 in early waves (+ tighter zstd compression)!
     candidates.sort((a, b) => {
       const ca = a.lod >= 3 ? 0 : 1;
       const cb = b.lod >= 3 ? 0 : 1;
@@ -1329,107 +1245,7 @@ export class StreamingManager {
       return a.pageId - b.pageId;
     });
 
-    if (this.vgsIndex !== null) {
-      this.pumpStaticVgsQueue(candidates, maxNetPipe, maxTotalActive);
-      return;
-    }
-
-    // Coalesce tiny fine-detail trickles (< 8 pages) ONLY when >= 4 sockets are busy on high-RTT links:
-    // avoids burning 38ms 4G RTTs mid-wave while NEVER stranding a tail trickle behind 1 slow socket!
-    if (
-      this.transportMode !== 'range' &&
-      !this.fastLinkDetected &&
-      this.activeNetBatches >= 4 &&
-      candidates.length < 8 &&
-      candidates[0].lod === 0
-    ) {
-      return;
-    }
-
-    // Pre-sum remaining encoded byte size so parallel connections get equal byte-balanced waves
-    // (eliminates 3-wave straggler tails on 4G while keeping >= 360 KB per batch for peak zstd compression!)
-    let remBytes = 0;
-    for (let i = 0; i < candidates.length; i++) {
-      remBytes += this.meta.pages[candidates[i].pageId].byteSize;
-    }
-
-    let cursor = 0;
-    let coarseCount = 0;
-    for (let i = 0; i < candidates.length && candidates[i].lod >= 3; i++) {
-      coarseCount++;
-    }
-    const hasCoarse = coarseCount >= 8;
-    while (
-      this.activeNetBatches <
-        (this.transportMode !== 'range' &&
-        ((this.fastLinkDetected && candidates.length - cursor > 48) ||
-          (!this.fastLinkDetected && this.completedWaveBatches >= 2 && candidates.length - cursor > 160))
-          ? maxNetPipe
-          : this.maxConcurrentBatches) &&
-      this.activeBatches.size < maxTotalActive &&
-      cursor < candidates.length
-    ) {
-      const rem = candidates.length - cursor;
-      if (this.activeBatches.size === 0) {
-        this.completedWaveBatches = 0;
-      }
-      // On high-RTT single-asset teleports, launch a fast 16-page highest-error hero pilot on Socket 1
-      // so foreground occluders refine by t~75ms and expose disocclusions 60-80ms earlier!
-      const isPilot =
-        this.transportMode !== 'range' &&
-        this.activeBatches.size === 0 &&
-        rem > (hasCoarse ? 64 : 80) &&
-        (!this.fastLinkDetected || hasCoarse);
-
-      const batchLimit =
-        this.transportMode === 'range'
-          ? 1
-          : isPilot
-          ? 16
-          : this.fastLinkDetected
-          ? rem > 360
-            ? this.fastLinkMaxPagesPerBatch
-            : 28
-          : this.completedWaveBatches === 0
-          ? hasCoarse
-            ? 64
-            : 96
-          : rem > 600
-          ? this.bulkMaxPagesPerBatch
-          : rem > 280
-          ? this.maxPagesPerBatch
-          : 80;
-
-      // Exact water-filling over all 6 sockets' estimated completion times (zero Zeno/Wave-6 tiny tails!)
-      const useWaterFill = this.transportMode !== 'range' && !isPilot;
-      const now = performance.now();
-      const rttMs = this.fastLinkDetected ? 4 : 40;
-      const rateBPerMs = this.fastLinkDetected ? Math.max(this.estRawBytesPerMs, 24000) : this.estRawBytesPerMs;
-      const minBatchBytes = this.fastLinkDetected ? 96 * 1024 : 140 * 1024;
-      const minBatchPages = this.fastLinkDetected ? 10 : 14;
-      const wfBytes = useWaterFill
-        ? this.computeWaterFillTargetBytes(now, remBytes, rttMs, rateBPerMs)
-        : 0x7fffffff;
-      const targetBytes = useWaterFill ? Math.max(minBatchBytes, wfBytes) : 0x7fffffff;
-
-      const batchIds: number[] = [];
-      let batchBytes = 0;
-      while (batchIds.length < batchLimit && cursor < candidates.length) {
-        const pid = candidates[cursor].pageId;
-        const pBytes = this.meta.pages[pid].byteSize;
-        if (batchIds.length >= minBatchPages && batchBytes + pBytes > targetBytes) {
-          break;
-        }
-        cursor++;
-        batchBytes += pBytes;
-        remBytes -= pBytes;
-        batchIds.push(pid);
-        this.inFlightPages.add(pid);
-      }
-      if (batchIds.length > 0) {
-        this.dispatchBatch(batchIds, batchBytes, now + rttMs + batchBytes / rateBPerMs);
-      }
-    }
+    this.pumpStaticVgsQueue(candidates, maxNetPipe, maxTotalActive);
   }
 
   private pumpStaticVgsQueue(
@@ -1486,7 +1302,7 @@ export class StreamingManager {
       for (let j = 0; j < pl.pageIds.length; j++) {
         this.inFlightPages.add(pl.pageIds[j]);
       }
-      this.dispatchStaticVgsPlan(pl);
+      void this.dispatchStaticVgsPlan(pl);
     }
   }
 
@@ -1515,8 +1331,6 @@ export class StreamingManager {
         () => {
           if (!isLocal) {
             const fetchDurMs = performance.now() - batch.startedAt;
-            if (fetchDurMs < 24) this.fastLinkDetected = true;
-            else if (fetchDurMs > 36) this.fastLinkDetected = false;
             this.estVgsRttMs =
               this.completedWaveBatches === 0
                 ? fetchDurMs
@@ -1548,153 +1362,6 @@ export class StreamingManager {
       this.releaseNetworkSlot(batch);
       if (this.activeBatches.delete(batch.id)) {
         for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
-      }
-      if (!this.destroyed && this.pageDemandPriorities.size > 0) {
-        this.pumpNetworkQueue();
-      }
-    }
-  }
-
-  private dispatchBatch(pageIds: number[], rawBytes = 0, estEndAt = 0): void {
-    const batchId = this.nextBatchId++;
-    const controller = new AbortController();
-    const now = performance.now();
-    const batch: ActiveBatch = {
-      id: batchId,
-      pageIds,
-      controller,
-      startedAt: now,
-      estEndAt: estEndAt > now ? estEndAt : now + 40,
-      rawBytes,
-      networkActive: true,
-    };
-    this.activeBatches.set(batchId, batch);
-    this.activeNetBatches++;
-
-    if (this.transportMode === 'range') {
-      this.fetchSinglePageRange(batch, pageIds[0]);
-    } else {
-      this.fetchCoalescedBatch(batch);
-    }
-  }
-
-  private buildSimQuery(): string {
-    const parts: string[] = [];
-    if (this.netSim.delayMs > 0) parts.push(`delayMs=${Math.round(this.netSim.delayMs)}`);
-    if (this.netSim.kbps > 0) parts.push(`kbps=${Math.round(this.netSim.kbps)}`);
-    return parts.join('&');
-  }
-
-  private async fetchCoalescedBatch(batch: ActiveBatch): Promise<void> {
-    const sim = this.buildSimQuery();
-    const url = `/api/assets/${encodeURIComponent(this.meta.assetId)}/pages?ids=${batch.pageIds.join(',')}&v=5${sim ? '&' + sim : ''}`;
-    try {
-      const decodePool = getSharedDecodePool();
-      if (decodePool.available) {
-        const res = await decodePool.fetchAndDecodeVzb5(
-          url,
-          this.meta.header.aabbExtent,
-          batch.controller.signal,
-          () => {
-            const fetchDurMs = performance.now() - batch.startedAt;
-            if (batch.pageIds.length >= 10 && fetchDurMs < 24 + batch.pageIds.length * 0.35) {
-              this.fastLinkDetected = true;
-            } else if (fetchDurMs > 34 + batch.pageIds.length * 0.65) {
-              this.fastLinkDetected = false;
-            }
-            const rttEst = this.fastLinkDetected ? 4 : 40;
-            if (batch.rawBytes >= 64 * 1024 && fetchDurMs > rttEst + 4) {
-              const sample = Math.max(400, Math.min(500000, batch.rawBytes / (fetchDurMs - rttEst)));
-              const alpha = this.completedWaveBatches < 4 ? 0.5 : 0.35;
-              this.estRawBytesPerMs = this.estRawBytesPerMs * (1 - alpha) + sample * alpha;
-            }
-            this.completedWaveBatches++;
-            this.releaseNetworkSlot(batch);
-            if (!this.destroyed && this.pageDemandPriorities.size > 0) {
-              this.pumpNetworkQueue();
-            }
-          },
-          batch.pageIds.length
-        );
-        if (this.destroyed || batch.controller.signal.aborted) return;
-        this.totalWireBytes += res.wireBytes;
-        this.totalNetworkBytes += res.rawBytes;
-        for (let i = 0; i < res.pages.length; i++) {
-          this.readyToInstall.set(res.pages[i].pageId, res.pages[i].payload);
-          this.pagesStreamed++;
-        }
-        this.batchesCompleted++;
-        return;
-      }
-
-      const resp = await fetch(url, { signal: batch.controller.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-      const contentLenHeader = resp.headers.get('content-length');
-      const rawGeomHeader = resp.headers.get('x-raw-geometry-bytes');
-      const buf = await resp.arrayBuffer();
-      if (this.destroyed || batch.controller.signal.aborted) return;
-
-      const wireBytes = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : buf.byteLength;
-      const rawBytes = rawGeomHeader ? Number.parseInt(rawGeomHeader, 10) : buf.byteLength;
-      this.totalWireBytes += Number.isFinite(wireBytes) ? wireBytes : buf.byteLength;
-      this.totalNetworkBytes += Number.isFinite(rawBytes) ? rawBytes : buf.byteLength;
-
-      const dv = new DataView(buf);
-      const magic = buf.byteLength >= 4 ? dv.getUint32(0, true) : 0;
-      if (magic !== VZB5_MAGIC && magic !== VZB7_MAGIC && magic !== VZB8_MAGIC) {
-        throw new Error(`Invalid VZB5/VZB7/VZB8 batch magic`);
-      }
-      const decoded = decodeVzb5Batch(buf, this.meta.header.aabbExtent);
-      for (let i = 0; i < decoded.length; i++) {
-        this.readyToInstall.set(decoded[i].pageId, decoded[i].payload);
-        this.pagesStreamed++;
-      }
-      this.batchesCompleted++;
-    } catch (err: unknown) {
-      if ((err as { name?: string })?.name !== 'AbortError') {
-        console.warn('[streaming] Batch fetch error:', err);
-      }
-    } finally {
-      this.releaseNetworkSlot(batch);
-      if (this.activeBatches.delete(batch.id)) {
-        for (const pid of batch.pageIds) this.inFlightPages.delete(pid);
-      }
-      if (!this.destroyed && this.pageDemandPriorities.size > 0) {
-        this.pumpNetworkQueue();
-      }
-    }
-  }
-
-  private async fetchSinglePageRange(batch: ActiveBatch, pageId: number): Promise<void> {
-    const entry = this.meta.pages[pageId];
-    const start = entry.byteOffset;
-    const end = entry.byteOffset + entry.byteSize - 1;
-    const sim = this.buildSimQuery();
-    const url = `/assets/${encodeURIComponent(this.meta.assetId)}.vgm?v=5${sim ? '&' + sim : ''}`;
-    try {
-      const resp = await fetch(url, {
-        headers: { Range: `bytes=${start}-${end}` },
-        signal: batch.controller.signal,
-      });
-      if (!resp.ok && resp.status !== 206) throw new Error(`HTTP ${resp.status}`);
-      const buf = await resp.arrayBuffer();
-      if (this.destroyed || batch.controller.signal.aborted) return;
-
-      const decoded = decodeVmz5SinglePage(new Uint8Array(buf), this.meta.header.aabbExtent);
-      this.totalWireBytes += buf.byteLength;
-      this.totalNetworkBytes += decoded.byteLength;
-      this.readyToInstall.set(pageId, decoded);
-      this.pagesStreamed++;
-      this.batchesCompleted++;
-    } catch (err: unknown) {
-      if ((err as { name?: string })?.name !== 'AbortError') {
-        console.warn('[streaming] Range fetch error:', err);
-      }
-    } finally {
-      this.releaseNetworkSlot(batch);
-      if (this.activeBatches.delete(batch.id)) {
-        this.inFlightPages.delete(pageId);
       }
       if (!this.destroyed && this.pageDemandPriorities.size > 0) {
         this.pumpNetworkQueue();
