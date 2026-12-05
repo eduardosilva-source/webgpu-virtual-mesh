@@ -74,7 +74,7 @@
         <span>Explainer film · 23 min</span>
       </a>
 
-      <button id="m-btn-restore" class="m-pill hidden" title="Show HUD">Show HUD</button>
+      <button id="m-btn-restore" class="m-pill hidden" title="Show HUD (H)">Show HUD</button>
 
       <div id="mobile-bottom-dock" aria-label="Mobile controls">
         <button id="m-btn-tour" class="m-dock-btn m-dock-amber">▶ Tour</button>
@@ -90,6 +90,8 @@
           <h1>webgpu-virtual-mesh</h1>
           <span id="gpu-badge" class="badge">WebGPU</span>
           <a href="/report/" class="report-link" title="54-Cycle Autoresearch &amp; Static Benchmarks Report">Report ↗</a>
+          <span id="hud-compact-stats" class="hud-compact-stats"></span>
+          <button id="btn-hud-collapse" class="hud-ctl" type="button" title="Collapse telemetry" aria-label="Collapse telemetry" aria-expanded="true">−</button>
         </div>
         <p id="asset-subtitle" class="subtitle">Loading virtualized open world...</p>
 
@@ -121,28 +123,36 @@
           </div>
         </div>
 
-        <a id="film-link" class="film-link" href="https://webgpu-virtual-mesh-explainer.neuralcolumn.com/" target="_blank" rel="noopener" title="Watch the 23-minute explainer film about this engine">
-          <span class="film-thumb" aria-hidden="true">
-            <img src="/src/demo/film-thumb.jpg" alt="" width="72" height="40" />
-            <span class="film-play"><span class="film-tri"></span></span>
-          </span>
-          <span class="film-copy">
-            <strong>Watch the explainer film</strong>
-            <span class="film-sub">23 min · how this engine works</span>
-          </span>
-          <span class="film-arrow" aria-hidden="true">↗</span>
-        </a>
+        <div id="film-card" class="film-card">
+          <a id="film-link" class="film-link" href="https://webgpu-virtual-mesh-explainer.neuralcolumn.com/" target="_blank" rel="noopener" title="Watch the 23-minute explainer film about this engine">
+            <span class="film-thumb" aria-hidden="true">
+              <img src="/src/demo/film-thumb.jpg" alt="" width="72" height="40" />
+              <span class="film-play"><span class="film-tri"></span></span>
+            </span>
+            <span class="film-copy">
+              <strong>Watch the explainer film</strong>
+              <span class="film-sub">23 min · how this engine works</span>
+            </span>
+            <span class="film-arrow" aria-hidden="true">↗</span>
+            <!-- the same link as a small pill, shown when the card is collapsed -->
+            <span class="film-mini"><span class="film-tri" aria-hidden="true"></span>Explainer film · 23 min</span>
+          </a>
+          <button id="btn-film-collapse" class="hud-ctl" type="button" title="Collapse film link" aria-label="Collapse film link" aria-expanded="true">−</button>
+        </div>
       </header>
 
       <!-- Bottom-Left X-Ray Lens Bar + Hints -->
       <div id="hud-bottom-left">
-        <div class="vis-pills" id="vis-pills">
-          <button data-vis="0" class="active" id="btn-vis-0">1 · Sun Canyon</button>
-          <button data-vis="1">2 · Meshlet Mosaic</button>
-          <button data-vis="2">3 · Detail Distance</button>
-          <button data-vis="3">4 · Wireframe</button>
-          <button data-vis="4">5 · Stream Radar</button>
-          <button data-vis="5">6 · Normals</button>
+        <div class="vis-row">
+          <button id="btn-vis-collapse" class="hud-ctl" type="button" title="Collapse X-Ray lenses" aria-label="Collapse X-Ray lenses" aria-expanded="true">−</button>
+          <div class="vis-pills" id="vis-pills">
+            <button data-vis="0" class="active" id="btn-vis-0">1 · Sun Canyon</button>
+            <button data-vis="1">2 · Meshlet Mosaic</button>
+            <button data-vis="2">3 · Detail Distance</button>
+            <button data-vis="3">4 · Wireframe</button>
+            <button data-vis="4">5 · Stream Radar</button>
+            <button data-vis="5">6 · Normals</button>
+          </div>
         </div>
         <div class="legend-row hidden" id="lod-legend">
           <span class="leg"><i style="background:#3df0fa"></i>LOD 0 (Native Close)</span>
@@ -153,7 +163,7 @@
           <span class="leg"><i style="background:#eb3361"></i>LOD 5+ (Distant)</span>
         </div>
         <div class="hint-line" id="hint-line">
-          Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray
+          Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray · <code>H</code> Hide HUD
         </div>
       </div>
 
@@ -161,7 +171,10 @@
       <div id="canyon-hud" class="hidden">
         <div class="canyon-hud-header">
           <span class="canyon-badge" id="canyon-badge">SANCTUM OF THE SUN CANYON</span>
-          <button id="btn-canyon-tour" class="btn-tour-pill">▶ Guided Tour</button>
+          <span class="canyon-hud-ctls">
+            <button id="btn-canyon-tour" class="btn-tour-pill">▶ Guided Tour</button>
+            <button id="btn-views-collapse" class="hud-ctl" type="button" title="Collapse views" aria-label="Collapse views" aria-expanded="true">−</button>
+          </span>
         </div>
         <div class="canyon-bm-grid" id="canyon-bookmarks"></div>
         <button id="btn-canyon-freeze" class="btn-hero-xray">
@@ -173,7 +186,10 @@
       <aside id="control-panel">
         <div class="panel-header">
           <span>Inspector &amp; Worlds</span>
-          <button id="btn-collapse" title="Toggle Inspector">−</button>
+          <span class="panel-header-ctls">
+            <button id="btn-hud-clean" class="hud-ctl" type="button" title="Hide all overlays (H)" aria-label="Hide all overlays">👁</button>
+            <button id="btn-collapse" title="Toggle Inspector">−</button>
+          </span>
         </div>
         <div id="panel-body">
           <section class="ctrl-section">

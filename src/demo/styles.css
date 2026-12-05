@@ -260,12 +260,12 @@ h1 {
   text-align: center;
 }
 
-/* Explainer film link: a card under the telemetry cards */
-.film-link {
+/* Explainer film link: a card under the telemetry cards (the link, and on desktop its collapse control) */
+.film-card {
   pointer-events: auto;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin-top: 7px;
   padding: 6px 12px 6px 6px;
   border-radius: 10px;
@@ -273,14 +273,26 @@ h1 {
   border: 1px solid rgba(245, 185, 66, 0.48);
   backdrop-filter: blur(12px);
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
-  color: var(--text);
-  text-decoration: none;
   transition: background 0.15s, border-color 0.15s;
 }
 
-.film-link:hover {
+.film-card:hover {
   background: linear-gradient(90deg, rgba(245, 185, 66, 0.32), rgba(9, 15, 26, 0.84) 78%);
   border-color: var(--amber);
+}
+
+.film-link {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.film-mini {
+  display: none;
 }
 
 .film-thumb {
@@ -450,6 +462,12 @@ h1 {
   max-width: 780px;
 }
 
+.vis-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .vis-pills {
   display: flex;
   flex-wrap: nowrap;
@@ -554,6 +572,14 @@ h1 {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.canyon-hud-ctls,
+.panel-header-ctls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
 }
 
 .canyon-badge {
@@ -849,6 +875,200 @@ button.btn-accent.active {
   margin-top: 12px;
   color: #ffe3a3;
   font-weight: 700;
+}
+
+/* ============================================================================
+ * Desktop collapse controls. The phone layout folds every panel into a pill or
+ * a sheet; on desktop each panel has a small toggle instead, and H (or the eye
+ * in the inspector's header) hides every overlay at once. `body.desk` is set by
+ * main.ts whenever the phone layout's media query does not match, so none of
+ * this reaches the phone sheets, which reuse the same panels.
+ * ============================================================================ */
+.hud-ctl,
+.hud-compact-stats {
+  display: none;
+}
+
+body.desk .hud-ctl {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+body.desk .hud-ctl:hover {
+  background: rgba(255, 255, 255, 0.17);
+  border-color: rgba(154, 184, 224, 0.55);
+}
+
+body.desk .panel-header .hud-ctl {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+
+/* Room for the toggles: the brand row gives up some padding, and the views panel is as much wider as its toggle */
+body.desk .brand-row {
+  gap: 7px;
+  padding-right: 5px;
+}
+
+body.desk #canyon-hud {
+  width: 344px;
+}
+
+body.desk .canyon-badge {
+  white-space: nowrap;
+}
+
+/* In a narrow window the lens bar wraps beside the views panel instead of sliding under it */
+body.desk #app:has(#canyon-hud:not(.hidden)) #hud-bottom-left {
+  max-width: min(780px, calc(100vw - 386px));
+}
+
+body.desk .vis-row {
+  align-items: flex-start;
+}
+
+body.desk .vis-pills {
+  flex-wrap: wrap;
+}
+
+/* Telemetry collapsed: the brand row keeps the two headline numbers, as the phone's pill does */
+body.desk #hud-top-left.hud-collapsed .badge,
+body.desk #hud-top-left.hud-collapsed .report-link,
+body.desk #hud-top-left.hud-collapsed .subtitle,
+body.desk #hud-top-left.hud-collapsed .telemetry-grid {
+  display: none;
+}
+
+body.desk #hud-top-left.hud-collapsed .hud-compact-stats {
+  display: inline;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: #d6e4f5;
+}
+
+/* Film link collapsed (by its own toggle, or along with the telemetry): the phone's small pill */
+body.desk .film-card {
+  padding-right: 8px;
+}
+
+body.desk .film-card.hud-collapsed,
+body.desk #hud-top-left.hud-collapsed .film-card {
+  display: inline-flex;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 3px 4px 3px 11px;
+  border-radius: 999px;
+  background: rgba(8, 14, 24, 0.78);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+}
+
+body.desk .film-card.hud-collapsed:hover,
+body.desk #hud-top-left.hud-collapsed .film-card:hover {
+  background: rgba(40, 30, 10, 0.86);
+}
+
+body.desk .film-card.hud-collapsed .film-thumb,
+body.desk .film-card.hud-collapsed .film-copy,
+body.desk .film-card.hud-collapsed .film-arrow,
+body.desk #hud-top-left.hud-collapsed .film-thumb,
+body.desk #hud-top-left.hud-collapsed .film-copy,
+body.desk #hud-top-left.hud-collapsed .film-arrow {
+  display: none;
+}
+
+body.desk .film-card.hud-collapsed .film-mini,
+body.desk #hud-top-left.hud-collapsed .film-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ffe3a3;
+  white-space: nowrap;
+}
+
+body.desk .film-mini .film-tri {
+  margin-left: 0;
+  border-left-color: var(--amber);
+}
+
+body.desk .film-card.hud-collapsed .hud-ctl,
+body.desk #hud-top-left.hud-collapsed .film-card .hud-ctl {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+
+/* With the telemetry collapsed the film link is always the pill, so its own toggle has nothing to do */
+body.desk #hud-top-left.hud-collapsed .film-card .hud-ctl {
+  display: none;
+}
+
+body.desk #hud-top-left.hud-collapsed .film-card {
+  padding-right: 12px;
+}
+
+/* X-Ray lenses collapsed: the active lens only */
+body.desk #hud-bottom-left.hud-collapsed .vis-pills button:not(.active),
+body.desk #hud-bottom-left.hud-collapsed .legend-row,
+body.desk #hud-bottom-left.hud-collapsed .hint-line {
+  display: none;
+}
+
+/* Views collapsed: the world's name and the tour button only */
+body.desk #canyon-hud.hud-collapsed .canyon-bm-grid,
+body.desk #canyon-hud.hud-collapsed .btn-hero-xray {
+  display: none;
+}
+
+/* Every overlay hidden (H): only a small button to bring them back */
+body.desk.m-clean-hud #hud-top-left,
+body.desk.m-clean-hud #hud-bottom-left,
+body.desk.m-clean-hud #canyon-hud,
+body.desk.m-clean-hud #control-panel {
+  display: none !important;
+}
+
+body.desk #m-btn-restore:not(.hidden) {
+  position: fixed;
+  bottom: 14px;
+  right: 14px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(8, 14, 24, 0.78);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.15s;
+}
+
+body.desk #m-btn-restore:not(.hidden):hover {
+  opacity: 1;
 }
 
 /* Mobile compact bars (hidden on desktop!) */
@@ -1176,6 +1396,10 @@ button.btn-accent.active {
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
     box-shadow: 0 10px 32px rgba(0, 0, 0, 0.48);
+  }
+
+  body.m-sheet-xray #hud-bottom-left .vis-row {
+    display: block;
   }
 
   body.m-sheet-xray #hud-bottom-left .vis-pills {

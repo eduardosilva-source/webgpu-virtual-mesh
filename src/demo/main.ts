@@ -161,6 +161,52 @@ async function bootstrap() {
 
   const renderer = new VirtualMeshRenderer(canvas);
 
+  // Layout marker for CSS: `desk` whenever the phone layout's media query does not match (styles.css scopes the
+  // desktop collapse controls to it, because the phone sheets reuse the same panels).
+  const phoneLayout = window.matchMedia('(max-width: 860px), ((max-height: 540px) and (pointer: coarse))');
+  const syncLayoutClass = () => document.body.classList.toggle('desk', !phoneLayout.matches);
+  syncLayoutClass();
+  phoneLayout.addEventListener('change', syncLayoutClass);
+
+  // Desktop collapse toggles: one per panel, each remembered across visits (benchmark runs always start expanded).
+  type HudPanel = 'telemetry' | 'film' | 'lenses' | 'views';
+  const HUD_PREFS_KEY = 'vgm-hud-collapsed';
+  const hudCollapsed: Partial<Record<HudPanel, boolean>> = {};
+  if (new URLSearchParams(window.location.search).get('bench') !== '1') {
+    try {
+      Object.assign(hudCollapsed, JSON.parse(window.localStorage.getItem(HUD_PREFS_KEY) ?? '{}'));
+    } catch {
+      // no storage, or not ours: start expanded
+    }
+  }
+  const wireHudCollapse = (panel: HudPanel, btnId: string, hostId: string, what: string) => {
+    const btn = document.getElementById(btnId) as HTMLButtonElement;
+    const host = document.getElementById(hostId) as HTMLElement;
+    const apply = (collapsed: boolean) => {
+      host.classList.toggle('hud-collapsed', collapsed);
+      btn.textContent = collapsed ? '+' : '−';
+      btn.title = `${collapsed ? 'Expand' : 'Collapse'} ${what}`;
+      btn.setAttribute('aria-label', btn.title);
+      btn.setAttribute('aria-expanded', String(!collapsed));
+    };
+    apply(hudCollapsed[panel] === true);
+    btn.addEventListener('click', () => {
+      const collapsed = !host.classList.contains('hud-collapsed');
+      apply(collapsed);
+      hudCollapsed[panel] = collapsed;
+      try {
+        window.localStorage.setItem(HUD_PREFS_KEY, JSON.stringify(hudCollapsed));
+      } catch {
+        // the choice still holds for this visit
+      }
+      btn.blur(); // keep Space (auto-orbit) and the fly keys away from the button
+    });
+  };
+  wireHudCollapse('telemetry', 'btn-hud-collapse', 'hud-top-left', 'telemetry');
+  wireHudCollapse('film', 'btn-film-collapse', 'film-card', 'film link');
+  wireHudCollapse('lenses', 'btn-vis-collapse', 'hud-bottom-left', 'X-Ray lenses');
+  wireHudCollapse('views', 'btn-views-collapse', 'canyon-hud', 'views');
+
   const showError = (msg: string) => {
     errorBanner.textContent = msg;
     // The demo cannot run here, so offer the film, which shows it running.
@@ -267,6 +313,8 @@ async function bootstrap() {
   // Mobile compact HUD & single-sheet drawer controls (active <= 860px / coarse landscape)
   const mBtnStats = document.getElementById('m-btn-stats') as HTMLButtonElement;
   const mCompactStats = document.getElementById('m-compact-stats') as HTMLSpanElement;
+  const hudCompactStats = document.getElementById('hud-compact-stats') as HTMLSpanElement;
+  const btnHudClean = document.getElementById('btn-hud-clean') as HTMLButtonElement;
   const mBtnClean = document.getElementById('m-btn-clean') as HTMLButtonElement;
   const mBtnWorlds = document.getElementById('m-btn-worlds') as HTMLButtonElement;
   const mBtnRestore = document.getElementById('m-btn-restore') as HTMLButtonElement;
@@ -277,10 +325,9 @@ async function bootstrap() {
 
   type MobileSheet = 'none' | 'stats' | 'views' | 'xray' | 'worlds';
   let activeMobileSheet: MobileSheet = 'none';
-  let mobileCleanHud = false;
+  let cleanHud = false;
 
-  const isMobileLayout = () =>
-    window.matchMedia('(max-width: 860px), ((max-height: 540px) and (pointer: coarse))').matches;
+  const isMobileLayout = () => phoneLayout.matches;
 
   const setMobileSheet = (sheet: MobileSheet) => {
     activeMobileSheet = sheet;
@@ -300,8 +347,9 @@ async function bootstrap() {
     }
   };
 
-  const setMobileCleanHud = (clean: boolean) => {
-    mobileCleanHud = clean;
+  // Every overlay hidden, on either layout: the phone's eye button, the desktop's eye button, or H
+  const setCleanHud = (clean: boolean) => {
+    cleanHud = clean;
     if (clean) setMobileSheet('none');
     document.body.classList.toggle('m-clean-hud', clean);
     mBtnRestore.classList.toggle('hidden', !clean);
@@ -468,8 +516,8 @@ async function bootstrap() {
       ? (renderer.sceneRenderer?.scene.vis0Label ?? '1 · Virtual World')
       : '1 · Studio PBR';
     hintLine.innerHTML = isScene
-      ? 'Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray'
-      : 'Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · <code>F</code> Freeze LOD · <code>Space</code> Auto-Orbit';
+      ? 'Drag: Orbit · <code>W A S D</code> + <code>Q E</code>: Fast Fly · <code>Shift</code> 3× Turbo · <code>F</code> Freeze Cut · <code>1–6</code> X-Ray · <code>H</code> Hide HUD'
+      : 'Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · <code>F</code> Freeze LOD · <code>Space</code> Auto-Orbit · <code>H</code> Hide HUD';
 
     // Keep hero showcases clean and full-bleed on load; open Inspector automatically on studio sculpts (desktop only)
     if (!benchMode) {
@@ -514,10 +562,14 @@ async function bootstrap() {
     setMobileSheet(activeMobileSheet === 'worlds' ? 'none' : 'worlds');
   });
   mBtnClean.addEventListener('click', () => {
-    setMobileCleanHud(!mobileCleanHud);
+    setCleanHud(!cleanHud);
   });
   mBtnRestore.addEventListener('click', () => {
-    setMobileCleanHud(false);
+    setCleanHud(false);
+  });
+  btnHudClean.addEventListener('click', (ev) => {
+    ev.stopPropagation(); // it sits in the inspector's header, which toggles the inspector on click
+    setCleanHud(true);
   });
   mBtnTour.addEventListener('click', () => {
     if (renderer.isSceneMode && renderer.sceneRenderer) {
@@ -834,6 +886,8 @@ async function bootstrap() {
       setVisMode((Number(ev.key) - 1) as VisMode);
     } else if (ev.key === 'f' || ev.key === 'F') {
       toggleFreezeAndFlyUp();
+    } else if ((ev.key === 'h' || ev.key === 'H') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      setCleanHud(!cleanHud);
     } else if (ev.key === ' ') {
       ev.preventDefault();
       autoOrbit = !autoOrbit;
@@ -939,6 +993,7 @@ async function bootstrap() {
           ? `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} static · ${wireRatio.toFixed(1)}× wire · ${t.streaming.droppedPages} drop · ${t.validationErrorCount} errs`
           : `of ${fmtBytes(currentAssetEntry.fileSizeBytes)} static · CPU→GPU ${fmtBytes(t.steadyStateBytesPerFrame)}/f · ${t.validationErrorCount} errs`;
         mCompactStats.textContent = `${fmtCount(t.gpuStats.visibleTriangles)}/${fmtCount(t.sourceTriangles)} · ${Math.round(t.fps)} FPS`;
+        hudCompactStats.textContent = mCompactStats.textContent;
       }
     }
 

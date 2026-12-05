@@ -338,6 +338,8 @@ npm run check:trademarks # Verify zero trademarked references
 | **`F`** | **Freeze Camera & Inspect Cut** — freezes GPU frustum/Hi-Z culling and pulls out to show the live cyan frustum slice |
 | **`1` – `6`** | X-Ray modes: World PBR · Meshlet Mosaic · Detail Distance · Wireframe · Stream Radar · Normals |
 | **Bottom Bar / Mobile Dock** | 6 curated bookmarks/world · Guided Tour · Mobile **Stats / Views / X-Ray / Worlds** sheets · Clean View (`👁`) |
+| **`−` on a panel** (Desktop) | Collapse that panel: telemetry, film link, X-Ray lenses, views, inspector. Remembered between visits |
+| **`H`** / **`👁`** | Hide every overlay for a clear view; `H` again or **Show HUD** brings them back |
 
 ### Deep-Dive Docs
 - **[Explainer Film (23 min)](https://webgpu-virtual-mesh-explainer.neuralcolumn.com/)** — Narrated walkthrough of clusters and levels, the one-pixel rule, culling, streaming from static files, compression, and the visibility buffer.
