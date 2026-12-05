@@ -62,7 +62,12 @@ function refreshClientBundleInDistStatic(distDir, outDir) {
       fs.copyFileSync(path.join(distDir, 'assets', f), path.join(outAssets, f));
     }
   }
-  fs.copyFileSync(path.join(distDir, 'index.html'), path.join(outDir, 'index.html'));
+  // Every file at the top of dist/: index.html and whatever public/ holds (og.jpg, the link-preview image).
+  for (const entry of fs.readdirSync(distDir, { withFileTypes: true })) {
+    if (entry.isFile() && !entry.name.endsWith('.map')) {
+      fs.copyFileSync(path.join(distDir, entry.name), path.join(outDir, entry.name));
+    }
+  }
   const reportSrc = path.join(ROOT, 'report');
   if (fs.existsSync(reportSrc)) {
     const reportDst = path.join(outDir, 'report');
