@@ -6,6 +6,7 @@
 
 <p>
   <a href="https://webgpu-virtual-mesh.neuralcolumn.com/"><img src="https://img.shields.io/badge/▶_Live_Demo-webgpu--virtual--mesh-f5b942?style=for-the-badge&logo=googlechrome&logoColor=07090f" alt="Launch Live Demo" /></a>
+  <a href="https://webgpu-virtual-mesh-explainer.neuralcolumn.com/"><img src="https://img.shields.io/badge/🎬_Explainer_Film-23_min-fb7185?style=for-the-badge" alt="Watch the 23-minute explainer film" /></a>
   <a href="https://webgpu-virtual-mesh.neuralcolumn.com/report/"><img src="https://img.shields.io/badge/📊_54--Cycle_Report-Interactive_Charts-38bdf8?style=for-the-badge" alt="54-Cycle Autoresearch Report" /></a>
   <a href="#benchmarks"><img src="https://img.shields.io/badge/Steady_GPU-787_FPS_(1.27ms)-34d399?style=for-the-badge" alt="787 FPS Steady GPU" /></a>
   <a href="#why-zero-server-static-beat-our-dynamic-server"><img src="https://img.shields.io/badge/Backend-$0_Static_HTTP%2F2_Range-a78bfa?style=for-the-badge" alt="Zero Server Static CDN" /></a>
@@ -13,6 +14,7 @@
 
 <p>
   <a href="https://webgpu-virtual-mesh.neuralcolumn.com/"><strong>Launch 5-World Demo</strong></a> ·
+  <a href="#watch-the-explainer-film"><strong>Explainer Film</strong></a> ·
   <a href="https://webgpu-virtual-mesh.neuralcolumn.com/report/"><strong>54-Cycle Study</strong></a> ·
   <a href="#see-what-the-gpu-is-doing"><strong>X-Ray Proof</strong></a> ·
   <a href="#how-it-works"><strong>Architecture</strong></a> ·
@@ -39,6 +41,24 @@ Instead of uploading multi-million-triangle scenes into VRAM or popping between 
 | Scale & Memory | GPU & Frame Pacing | Ground-Truth Fidelity | Zero-Server Static CDN |
 | :--- | :--- | :--- | :--- |
 | **107.48M tris** in one world<br/>**253.2M tris** across 5 worlds<br/>**36–56 MB** VRAM arena<br/>*(vs ~3.6 GB uncompressed)* | **787.2 FPS** (`1.27 ms`) steady<br/>**609.8 GPU-FPS** active flight<br/>**0 / 0** rAF hitches (`>40ms`)<br/>**0.97 ms** main-thread CPU p50 | **0.9921** SSIM vs full LOD-0<br/>**39.80 dB** mean (5 finite views)<br/>**1 / 6** bit-identical (`MSE = 0`)<br/>**37.65 dB** pooled · **0** cracks | **$0 backend** (plain HTTP/2 Range)<br/>**0 drops · 1.00× waste** (6/6)<br/>**-51.2%** AVIF 4:4:4 PBR textures<br/>**7.7×** faster live WAN load (`2.75 s`) |
+
+---
+
+## Watch the Explainer Film
+
+<div align="center">
+
+<a href="https://webgpu-virtual-mesh-explainer.neuralcolumn.com/">
+  <img src="docs/images/explainer_film.jpg" alt="Play the 23-minute explainer film about webgpu-virtual-mesh" width="100%" />
+</a>
+
+<sub><i>Click the image to play. 23 minutes, narrated, and every shot of the engine was recorded from the live demo.</i></sub>
+
+</div>
+
+The film explains the whole engine one piece at a time. Jump to a chapter:
+
+[What it does](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=167) `2:46` · [Clusters and levels](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=291) `4:51` · [The one-pixel rule](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=501) `8:20` · [What the camera can't see](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=632) `10:31` · [Streaming from static files](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=734) `12:13` · [Fewer bytes](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=994) `16:33` · [Drawing the frame](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=1131) `18:50` · [The same picture?](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=1190) `19:49` · [Your own mesh](https://explainers.neuralcolumn.com/f/webgpu-virtual-mesh-explainer/?t=1322) `22:01`
 
 ---
 
@@ -320,6 +340,7 @@ npm run check:trademarks # Verify zero trademarked references
 | **Bottom Bar / Mobile Dock** | 6 curated bookmarks/world · Guided Tour · Mobile **Stats / Views / X-Ray / Worlds** sheets · Clean View (`👁`) |
 
 ### Deep-Dive Docs
+- **[Explainer Film (23 min)](https://webgpu-virtual-mesh-explainer.neuralcolumn.com/)** — Narrated walkthrough of clusters and levels, the one-pixel rule, culling, streaming from static files, compression, and the visibility buffer.
 - **[Interactive 54-Cycle Report](https://webgpu-virtual-mesh.neuralcolumn.com/report/)** — Interactive Pareto Radar, 11 charts, Static `VGS1` vs. Dynamic Server analysis, 5-world gallery, and searchable 42-landmark log.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Watertight Cluster DAG proofs, `VMZ8`/`VGS1`/`WMT1`/`WTX1` binary specs, Hardware Visibility Buffer, and `SharedGpuPageArena`.
 - **[NORTH_STAR.md](NORTH_STAR.md)** — Engineering vision, quantitative targets, and invariants.

@@ -163,6 +163,14 @@ async function bootstrap() {
 
   const showError = (msg: string) => {
     errorBanner.textContent = msg;
+    // The demo cannot run here, so offer the film, which shows it running.
+    const film = document.createElement('a');
+    film.href = 'https://webgpu-virtual-mesh-explainer.neuralcolumn.com/';
+    film.target = '_blank';
+    film.rel = 'noopener';
+    film.className = 'error-film-link';
+    film.textContent = 'Watch the 23-minute explainer film instead\u00a0↗';
+    errorBanner.append(film);
     errorBanner.classList.remove('hidden');
   };
 

@@ -48,6 +48,12 @@
         </div>
       </div>
 
+      <!-- Explainer film link (phone layout; the desktop link sits under the telemetry cards) -->
+      <a id="m-film-link" class="m-pill" href="https://webgpu-virtual-mesh-explainer.neuralcolumn.com/" target="_blank" rel="noopener" title="Watch the 23-minute explainer film about this engine">
+        <span class="film-tri" aria-hidden="true"></span>
+        <span>Explainer film · 23 min</span>
+      </a>
+
       <button id="m-btn-restore" class="m-pill hidden" title="Show HUD">Show HUD</button>
 
       <div id="mobile-bottom-dock" aria-label="Mobile controls">
@@ -94,6 +100,18 @@
             <div class="metric-sub" id="m-stream-sub">--</div>
           </div>
         </div>
+
+        <a id="film-link" class="film-link" href="https://webgpu-virtual-mesh-explainer.neuralcolumn.com/" target="_blank" rel="noopener" title="Watch the 23-minute explainer film about this engine">
+          <span class="film-thumb" aria-hidden="true">
+            <img src="/src/demo/film-thumb.jpg" alt="" width="72" height="40" />
+            <span class="film-play"><span class="film-tri"></span></span>
+          </span>
+          <span class="film-copy">
+            <strong>Watch the explainer film</strong>
+            <span class="film-sub">23 min · how this engine works</span>
+          </span>
+          <span class="film-arrow" aria-hidden="true">↗</span>
+        </a>
       </header>
 
       <!-- Bottom-Left X-Ray Lens Bar + Hints -->
@@ -202,7 +220,8 @@
 
           <section class="ctrl-section">
             <label class="section-title">Benchmarks &amp; Documentation</label>
-            <div class="row-gap">
+            <div class="row-gap doc-links">
+              <a href="https://webgpu-virtual-mesh-explainer.neuralcolumn.com/" target="_blank" rel="noopener" class="btn-secondary full link-btn film-btn">▶ Explainer Film (23 min) ↗</a>
               <a href="/report/" class="btn-secondary full link-btn">54-Cycle Autoresearch Report ↗</a>
               <a href="https://github.com/ericflo/webgpu-virtual-mesh" target="_blank" rel="noopener" class="btn-secondary full link-btn">GitHub Source ↗</a>
             </div>
