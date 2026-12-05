@@ -598,18 +598,15 @@ export function buildSanctumOfTheSunCanyonScene(): VirtualMeshSceneDefinition {
       },
     },
     computeShadowBounds: (eye, target) => {
-      const inValley = Math.max(0, Math.min(1, (-eye[2] - 18.0) / 36.0));
+      // Keep both the Sanctum and the full visible valley inside the 2048x2048 texel-snapped
+      // orthographic shadow frustum with a smooth, branch-free focus transition (zero shadow pop).
+      const lookZ = target[2] * 0.55 + eye[2] * 0.45;
+      const focusX = Math.max(-40.0, Math.min(40.0, (target[0] * 0.45 + eye[0] * 0.55) * 0.5));
+      const focusZ = Math.max(-140.0, Math.min(-68.0, lookZ));
       return {
-        halfExtent: 52.0 + inValley * 76.0,
-        depthRange: 280.0 + inValley * 180.0,
-        focus:
-          inValley < 0.35
-            ? [0.0, 5.5, -8.0]
-            : [
-                target[0] * 0.45 + eye[0] * 0.55,
-                8.0,
-                Math.max(-165.0, Math.min(-16.0, target[2] * 0.55 + eye[2] * 0.45)),
-              ],
+        halfExtent: 120.0,
+        depthRange: 420.0,
+        focus: [focusX, 10.0, focusZ],
       };
     },
     shaderHooks: {

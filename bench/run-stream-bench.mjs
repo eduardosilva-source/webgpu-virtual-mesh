@@ -244,64 +244,133 @@ async function run() {
     window.__vgmBench.renderer.sceneRenderer.resetPoolsToRoot();
   });
 
+  // Helper: step frames inside the page and record the exact `performance.now()` when fresh
+  // post-jump GPU feedback first confirms convergence (zero artificial `frames > 8` or CDP floor!).
+  // Optionally pauses at snapshot checkpoints (e.g. [120, 300] ms) to capture Playwright screenshots
+  // without charging screenshot PNG encoding time against `convergeMs`.
+  async function runStopWithInPageTiming(page, { maxWaitMs = 4500, maxFrames = 600, checkpointsMs = [], isSingleAsset = false }) {
+    await page.evaluate(() => {
+      const r = window.__vgmBench.renderer;
+      const startFrame = r.isSceneMode && r.sceneRenderer
+        ? (r.sceneRenderer.getTelemetrySnapshot ? (window.__vgmBench.getTelemetry()?.frameIndex ?? 0) : 0)
+        : (window.__vgmBench.getTelemetry()?.frameIndex ?? 0);
+      window.__vgmConvState = {
+        startFrame,
+        t0: performance.now(),
+        pausedMs: 0,
+        frames: 0,
+        steadyStreak: 0,
+        firstConvergedAtMs: null,
+        converged: false,
+      };
+    });
+
+    const shots = new Map();
+    const sortedCps = [...checkpointsMs].sort((a, b) => a - b);
+
+    for (let cpIdx = 0; cpIdx <= sortedCps.length; cpIdx++) {
+      const targetElapsedMs = cpIdx < sortedCps.length ? sortedCps[cpIdx] : maxWaitMs;
+      const res = await page.evaluate(
+        async ({ targetMs, maxMs, maxF, singleAsset }) => {
+          const st = window.__vgmConvState;
+          const r = window.__vgmBench.renderer;
+          const nowElapsed = () => performance.now() - st.t0 - st.pausedMs;
+
+          const checkConverged = () => {
+            if (singleAsset) {
+              const t = window.__vgmBench.getTelemetry();
+              const fb = r.feedback?.getLatest();
+              if (!t || !fb || fb.frameIndex < st.startFrame + 2) return false;
+              const atCap = t.pool.residentPages >= t.pool.maxSlots - 2;
+              return t.streaming.isConverged && (atCap || (fb.stats.fallbackClusters === 0 && fb.stats.requestedPages === 0));
+            }
+            const c = r.sceneRenderer;
+            if (!c) return false;
+            for (const g of c.groups) {
+              const fb = g.feedback.getLatest();
+              if (!fb || fb.frameIndex < st.startFrame + 2) return false;
+            }
+            return c.isAllConverged();
+          };
+
+          while (nowElapsed() < targetMs && nowElapsed() < maxMs && st.frames < maxF) {
+            window.__vgmBench.stepFrame();
+            st.frames++;
+            // Realistic ~120 Hz frame cadence (~8ms yield) while letting async WebGPU mapAsync, fetch & Workers run
+            await new Promise((resolve) => setTimeout(resolve, 8));
+            const convNow = checkConverged();
+            if (convNow) {
+              if (st.firstConvergedAtMs === null) {
+                st.firstConvergedAtMs = nowElapsed();
+              }
+              st.steadyStreak++;
+              if (st.steadyStreak >= 3) {
+                st.converged = true;
+                break;
+              }
+            } else {
+              st.firstConvergedAtMs = null;
+              st.steadyStreak = 0;
+            }
+          }
+          return {
+            converged: st.converged,
+            elapsedMs: nowElapsed(),
+            firstConvergedAtMs: st.firstConvergedAtMs,
+            frames: st.frames,
+          };
+        },
+        { targetMs: targetElapsedMs, maxMs: maxWaitMs, maxF: maxFrames, singleAsset: isSingleAsset }
+      );
+
+      if (res.converged) break;
+
+      if (cpIdx < sortedCps.length) {
+        const cp = sortedCps[cpIdx];
+        const tPause = await page.evaluate(() => performance.now());
+        shots.set(cp, await page.screenshot({ type: 'png' }));
+        await page.evaluate((tp) => {
+          window.__vgmConvState.pausedMs += performance.now() - tp;
+        }, tPause);
+      }
+    }
+
+    const finalState = await page.evaluate(() => {
+      const st = window.__vgmConvState;
+      const elapsed = performance.now() - st.t0 - st.pausedMs;
+      return {
+        converged: st.converged,
+        convergeMs: st.converged && st.firstConvergedAtMs !== null ? st.firstConvergedAtMs : elapsed,
+        frames: st.frames,
+      };
+    });
+    return { ...finalState, shots };
+  }
+
   const s1Base = await getCanyonDetailedStats(page);
   const stopResults = [];
   for (const stop of CANYON_STOPS) {
-    const startFrameIdx = await page.evaluate(({ eye, target, fov }) => {
+    await page.evaluate(({ eye, target, fov }) => {
       window.__vgmBench.setCanyonLookAt(eye, target, fov);
-      return window.__vgmBench.getTelemetry()?.frameIndex ?? 0;
     }, stop);
 
-    const tStart = performance.now();
-    let shot120 = null;
-    let shot300 = null;
-    let convergedAtMs = null;
-    let frames = 0;
-    let steadyStreak = 0;
-
-    while (performance.now() - tStart < 4500 && frames < 300) {
-      await page.evaluate(() => window.__vgmBench.stepFrame());
-      frames++;
-      await new Promise((r) => setTimeout(r, 8));
-      const elapsed = performance.now() - tStart;
-
-      if (!shot120 && elapsed >= 120) {
-        shot120 = await page.screenshot({ type: 'png' });
-      }
-      if (!shot300 && elapsed >= 300) {
-        shot300 = await page.screenshot({ type: 'png' });
-      }
-      const convNow = await page.evaluate((minFbFrame) => {
-        const c = window.__vgmBench.renderer.sceneRenderer;
-        // Require EVERY asset group to have received fresh feedback AFTER camera change!
-        for (const g of c.groups) {
-          const fb = g.feedback.getLatest();
-          if (!fb || fb.frameIndex <= minFbFrame + 2) return false;
-        }
-        return c.isAllConverged();
-      }, startFrameIdx);
-      if (frames > 8 && convNow) {
-        steadyStreak++;
-        if (steadyStreak >= 3) {
-          convergedAtMs = elapsed;
-          break;
-        }
-      } else {
-        steadyStreak = 0;
-      }
-    }
-    if (convergedAtMs === null) convergedAtMs = performance.now() - tStart;
+    const runRes = await runStopWithInPageTiming(page, {
+      maxWaitMs: 4500,
+      maxFrames: 600,
+      checkpointsMs: [120, 300],
+      isSingleAsset: false,
+    });
 
     // Ensure shots taken if converged very quickly (<120ms or <300ms!)
     const shotConv = await page.screenshot({ type: 'png' });
-    if (!shot120) shot120 = shotConv;
-    if (!shot300) shot300 = shotConv;
+    const shot120 = runRes.shots.get(120) ?? shotConv;
+    const shot300 = runRes.shots.get(300) ?? shotConv;
 
     // Step 20 stationary frames and check temporal stability (flicker / ping-pong!)
     const wireBeforeStay = (await getCanyonDetailedStats(page, s1Base)).wireMB;
     for (let k = 0; k < 20; k++) {
       await page.evaluate(() => window.__vgmBench.stepFrame());
-      await new Promise((r) => setTimeout(r, 8));
+      await new Promise((r) => setTimeout(r, 4));
     }
     const shotStay = await page.screenshot({ type: 'png' });
     const statsAfter = await getCanyonDetailedStats(page, s1Base);
@@ -313,9 +382,9 @@ async function run() {
 
     const row = {
       id: stop.id,
-      converged: steadyStreak >= 3,
-      convergeMs: Number(convergedAtMs.toFixed(0)),
-      frames,
+      converged: runRes.converged,
+      convergeMs: Number(runRes.convergeMs.toFixed(1)),
+      frames: runRes.frames,
       psnr120ms: m120.psnr,
       mse120ms: m120.mse,
       exact120ms: m120.bitIdentical,
@@ -452,39 +521,18 @@ async function run() {
   const s4ConvMs = [];
   const s4Psnr250 = [];
   for (const p of citadelPoses) {
-    const startF = await page.evaluate((pose) => {
+    await page.evaluate((pose) => {
       window.__vgmBench.setCamera(pose);
-      return window.__vgmBench.getTelemetry()?.frameIndex ?? 0;
     }, p);
-    const t0 = performance.now();
-    let shot250 = null;
-    let convMs = 3500;
-    let streak = 0;
-    for (let f = 0; f < 220 && performance.now() - t0 < 3500; f++) {
-      await page.evaluate(() => window.__vgmBench.stepFrame());
-      await new Promise((r) => setTimeout(r, 10));
-      const el = performance.now() - t0;
-      if (!shot250 && el >= 250) shot250 = await page.screenshot({ type: 'png' });
-      const done = await page.evaluate((minF) => {
-        const t = window.__vgmBench.getTelemetry();
-        const fb = window.__vgmBench.renderer.feedback?.getLatest();
-        if (!t || !fb || fb.frameIndex <= minF + 2) return false;
-        const atCap = t.pool.residentPages >= t.pool.maxSlots - 2;
-        return t.streaming.isConverged && (atCap || (fb.stats.fallbackClusters === 0 && fb.stats.requestedPages === 0));
-      }, startF);
-      if (f > 6 && done) {
-        streak++;
-        if (streak >= 3) {
-          convMs = el;
-          break;
-        }
-      } else {
-        streak = 0;
-      }
-    }
+    const runRes = await runStopWithInPageTiming(page, {
+      maxWaitMs: 3500,
+      maxFrames: 600,
+      checkpointsMs: [250],
+      isSingleAsset: true,
+    });
     const shotEnd = await page.screenshot({ type: 'png' });
-    if (!shot250) shot250 = shotEnd;
-    s4ConvMs.push(convMs);
+    const shot250 = runRes.shots.get(250) ?? shotEnd;
+    s4ConvMs.push(runRes.convergeMs);
     s4Psnr250.push(comparePngBuffers(shot250, shotEnd));
   }
   const s4Stats = await getCanyonDetailedStats(page, s4Base);
@@ -512,31 +560,14 @@ async function run() {
   const s5Fallbacks = [];
   for (const bm of s5Stops) {
     await page.evaluate((b) => window.__vgmBench.setCanyonBookmark(b), bm);
-    const t0 = performance.now();
-    let convMs = 5500;
-    let streak = 0;
-    while (performance.now() - t0 < 5500) {
-      const st = await page.evaluate(() => {
-        window.__vgmBench.stepFrame();
-        const t = window.__vgmBench.getTelemetry();
-        return {
-          conv: Boolean(t?.streaming?.isConverged),
-          fb: t?.gpuStats?.fallbackClusters ?? 0,
-        };
-      });
-      if (st.conv && performance.now() - t0 > 120) {
-        streak++;
-        if (streak >= 4) {
-          convMs = performance.now() - t0;
-          break;
-        }
-      } else {
-        streak = 0;
-      }
-      await page.waitForTimeout(10);
-    }
+    const runRes = await runStopWithInPageTiming(page, {
+      maxWaitMs: 5500,
+      maxFrames: 900,
+      checkpointsMs: [],
+      isSingleAsset: false,
+    });
     const tel = await page.evaluate(() => window.__vgmBench.getTelemetry());
-    s5ConvMs.push(convMs);
+    s5ConvMs.push(runRes.convergeMs);
     s5Fallbacks.push(tel?.gpuStats?.fallbackClusters ?? 0);
   }
   const s5Stats = await getCanyonDetailedStats(page, s5Base);
@@ -560,31 +591,14 @@ async function run() {
   const s6Fallbacks = [];
   for (const bm of s6Stops) {
     await page.evaluate((b) => window.__vgmBench.setCanyonBookmark(b), bm);
-    const t0 = performance.now();
-    let convMs = 5500;
-    let streak = 0;
-    while (performance.now() - t0 < 5500) {
-      const st = await page.evaluate(() => {
-        window.__vgmBench.stepFrame();
-        const t = window.__vgmBench.getTelemetry();
-        return {
-          conv: Boolean(t?.streaming?.isConverged),
-          fb: t?.gpuStats?.fallbackClusters ?? 0,
-        };
-      });
-      if (st.conv && performance.now() - t0 > 120) {
-        streak++;
-        if (streak >= 4) {
-          convMs = performance.now() - t0;
-          break;
-        }
-      } else {
-        streak = 0;
-      }
-      await page.waitForTimeout(10);
-    }
+    const runRes = await runStopWithInPageTiming(page, {
+      maxWaitMs: 5500,
+      maxFrames: 900,
+      checkpointsMs: [],
+      isSingleAsset: false,
+    });
     const tel = await page.evaluate(() => window.__vgmBench.getTelemetry());
-    s6ConvMs.push(convMs);
+    s6ConvMs.push(runRes.convergeMs);
     s6Fallbacks.push(tel?.gpuStats?.fallbackClusters ?? 0);
   }
   const s6Stats = await getCanyonDetailedStats(page, s6Base);

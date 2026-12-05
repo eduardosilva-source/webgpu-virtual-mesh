@@ -905,7 +905,7 @@
     const c53s = D.c53Dynamic.studio.aggregates;
     const c54s = D.latestStudio.aggregates;
     const c53st = D.c53Dynamic.stream;
-    const c54st = D.latestStream;
+    const c54st = D.c54SameHarnessStream || D.latestStream;
     const vsRows = [
       {
         dim: 'Steady 6-View GPU Throughput (1440×840)',
@@ -932,7 +932,7 @@
         why: 'Pre-packed 4-page Hilbert VMS1 slices eliminate transient request-batch entropy overhead',
       },
       {
-        dim: 'S4 Basalt Citadel 16 MB 4G Convergence',
+        dim: 'S4 Basalt Citadel 16 MB 4G Convergence (same harness)',
         dyn: `${c53st.scenario4_citadel4G.avgConvergeMs} ms`,
         sta: `${c54st.scenario4_citadel4G.avgConvergeMs} ms`,
         badge: 'win',
@@ -964,7 +964,7 @@
         why: 'Identical VMZ8 lossless meshlet decode, 37.65 dB pooled-MSE PSNR, 0 cracks, 1.00× waste',
       },
       {
-        dim: 'S5 Fjord / S6 Cloister 4G Teleport Latency',
+        dim: 'S5 Fjord / S6 Cloister 4G Teleport Latency (same harness)',
         dyn: `${c53st.scenario5_fjord4G.avgConvergeMs} / ${c53st.scenario6_cloisterTight36_4G.avgConvergeMs} ms`,
         sta: `${c54st.scenario5_fjord4G.avgConvergeMs} / ${c54st.scenario6_cloisterTight36_4G.avgConvergeMs} ms`,
         badge: 'trade',
@@ -1280,17 +1280,22 @@
     },
   });
 
-  // Cycle 54 Pure-Static 6-Scenario Cards (denominators = hosted static VGS1 + meta.gz packs!)
+  // Live Pure-Static 6-Scenario Cards (floor-free in-page timing; denominators = hosted static VGS1 + meta.gz packs)
   const ls = D.latestStream;
+  const s1Stops = ls.scenario1_canyonTeleports.stops || [];
+  const s1Warm = s1Stops.slice(1).map((s) => s.convergeMs);
+  const s1WarmStr = s1Warm.length
+    ? ` (${Math.round(Math.min(...s1Warm))}–${Math.round(Math.max(...s1Warm))} ms warm)`
+    : '';
   const scenarioDefs = [
     {
       id: 'S1 · UNTHROTTLED',
       name: 'Sun Canyon 6-Stop Teleports',
       badge: `${ls.scenario1_canyonTeleports.droppedPages} drops · ${fmt2(ls.scenario1_canyonTeleports.wasteRatio)}×`,
       metrics: [
-        ['Avg Conv', `${ls.scenario1_canyonTeleports.avgConvergeMs} ms`],
+        ['Avg Conv (in-page)', `${ls.scenario1_canyonTeleports.avgConvergeMs} ms${s1WarmStr}`],
         ['Wire / Hosted', `${fmt2(ls.scenario1_canyonTeleports.totalWireMB)} MB (${ls.scenario1_canyonTeleports.wireVsAssetPct}%)`],
-        ['Exact @300ms', `${ls.scenario1_canyonTeleports.exactAt300ms}/6 stops`],
+        ['Exact @300ms', `${ls.scenario1_canyonTeleports.exactAt300ms}/6 stops (${ls.scenario1_canyonTeleports.exactAt120ms}/6 @120ms)`],
         ['Stay Flicker', `${ls.scenario1_canyonTeleports.maxFlickerMae} MAE`],
       ],
     },
@@ -1299,7 +1304,7 @@
       name: 'Sun Canyon Continuous Flight',
       badge: `${ls.scenario2_canyonFlight4G.droppedPages} drops · ${fmt2(ls.scenario2_canyonFlight4G.wasteRatio)}×`,
       metrics: [
-        ['Avg Fallbacks', `${fmtInt(ls.scenario2_canyonFlight4G.avgFallbacks)} (-94%)`],
+        ['Avg Fallbacks', `${fmtInt(ls.scenario2_canyonFlight4G.avgFallbacks)} (-93%)`],
         ['Wire / Hosted', `${fmt2(ls.scenario2_canyonFlight4G.wireMB)} MB (${ls.scenario2_canyonFlight4G.wireVsAssetPct}%)`],
         ['Avg GPU / CPU', `${fmt2(ls.scenario2_canyonFlight4G.avgGpuMs)} / ${fmt2(ls.scenario2_canyonFlight4G.p95CpuMs)} ms`],
         ['VRAM / Budget', `${fmt1(ls.scenario2_canyonFlight4G.vramMB)} / ${ls.scenario2_canyonFlight4G.budgetMB} MB`],
@@ -1321,7 +1326,7 @@
       name: 'Basalt Citadel 16 MB Stress',
       badge: `${ls.scenario4_citadel4G.droppedPages} drops · ${fmt2(ls.scenario4_citadel4G.wasteRatio)}×`,
       metrics: [
-        ['Avg Conv', `${ls.scenario4_citadel4G.avgConvergeMs} ms (-71%)`],
+        ['Avg Conv (in-page)', `${ls.scenario4_citadel4G.avgConvergeMs} ms`],
         ['PSNR @250ms', `${fmt1(ls.scenario4_citadel4G.pooledPsnr250ms)} dB (${ls.scenario4_citadel4G.exactAt250ms}/5 exact)`],
         ['Wire / Hosted', `${fmt2(ls.scenario4_citadel4G.wireMB)} MB (${ls.scenario4_citadel4G.wireVsAssetPct}%)`],
         ['Clean Evictions', `${fmtInt(ls.scenario4_citadel4G.evictions)}`],
@@ -1332,7 +1337,7 @@
       name: 'Rimefrost Fjord 56 MB World',
       badge: `${ls.scenario5_fjord4G.droppedPages} drops · ${fmt2(ls.scenario5_fjord4G.wasteRatio)}×`,
       metrics: [
-        ['Avg Conv', `${ls.scenario5_fjord4G.avgConvergeMs} ms (-73%)`],
+        ['Avg Conv (in-page)', `${ls.scenario5_fjord4G.avgConvergeMs} ms`],
         ['End Fallbacks', `${ls.scenario5_fjord4G.avgEndFallbacks}`],
         ['Wire / Hosted', `${fmt2(ls.scenario5_fjord4G.wireMB)} MB (${ls.scenario5_fjord4G.wireVsAssetPct}%)`],
         ['VRAM / Budget', `${fmt1(ls.scenario5_fjord4G.vramMB)} / ${ls.scenario5_fjord4G.budgetMB} MB`],
@@ -1343,7 +1348,7 @@
       name: 'Emerald Cloister 36 MB Tight',
       badge: `${ls.scenario6_cloisterTight36_4G.droppedPages} drops · ${fmt2(ls.scenario6_cloisterTight36_4G.wasteRatio)}×`,
       metrics: [
-        ['Avg Conv', `${ls.scenario6_cloisterTight36_4G.avgConvergeMs} ms (-88% vs C18a)`],
+        ['Avg Conv (in-page)', `${ls.scenario6_cloisterTight36_4G.avgConvergeMs} ms`],
         ['End Fallbacks', `${fmt1(ls.scenario6_cloisterTight36_4G.avgEndFallbacks)}`],
         ['Wire / Hosted', `${fmt2(ls.scenario6_cloisterTight36_4G.wireMB)} MB (${ls.scenario6_cloisterTight36_4G.wireVsAssetPct}%)`],
         ['VRAM / Budget', `${fmt1(ls.scenario6_cloisterTight36_4G.vramMB)} / ${ls.scenario6_cloisterTight36_4G.budgetMB} MB`],

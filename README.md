@@ -101,11 +101,11 @@ Over 53 autonomous optimization cycles, we built a heavily tuned 8-thread Node `
 | **Steady 6-View GPU (`1440×840`)** | `687.4 FPS` (`1.455 ms`) | **`787.2 FPS` (`1.270 ms`)** | **`+14.5%` faster** (GPU-mipped AVIF + leaner runtime) |
 | **3-World Active-Flight Wire** | `64.39 MB` | **`60.67 MB`** | **`-5.8%` less wire** (Hilbert `rANS4` + RAM gap cache) |
 | **Studio Avg Wire / VRAM** | `4.32 MB` / `8.71 MB` | **`4.14 MB` / `8.31 MB`** | **`-4.2%` wire · `-4.6%` VRAM** |
-| **S4 Citadel 16 MB 4G Conv** | `543 ms` | **`503 ms`** | **`-7.4%` faster** (`0 ms` server encode latency) |
+| **S4 Citadel 16 MB 4G Conv** *(same harness)* | `543 ms` | **`503 ms`** | **`-7.4%` faster** (`0 ms` server encode latency) |
 | **S6 Cloister 36 MB Wire / Evicts** | `19.17 MB` (`710` evict) | **`18.81 MB` (`443` evict)** | **`-1.9%` wire · `-38%` fewer evictions** |
 | **PBR Textures & Live WAN Load** | `42.92 MB` JPEGs (`21.3 s`) | **`20.95 MB` AVIF `WTX1` (`2.75 s`)** | **`-51.2%` size · `7.7×` faster live WAN** |
 | **Fidelity / Hitches / Drops (S1–S6)** | `0.9921` SSIM · `0/0` · `0` drops | **`0.9921` SSIM · `0/0` · `0` drops** | **100% bit-exact parity (`1.00×` waste)** |
-| **S5 / S6 4G Teleport Latency** | `434 / 483 ms` | `526 / 573 ms` | `+90–92 ms` multi-file HTTP Range trade-off |
+| **S5 / S6 4G Teleport Latency** *(same harness)* | `434 / 483 ms` | `526 / 573 ms` | `+90–92 ms` multi-file HTTP Range trade-off |
 | **Backend Infrastructure** | 8-thread Node `rANS4` server | **Plain static files (CDN)** | **`-6,654` LOC · `$0` server ops** |
 
 > Explore all 54 cycles, interactive Pareto Radar eras, 11 live Chart.js plots, and the searchable 42-landmark ledger in the **[Interactive 54-Cycle Autoresearch Report →](https://webgpu-virtual-mesh.neuralcolumn.com/report/)**
@@ -244,16 +244,16 @@ All results below are measured on **AMD Radeon 8060S (RDNA 3.5 · Vulkan RADV)**
 <details>
 <summary><strong>Full S1–S6 Multi-World Fast-4G Streaming Table (<code>npm run bench:stream</code>)</strong></summary>
 
-*All `% of Hosted` ratios divide compressed wire bytes transferred by the actual hosted static geometry pack size (`VGS1 .vgs + meta.gz`) served from `dist-static/` — never uncompressed `.vgm` sizes.*
+*All `% of Hosted` ratios divide compressed wire bytes transferred by the actual hosted static geometry pack size (`VGS1 .vgs + meta.gz`) served from `dist-static/` — never uncompressed `.vgm` sizes. Convergence times below are measured in-page on the first fresh post-cut GPU feedback frame with 0 pending/fallback pages (excluding steady-confirmation frames and screenshot PNG capture, which previously imposed a ~110 ms polling floor; the C0→C54 and C53-vs-C54 tables above keep the original pre-fix harness for apples-to-apples continuity).*
 
 | Scenario | World / Hosted Static Pack (`VGS1 + meta`) | VRAM Budget | Network | Wire (% of Hosted) | Avg Conv / Flight | Drops / Waste |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
-| **S1 · Canyon 6-Stop** | Sun Canyon (107.5M · 28.94 MB hosted) | 56 MB | Unthrottled | **9.97 MB** (34.5%) | **270 ms** (`109–124 ms` warm, **`6/6` exact @300ms**) | **0 / 1.00×** |
-| **S2 · Canyon 2-Lap Flight** | Sun Canyon (107.5M · 28.94 MB hosted) | 56 MB | Fast 4G (`35ms/25M`) | **12.88 MB** (44.5%) | **`1.64 ms` GPU** · **`377` AvgFB** (`-94%`) | **0 / 1.00×** |
+| **S1 · Canyon 6-Stop** | Sun Canyon (107.5M · 28.94 MB hosted) | 56 MB | Unthrottled | **10.01 MB** (34.6%) | **75 ms** (`225 ms` cold · `29–66 ms` warm, **`6/6` exact @300ms**) | **0 / 1.00×** |
+| **S2 · Canyon 2-Lap Flight** | Sun Canyon (107.5M · 28.94 MB hosted) | 56 MB | Fast 4G (`35ms/25M`) | **13.04 MB** (45.1%) | **`1.62 ms` GPU** · **`420` AvgFB** (`-93%`) | **0 / 1.00×** |
 | **S3 · Canyon Tight 32 MB** | Sun Canyon (107.5M · 28.94 MB hosted) | 32 MB | Fast 4G (`35ms/25M`) | **10.09 MB** (34.9%) | Tight 8-stop (**`0` EndFB**, `0` evict) | **0 / 1.00×** |
-| **S4 · Citadel Multi-Jump** | Studio Sculpt (3.15M · 16.15 MB hosted) | 16 MB | Fast 4G (`35ms/25M`) | **13.06 MB** (80.9%) | **503 ms** (`33.4 dB` pooled · `3/5` exact @250ms) | **0 / 1.00×** |
-| **S5 · Fjord 4-Stop** | Rimefrost Fjord (34.9M · 58.94 MB hosted) | 56 MB | Fast 4G (`35ms/25M`) | **20.45 MB** (34.7%) | **526 ms** (**`0` EndFB**, `0` evict) | **0 / 1.00×** |
-| **S6 · Cloister Tight 36 MB** | Emerald Cloister (44.0M · 52.52 MB hosted) | 36 MB | Fast 4G (`35ms/25M`) | **18.81 MB** (35.8%) | **573 ms** (`443` evict) | **0 / 1.00×** |
+| **S4 · Citadel Multi-Jump** | Studio Sculpt (3.15M · 16.15 MB hosted) | 16 MB | Fast 4G (`35ms/25M`) | **13.06 MB** (80.9%) | **271 ms** (`32.9 dB` pooled · `3/5` exact @250ms) | **0 / 1.00×** |
+| **S5 · Fjord 4-Stop** | Rimefrost Fjord (34.9M · 58.94 MB hosted) | 56 MB | Fast 4G (`35ms/25M`) | **20.87 MB** (35.4%) | **488 ms** (**`0` EndFB**, `0` evict) | **0 / 1.00×** |
+| **S6 · Cloister Tight 36 MB** | Emerald Cloister (44.0M · 52.52 MB hosted) | 36 MB | Fast 4G (`35ms/25M`) | **19.82 MB** (37.7%) | **449 ms** (`4.4` EndFB · `630` evict) | **0 / 1.00×** |
 
 </details>
 

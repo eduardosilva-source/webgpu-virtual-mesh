@@ -2038,5 +2038,35 @@
     "flightTotalDrops": 0,
     "valErrs": 0,
     "consoleErrs": 0
+  },
+  {
+    "label": "issues-5-6-local",
+    "timestamp": "2026-12-05T06:39:44.263Z",
+    "steadyAvgGpuMs": 1.314,
+    "steadyAvgFps": 760.8,
+    "steadyPassAvg": {
+      "cullMs": 0,
+      "shadowMs": 0,
+      "prezMs": 0.425,
+      "gtaoMs": 0.096,
+      "mainMs": 0.356,
+      "volMs": 0.062,
+      "postMs": 0.089
+    },
+    "flightAvgGpuP50Ms": 1.62,
+    "flightAvgGpuP95Ms": 2.24,
+    "flightAvgGpuFps": 614.1,
+    "flightAvgRafP50Ms": 33.3,
+    "flightAvgRafP95Ms": 34,
+    "flightMaxRafMs": 39.3,
+    "flightAvgCpuP50Ms": 1.03,
+    "flightAvgCpuP95Ms": 1.77,
+    "flightMaxCpuMs": 3.4,
+    "flightTotalHitch40": 0,
+    "flightTotalHitch60": 0,
+    "flightTotalWireMB": 61.36,
+    "flightTotalDrops": 0,
+    "valErrs": 0,
+    "consoleErrs": 0
   }
 ]
