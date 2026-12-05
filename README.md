@@ -354,3 +354,9 @@ npm run check:trademarks # Verify zero trademarked references
 
 - **Photogrammetry Meshes & 2K PBR Maps (CC0 1.0):** [Poly Haven](https://polyhaven.com/) (`namaqualand_*`, `rock_face_01`, `modular_fort_01`, `coastal_cliff_*`, `sea_rocks_*`, `moss_rock_*`, `tree_stump_*`, `fallen_tree_trunk_*`, `coast_line_*`, `rock_boulder_*`, `wooden_pier_*`, `coastal_palm_*`, `fir_tree_*`, `mountainside_*`, `abbey_portal`, `sandstone_*`, `snow_02`, `slate_*`, `moss_ground_*`, `leaf_litter_*`).
 - **Multi-Million-Triangle Museum Laser Scans (Public Domain / CC0):** [ThreeDScans.com](https://threedscans.com/) (*Zenobia in Chains*, *Theodoric the Great*, *Bayon Temple Lion*, *Neptune*, *Oceanus*, *Eagle*, *Ta Prohm False Pediment*, *Lolei Temple Guardian*, *Prasat Krahom Vishnu Narasimha Relief*, *Prowling Panther*, *Athena*, *Triton*, *Mercury*, *Seated Griffin-Sphinx*, *St. Anna Retable*, *Townley Greyhounds*, *Pan & Bacchus*, *Centaur*).
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Third-party photogrammetry meshes, textures, and museum laser scans remain under their respective CC0 / Public Domain terms listed above.

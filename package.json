@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "End-to-end virtualized micro-LOD geometry system for WebGPU",
+  "license": "Apache-2.0",
   "scripts": {
     "build:compiler": "g++ -O3 -std=c++20 -fopenmp -Wall -Wextra tools/vgm-builder/main.cpp -o tools/vgm-builder/vgm-builder",
     "build:canyon": "python3 tools/fetch_canyon_sanctum.py && npm run build:compiler && for f in data_cache/canyon/cs_*.vmesh2; do base=$(basename \"$f\" .vmesh2); ./tools/vgm-builder/vgm-builder --vmesh2 \"$f\" --out \"assets/${base}.vgm\"; done",
